@@ -200,16 +200,23 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           ),
           const SizedBox(height: Insets.m),
-          // optimize controls
+          // optimize controls — Optimize cleans a triangulated mesh; a
+          // points-only scan has nothing for it to do (the native fusion
+          // already voxel-reduces), so it's disabled honestly.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
             child: Row(
               children: [
                 Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _autoClean,
-                    icon: const Icon(Icons.auto_fix_high),
-                    label: const Text('Optimize'),
+                  child: Tooltip(
+                    message: _scan.mesh.isEmpty
+                        ? 'Needs a mesh — points are already voxel-reduced'
+                        : 'Weld, de-speckle, decimate',
+                    child: OutlinedButton.icon(
+                      onPressed: (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
+                      icon: const Icon(Icons.auto_fix_high),
+                      label: const Text('Optimize'),
+                    ),
                   ),
                 ),
                 const SizedBox(width: Insets.s),
