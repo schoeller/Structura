@@ -17,7 +17,6 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.atan2
 
 /**
  * ArDepthRenderer — the GL loop behind the capture screen's platform view.
@@ -27,11 +26,8 @@ import kotlin.math.atan2
  * draws the camera background every frame, copies a depth image every other
  * frame to [ScanFusion], and — the part the user judges scan coverage by —
  * renders the fused point cloud **in place**, transformed by the current camera
- * so scanned surfaces materialize around you aligned with reality.
- *
- * Points are coloured by the direction the phone was facing when that surface
- * was captured (hue over 360°). Circling an object paints it with every hue;
- * a missing hue is an angle you haven't scanned yet.
+ * so scanned surfaces materialize around you aligned with reality, coloured
+ * by the real object colours sampled from the camera image.
  */
 class ArDepthRenderer(
   private val activity: Activity,
@@ -49,6 +45,13 @@ class ArDepthRenderer(
   private var depthCopyW = 0
   private var depthCopyH = 0
   private var depthCopyStride = 0
+
+  // CPU camera image plane copies (Y, U, V) — real object colour per point.
+  private var camYBuf: ByteBuffer? = null
+  private var camUBuf: ByteBuffer? = null
+  private var camVBuf: ByteBuffer? = null
+  private var camBufW = 0
+  private var camBufH = 0
 
   // ── camera background program ────────────────────────────────────────────
   private var bgProgram = 0
@@ -178,10 +181,10 @@ class ArDepthRenderer(
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
     if (finishReq != null) {
-      plugin.fusion.pack { positions ->
+      plugin.fusion.pack { positions, colors ->
         finishReq.complete(
             plugin.encodeStm1(positions),
-            plugin.encodeStc1(positions))
+            plugin.encodeStc1(positions, colors))
       }
       closeSession()
       return
@@ -271,7 +274,7 @@ class ArDepthRenderer(
     if (ptCount == 0) return
     if (!previewAnnounced) {
       previewAnnounced = true
-      status("Preview ✓ — point colour = scan direction; circle the object to fill gaps.")
+      status("Preview ✓ — circle the object; real colours fill in as you scan.")
     }
 
     frame.camera.getProjectionMatrix(ptProj, 0, 0.03f, 40f)
@@ -348,16 +351,73 @@ class ArDepthRenderer(
       val sx = if (dims[0] > 0) w.toFloat() / dims[0] else 1f
       val sy = if (dims[1] > 0) h.toFloat() / dims[1] else 1f
 
-      // Point colour = scan direction: hue over the camera's yaw at capture.
-      val z = frame.camera.pose.zAxis
-      val hue = ((atan2(z[0], z[2]) + Math.PI.toFloat()) / (2f * Math.PI.toFloat())).coerceIn(0f, 1f)
-      val (cr, cg, cb) = hsvToRgb(hue, 0.7f, 1f)
+      // Real object colour: acquire the CPU camera image and copy its YUV
+      // planes; the worker projects each fused point back into this image and
+      // samples it. NotYetAvailable for the first frames → grey fallback.
+      var camY: ByteBuffer? = null
+      var camU: ByteBuffer? = null
+      var camV: ByteBuffer? = null
+      var camW = 0
+      var camH = 0
+      var camYRow = 0
+      var camURow = 0
+      var camVRow = 0
+      var camYPix = 1
+      var camUPix = 1
+      var camVPix = 1
+      val camImage = try {
+        frame.acquireCameraImage()
+      } catch (_: Exception) {
+        null
+      }
+      if (camImage != null) {
+        try {
+          val yP = camImage.planes[0]
+          val uP = camImage.planes[1]
+          val vP = camImage.planes[2]
+          camW = camImage.width
+          camH = camImage.height
+          camYRow = yP.rowStride
+          camURow = uP.rowStride
+          camVRow = vP.rowStride
+          camYPix = yP.pixelStride
+          camUPix = uP.pixelStride
+          camVPix = vP.pixelStride
+          val needY = camYRow * camH
+          val needU = camURow * (camH / 2)
+          if (camBufW != camW || camBufH != camH || camYBuf == null ||
+              camYBuf!!.capacity() < needY || camUBuf!!.capacity() < needU) {
+            camYBuf = ByteBuffer.allocateDirect(needY).order(ByteOrder.nativeOrder())
+            camUBuf = ByteBuffer.allocateDirect(needU).order(ByteOrder.nativeOrder())
+            camVBuf = ByteBuffer.allocateDirect(needU).order(ByteOrder.nativeOrder())
+            camBufW = camW
+            camBufH = camH
+          }
+          fun copyPlane(src: java.nio.ByteBuffer, dst: ByteBuffer, bytes: Int) {
+            src.position(0)
+            src.limit(minOf(src.capacity(), bytes))
+            dst.clear()
+            dst.put(src)
+            dst.flip()
+          }
+          copyPlane(yP.buffer.duplicate(), camYBuf!!, needY)
+          copyPlane(uP.buffer.duplicate(), camUBuf!!, needU)
+          copyPlane(vP.buffer.duplicate(), camVBuf!!, needU)
+          camY = camYBuf
+          camU = camUBuf
+          camV = camVBuf
+        } finally {
+          camImage.close()
+        }
+      }
 
       plugin.fusion.submit(
           ScanFusion.DepthFrame(
               copy, w, h, stride, frame.camera.pose,
               focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy,
-              cr, cg, cb))
+              camY, camU, camV, camW, camH,
+              camYRow, camURow, camVRow, camYPix, camUPix, camVPix,
+              focal[0], focal[1], center[0], center[1]))
       depthSeen = true
       status("Depth ✓ — scanning…")
     } finally {
@@ -366,22 +426,6 @@ class ArDepthRenderer(
   }
 
   @Volatile private var depthSeen = false
-
-  private fun hsvToRgb(h: Float, s: Float, v: Float): FloatArray {
-    val i = (h * 6).toInt()
-    val f = h * 6 - i
-    val p = v * (1 - s)
-    val q = v * (1 - f * s)
-    val t = v * (1 - (1 - f) * s)
-    return when (i % 6) {
-      0 -> floatArrayOf(v, t, p)
-      1 -> floatArrayOf(q, v, p)
-      2 -> floatArrayOf(p, v, t)
-      3 -> floatArrayOf(p, q, v)
-      4 -> floatArrayOf(t, p, v)
-      else -> floatArrayOf(v, p, q)
-    }
-  }
 
   fun shutdown() {
     glView.queueEvent {
