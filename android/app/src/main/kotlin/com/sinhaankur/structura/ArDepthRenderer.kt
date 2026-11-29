@@ -182,10 +182,13 @@ class ArDepthRenderer(
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
     if (finishReq != null) {
-      plugin.fusion.pack { positions, colors ->
-        finishReq.complete(
-            plugin.encodeStm1(positions),
-            plugin.encodeStc1(positions, colors))
+      // Real mesh from the TSDF field (Surface Nets), plus the coloured cloud.
+      plugin.fusion.extractMesh { mesh ->
+        plugin.fusion.pack { positions, colors ->
+          finishReq.complete(
+              plugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
+              plugin.encodeStc1(positions, colors))
+        }
       }
       closeSession()
       return

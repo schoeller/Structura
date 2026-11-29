@@ -28,8 +28,9 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 2. ⬜ **iOS capture wiring** — AR camera platform view; register plugin in
    `AppDelegate`; sample camera colors onto mesh verts (COLOR_0).
 3. 🟡 **Android capture wiring** — live depth→cloud fusion shipped (v0.1.2);
-   remaining: TSDF-style weighted fusion (running weighted SDF + colour blend
-   per voxel) → marching cubes at `finish()` → normals → real mesh out.
+   TSDF-style weighted voxel fusion + Surface-Nets mesh extraction implemented
+   on `feat/meshing` (v0.2.0) — on-device validation pending. Marching cubes
+   can replace Surface Nets later if edge quality demands it.
 4. ⬜ **USDZ exporters** — iOS Model I/O (`MDLAsset`); Android converter.
 5. ⬜ **Measure tool** — tap-two-points distance; bounding-box readout in-viewport.
 6. ⬜ **Editing** — crop-to-box, delete region, set ground plane / re-orient.
