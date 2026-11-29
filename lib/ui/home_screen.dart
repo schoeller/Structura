@@ -15,14 +15,29 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   CaptureSupport? _support;
   bool _loading = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _check();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Returning from the Play Store after an ARCore install/update — re-check.
+    if (state == AppLifecycleState.resumed && _support?.canInstall == true) {
+      _check();
+    }
   }
 
   Future<void> _check() async {
@@ -33,6 +48,12 @@ class _HomeScreenState extends State<HomeScreen> {
         _loading = false;
       });
     }
+  }
+
+  /// Launches the Play Store page for Google Play Services for AR. The reply
+  /// fires right away; the lifecycle handler above re-checks on return.
+  Future<void> _installArCore() async {
+    await CaptureChannel.instance.requestArCoreInstall();
   }
 
   @override
@@ -63,7 +84,7 @@ class _HomeScreenState extends State<HomeScreen> {
               if (_loading)
                 const Expanded(child: Center(child: CircularProgressIndicator()))
               else ...[
-                _DeviceCard(support: s),
+                _DeviceCard(support: s, onInstallArCore: _installArCore),
                 const Spacer(),
                 SizedBox(
                   width: double.infinity,
@@ -119,8 +140,9 @@ class _HomeScreenState extends State<HomeScreen> {
 /// Honestly reports the capture quality the device supports — never dresses up a
 /// depth-from-motion phone as LiDAR.
 class _DeviceCard extends StatelessWidget {
-  const _DeviceCard({required this.support});
+  const _DeviceCard({required this.support, this.onInstallArCore});
   final CaptureSupport? support;
+  final Future<void> Function()? onInstallArCore;
 
   @override
   Widget build(BuildContext context) {
@@ -143,7 +165,8 @@ class _DeviceCard extends StatelessWidget {
           Icons.help_outline,
           Colors.white38,
           ok ? 'Depth capture' : 'No depth capture',
-          ok ? 'Ready to scan.' : 'This device lacks a supported depth API.'
+          // The real diagnosis from the platform plugin, not a generic guess.
+          ok ? 'Ready to scan.' : support?.reason ?? 'This device lacks a supported depth API.'
         ),
     };
     return Card(
@@ -164,6 +187,20 @@ class _DeviceCard extends StatelessWidget {
                   Text(sub,
                       style:
                           const TextStyle(color: Colors.white60, fontSize: 13)),
+                  // A blocker the user can fix right here: missing/outdated ARCore.
+                  if (!ok &&
+                      (support?.canInstall ?? false) &&
+                      onInstallArCore != null) ...[
+                    const SizedBox(height: Insets.xs),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: onInstallArCore,
+                        icon: const Icon(Icons.download_outlined, size: 18),
+                        label: const Text('Install / update ARCore'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
