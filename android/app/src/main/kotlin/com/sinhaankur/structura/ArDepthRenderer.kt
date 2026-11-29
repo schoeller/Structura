@@ -164,7 +164,11 @@ class ArDepthRenderer(
 
     drawCameraBackground(frame)
     if (frameIndex % 2 == 0) copyDepth(frame, session)
-    if (frameIndex % 4 == 1) drawDepthPip()
+    // Refresh the PiP texture periodically, but DRAW it every frame — the
+    // full-screen camera quad is drawn before it and would otherwise cover it
+    // between refreshes (perceived as flicker).
+    if (frameIndex % 4 == 1) uploadDepthPip()
+    if (pipReady) drawDepthPip()
     frameIndex++
   }
 
@@ -301,8 +305,9 @@ class ArDepthRenderer(
   }
 
   @Volatile private var depthSeen = false
+  @Volatile private var pipReady = false
 
-  private fun drawDepthPip() {
+  private fun uploadDepthPip() {
     val copy = depthCopy ?: return
     val w = depthCopyW
     val h = depthCopyH
@@ -339,7 +344,10 @@ class ArDepthRenderer(
     GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
     GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
         GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, colorBuf)
+    pipReady = true
+  }
 
+  private fun drawDepthPip() {
     GLES20.glEnable(GLES20.GL_BLEND)
     GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
     GLES20.glUseProgram(pipProgram)
