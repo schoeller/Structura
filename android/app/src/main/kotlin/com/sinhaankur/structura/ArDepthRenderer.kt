@@ -111,6 +111,16 @@ class ArDepthRenderer(
   }
 
   override fun onDrawFrame(gl: GL10?) {
+    // A throw on the GL thread kills the whole process — this loop must never
+    // propagate. Failures surface through the plugin as logged errors instead.
+    try {
+      drawFrame()
+    } catch (t: Throwable) {
+      plugin.emitError("render: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  private fun drawFrame() {
     handleLifecycle()
 
     val session = plugin.glSession ?: run {
@@ -240,9 +250,12 @@ class ArDepthRenderer(
       }
       val copy = depthCopy!!
       copy.clear()
+      // Image plane buffers hold rowStride*(h-1) + pixelStride*w bytes — NOT
+      // rowStride*h. Over-limiting a duplicate throws IllegalArgumentException,
+      // so clamp to what the plane actually has.
       val src = plane.buffer.duplicate()
       src.position(0)
-      src.limit(stride * h)
+      src.limit(minOf(src.capacity(), stride * h))
       copy.put(src)
       copy.flip()
 

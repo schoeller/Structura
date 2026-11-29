@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
@@ -112,7 +114,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
           // The native AR camera + live depth overlay renders here (Android).
           // Elsewhere (simulator / desktop) the honest placeholder stays, since
           // capture needs a real ARCore device anyway.
-          const Positioned.fill(child: _ArSurface()),
+          Positioned.fill(child: _ArSurface()),
 
           // top bar
           SafeArea(
@@ -244,17 +246,69 @@ class _FinishingIndicator extends StatelessWidget {
 
 /// The native capture surface. On Android this hosts the ARCore GL view
 /// (`structura/ar_view` platform view — camera background + depth PiP + the
-/// fusion feed). Everywhere else, the honest placeholder: capture needs a
-/// real device with a depth API regardless.
-class _ArSurface extends StatelessWidget {
+/// fusion feed). GLSurfaceView is a SurfaceView, so it MUST use hybrid
+/// composition (`initExpensiveAndroidView`): the default virtual-display
+/// embedding can't host SurfaceView rendering. Elsewhere, the honest
+/// placeholder: capture needs a real device with a depth API regardless.
+class _ArSurface extends StatefulWidget {
   const _ArSurface();
 
   @override
+  State<_ArSurface> createState() => _ArSurfaceState();
+}
+
+class _ArSurfaceState extends State<_ArSurface> {
+  static int _nextId = 1000;
+  AndroidViewController? _controller;
+  bool _created = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _create();
+  }
+
+  Future<void> _create() async {
+    final controller = PlatformViewsService.initExpensiveAndroidView(
+      id: _nextId++,
+      viewType: 'structura/ar_view',
+      layoutDirection: Directionality.of(context),
+      creationParams: null,
+      creationParamsCodec: const StandardMessageCodec(),
+    );
+    controller.addOnPlatformViewCreatedListener((_) {
+      if (mounted) setState(() => _created = true);
+    });
+    setState(() => _controller = controller);
+    await controller.create();
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return const AndroidView(viewType: 'structura/ar_view');
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return const _ArSurfacePlaceholder();
     }
-    return const _ArSurfacePlaceholder();
+    final controller = _controller;
+    if (controller == null || !_created) {
+      return Container(
+          color: const Color(0xFF0A0C10),
+          child: const Center(
+              child: SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: CircularProgressIndicator(strokeWidth: 2))));
+    }
+    return AndroidViewSurface(
+      controller: controller,
+      gestureRecognizers: const {},
+      hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+    );
   }
 }
 
