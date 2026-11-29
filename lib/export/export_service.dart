@@ -45,6 +45,14 @@ class ExportService {
     return path;
   }
 
+  /// Triangle formats produce nothing usable from a points-only scan (Android
+  /// before meshing lands) — the export sheet disables them; same gate here.
+  static bool formatNeedsMesh(ExportFormat format) =>
+      format == ExportFormat.stl ||
+      format == ExportFormat.glb ||
+      format == ExportFormat.gltf ||
+      format == ExportFormat.usdz;
+
   /// Export + open the system share sheet (send to any app / AirDrop / Files).
   Future<void> shareToTools(Scan scan, ExportFormat format) async {
     final path = await writeToFile(scan, format);
@@ -86,6 +94,11 @@ class ExportService {
     final m = scan.mesh;
     switch (format) {
       case ExportFormat.obj:
+        // Points-only scan (Android before meshing): write the cloud as OBJ
+        // vertices — real geometry CAD can import, minus faces that don't exist.
+        if (m.isEmpty && scan.pointCloud != null && !scan.pointCloud!.isEmpty) {
+          return MeshExporters.encodeObjCloud(scan.pointCloud!, name: scan.name);
+        }
         return MeshExporters.encodeObj(m, name: scan.name);
       case ExportFormat.stl:
         return MeshExporters.encodeStl(m, header: scan.name);

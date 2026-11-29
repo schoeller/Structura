@@ -33,6 +33,31 @@ extension ExportFormatMeta on ExportFormat {
 
 /// Pure-Dart mesh/cloud encoders. Each returns bytes ready to write to a file.
 class MeshExporters {
+  /// Wavefront OBJ of a point cloud: vertices only, no faces (a points-only
+  /// scan has none to write). Colours use the common "v x y z r g b" extension.
+  /// Blender/MeshLab import this as a point cloud; some CAD tools show it only
+  /// after toggling point display — PLY is the safer point-cloud interchange.
+  static String encodeObjCloud(PointCloud c, {String name = 'structura'}) {
+    final b = StringBuffer();
+    b.writeln('# Structura export — $name');
+    b.writeln('# point cloud: ${c.count} points, no faces (mesh export queued)');
+    final hasColors = c.colors.isNotEmpty;
+    for (var i = 0; i < c.count; i++) {
+      final x = c.positions[i * 3];
+      final y = c.positions[i * 3 + 1];
+      final z = c.positions[i * 3 + 2];
+      if (hasColors) {
+        final r = c.colors[i * 4] / 255;
+        final g = c.colors[i * 4 + 1] / 255;
+        final bl = c.colors[i * 4 + 2] / 255;
+        b.writeln('v ${_f(x)} ${_f(y)} ${_f(z)} ${_f(r)} ${_f(g)} ${_f(bl)}');
+      } else {
+        b.writeln('v ${_f(x)} ${_f(y)} ${_f(z)}');
+      }
+    }
+    return b.toString();
+  }
+
   /// Wavefront OBJ (+ optional MTL). Widely read by Blender, CAD, MeshLab.
   /// Colors aren't standard in OBJ; we emit vertex colors as the common
   /// "v x y z r g b" extension that Blender/MeshLab both accept.

@@ -107,8 +107,12 @@ class PointCloud {
     var maxX = -double.infinity, maxY = -double.infinity, maxZ = -double.infinity;
     for (var i = 0; i < count; i++) {
       final x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
-      if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (z > maxZ) maxZ = z;
     }
     return Vector3(maxX - minX, maxY - minY, maxZ - minZ);
   }
