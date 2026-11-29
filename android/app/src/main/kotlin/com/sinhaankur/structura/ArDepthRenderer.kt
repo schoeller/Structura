@@ -56,7 +56,11 @@ class ArDepthRenderer(
   private var cameraTexture = 0
   private var bgPosBuf: FloatBuffer = floatBuffer(
       floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
-  private var bgUvBuf: FloatBuffer = floatBuffer(FloatArray(8))
+  // Heap-backed: transformCoordinates2d writes via the float[] overload, then
+  // the array is copied into the GL buffer. (Direct buffers have no backing
+  // array — .array() on them throws UnsupportedOperationException.)
+  private val bgUvArray = FloatArray(8)
+  private var bgUvBuf: FloatBuffer = floatBuffer(bgUvArray)
 
   // ── depth pip program ────────────────────────────────────────────────────
   private var pipProgram = 0
@@ -227,7 +231,9 @@ class ArDepthRenderer(
     if (frame.hasDisplayGeometryChanged()) {
       frame.transformCoordinates2d(
           Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, NDC_QUAD,
-          Coordinates2d.TEXTURE_NORMALIZED, bgUvBuf.array())
+          Coordinates2d.TEXTURE_NORMALIZED, bgUvArray)
+      bgUvBuf.clear()
+      bgUvBuf.put(bgUvArray)
       bgUvBuf.position(0)
     }
     GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
