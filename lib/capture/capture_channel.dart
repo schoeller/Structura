@@ -240,6 +240,78 @@ class MeshCodec {
   static const int meshMagic = 0x53544D31;
   static const int cloudMagic = 0x53544331;
 
+  /// Encode a mesh as an STM1 blob — symmetric with the native encoders and
+  /// [decodeMesh]. Used by scan persistence.
+  static Uint8List encodeMesh(MeshData m) {
+    final hasNormals = m.normals.isNotEmpty;
+    final hasColors = m.colors.isNotEmpty;
+    final size = 16 +
+        m.positions.length * 4 +
+        (hasNormals ? m.normals.length * 4 : 0) +
+        (hasColors ? m.colors.length : 0) +
+        m.indices.length * 4;
+    final b = ByteData(size);
+    var o = 0;
+    void u32(int v) { b.setUint32(o, v, Endian.little); o += 4; }
+    void f32(double v) { b.setFloat32(o, v, Endian.little); o += 4; }
+    void u8(int v) { b.setUint8(o, v); o += 1; }
+
+    u32(meshMagic);
+    u32(m.vertexCount);
+    u32(m.indices.length);
+    u32((hasNormals ? 0x1 : 0x0) | (hasColors ? 0x2 : 0x0));
+    for (final v in m.positions) {
+      f32(v);
+    }
+    if (hasNormals) {
+      for (final v in m.normals) {
+        f32(v);
+      }
+    }
+    if (hasColors) {
+      for (final c in m.colors) {
+        u8(c);
+      }
+    }
+    for (final i in m.indices) {
+      u32(i);
+    }
+    return b.buffer.asUint8List();
+  }
+
+  /// Encode a point cloud as an STC1 blob — symmetric with [decodeCloud].
+  static Uint8List encodeCloud(PointCloud c) {
+    final hasColors = c.colors.isNotEmpty;
+    final hasConf = c.confidence.isNotEmpty;
+    final size = 12 +
+        c.positions.length * 4 +
+        (hasColors ? c.colors.length : 0) +
+        (hasConf ? c.confidence.length * 4 : 0);
+    final b = ByteData(size);
+    var o = 0;
+    void u32(int v) { b.setUint32(o, v, Endian.little); o += 4; }
+    void f32(double v) { b.setFloat32(o, v, Endian.little); o += 4; }
+    void u8(int v) { b.setUint8(o, v); o += 1; }
+
+    u32(cloudMagic);
+    u32(c.count);
+    u32((hasColors ? 0x1 : 0x0) | (hasConf ? 0x2 : 0x0));
+    for (final v in c.positions) {
+      f32(v);
+    }
+    if (hasColors) {
+      for (final col in c.colors) {
+        u8(col);
+      }
+    }
+    if (hasConf) {
+      for (final cf in c.confidence) {
+        f32(cf);
+      }
+    }
+    return b.buffer.asUint8List();
+  }
+
   static MeshData decodeMesh(Uint8List blob) {
     final bd = ByteData.sublistView(blob);
     var o = 0;

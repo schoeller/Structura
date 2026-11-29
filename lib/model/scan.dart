@@ -99,6 +99,23 @@ class PointCloud {
 
   int get count => positions.length ~/ 3;
   bool get isEmpty => positions.isEmpty;
+
+  /// Bounding-box dimensions (metres): width (x), height (y), depth (z).
+  Vector3 dimensions() {
+    if (isEmpty) return Vector3.zero();
+    var minX = double.infinity, minY = double.infinity, minZ = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity, maxZ = -double.infinity;
+    for (var i = 0; i < count; i++) {
+      final x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (z > maxZ) maxZ = z;
+    }
+    return Vector3(maxX - minX, maxY - minY, maxZ - minZ);
+  }
 }
 
 /// A completed capture: the mesh (primary), the point cloud, quality, and meta.
@@ -111,6 +128,7 @@ class Scan {
     this.pointCloud,
     this.name = 'Scan',
     this.gravityAligned = false,
+    this.geo,
   });
 
   final String id;
@@ -127,4 +145,76 @@ class Scan {
 
   /// Whether the scan's Y axis has been aligned to gravity (from the sensor).
   bool gravityAligned;
+
+  /// WGS84 geotag captured at scan start (opt-in). Null when geotagging is
+  /// disabled or unavailable — scans work identically without it.
+  ScanGeo? geo;
+}
+
+/// Where a scan was taken, and how its ARCore world frame sits on the Earth.
+///
+/// No VPS/Geospatial dependency: ARCore's world frame is gravity-aligned with
+/// an arbitrary yaw, defined at session start so that `-Z` points along the
+/// device's initial facing direction (projected to horizontal) and `+X` to its
+/// right. [worldYawOffsetDegrees] records the bearing of ARCore `+X` measured
+/// clockwise from East — derived from the compass heading at session start —
+/// which is the full ARCore-world → East-North-Up yaw alignment. Combined with
+/// the WGS84 position of the world origin (≈ device position at start), a scan
+/// can be placed on the planet without ever touching the network.
+///
+/// Accuracy is reported honestly (phone GPS is ±3–5 m typically) — never
+/// implied survey-grade.
+class ScanGeo {
+  const ScanGeo({
+    required this.latitude,
+    required this.longitude,
+    required this.altitude,
+    required this.horizontalAccuracy,
+    this.verticalAccuracy,
+    required this.headingDegrees,
+    required this.worldYawOffsetDegrees,
+    required this.capturedAt,
+  });
+
+  final double latitude;
+  final double longitude;
+  final double altitude;
+  final double horizontalAccuracy;
+
+  /// GPS vertical accuracy in metres, when the provider reports it.
+  final double? verticalAccuracy;
+
+  /// Device compass bearing (degrees clockwise from North) at capture start —
+  /// the device's facing direction, which ARCore `-Z` is aligned to.
+  final double headingDegrees;
+
+  /// Bearing of ARCore `+X` clockwise from East: ARCore-world → ENU yaw.
+  /// Derived: worldYawOffset = heading (see class doc).
+  final double worldYawOffsetDegrees;
+
+  final DateTime capturedAt;
+
+  Map<String, dynamic> toJson() => {
+        'latitude': latitude,
+        'longitude': longitude,
+        'altitude': altitude,
+        'horizontalAccuracy': horizontalAccuracy,
+        if (verticalAccuracy != null) 'verticalAccuracy': verticalAccuracy,
+        'headingDegrees': headingDegrees,
+        'worldYawOffsetDegrees': worldYawOffsetDegrees,
+        'capturedAt': capturedAt.toIso8601String(),
+      };
+
+  static ScanGeo fromJson(Map<String, dynamic> j) => ScanGeo(
+        latitude: (j['latitude'] as num).toDouble(),
+        longitude: (j['longitude'] as num).toDouble(),
+        altitude: (j['altitude'] as num).toDouble(),
+        horizontalAccuracy: (j['horizontalAccuracy'] as num).toDouble(),
+        verticalAccuracy: (j['verticalAccuracy'] as num?)?.toDouble(),
+        headingDegrees: (j['headingDegrees'] as num).toDouble(),
+        worldYawOffsetDegrees:
+            (j['worldYawOffsetDegrees'] as num?)?.toDouble() ??
+                (j['headingDegrees'] as num).toDouble(),
+        capturedAt: DateTime.parse(j['capturedAt'] as String),
+      );
 }

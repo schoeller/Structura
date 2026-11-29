@@ -35,6 +35,9 @@ dependencies:
   # Permissions (camera, and on Android the ARCore checks).
   permission_handler: ^11.3.1
 
+  # Opt-in GPS geotagging for outdoor scans (no network — device sensors only).
+  geolocator: ^13.0.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

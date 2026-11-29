@@ -66,10 +66,51 @@ class _MeshViewState extends State<MeshView> {
   double _distance = 1.0;
   vm.Vector2 _pan = vm.Vector2.zero();
 
+  /// Outlier-resistant framing bounds for cloud-only scans: raw min/max lets a
+  /// few far noise points inflate the bounding sphere, which pushes the camera
+  /// far away (tiny, distorted, gesture-dead view). Percentile bounds fix that.
+  (vm.Vector3, vm.Vector3)? _robustBounds;
+
   // gesture bookkeeping
   double _startYaw = 0, _startPitch = 0, _startDist = 0;
   vm.Vector2 _startPan = vm.Vector2.zero();
   Offset _lastFocal = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _computeFrameBounds();
+  }
+
+  @override
+  void didUpdateWidget(covariant MeshView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scan != widget.scan) _computeFrameBounds();
+  }
+
+  /// 2nd–98th percentile bounds per axis (falls back to min/max on small
+  /// clouds). Computed once per scan, not per paint — sorting in a painter
+  /// would jank every gesture frame.
+  void _computeFrameBounds() {
+    final cloud = widget.scan.pointCloud;
+    if (!widget.scan.mesh.isEmpty || cloud == null || cloud.count < 50) {
+      _robustBounds = null;
+      return;
+    }
+    double pct(int offset, bool max) {
+      final values = List<double>.generate(
+          cloud.count, (i) => cloud.positions[i * 3 + offset]);
+      values.sort();
+      return max
+          ? values[(values.length * 0.98).ceil().clamp(1, values.length) - 1]
+          : values[(values.length * 0.02).floor().clamp(0, values.length - 1)];
+    }
+
+    _robustBounds = (
+      vm.Vector3(pct(0, false), pct(1, false), pct(2, false)),
+      vm.Vector3(pct(0, true), pct(1, true), pct(2, true)),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -108,6 +149,7 @@ class _MeshViewState extends State<MeshView> {
             distance: _distance,
             pan: _pan,
             background: widget.background,
+            frameBounds: _robustBounds,
           ),
           child: const SizedBox.expand(),
         ),
@@ -127,6 +169,7 @@ class _MeshPainter extends CustomPainter {
     required this.distance,
     required this.pan,
     required this.background,
+    this.frameBounds,
   });
 
   final Scan scan;
@@ -134,6 +177,9 @@ class _MeshPainter extends CustomPainter {
   final double yaw, pitch, distance;
   final vm.Vector2 pan;
   final Color background;
+
+  /// Outlier-resistant framing for cloud-only scans (null → raw bounds).
+  final (vm.Vector3, vm.Vector3)? frameBounds;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -144,9 +190,12 @@ class _MeshPainter extends CustomPainter {
       return;
     }
 
-    // Fit: centre on the model and frame it by its bounding radius.
+    // Fit: centre on the model and frame it by its bounding radius. For
+    // cloud-only scans, use the outlier-resistant percentile bounds — raw
+    // min/max lets a few far noise points push the camera absurdly far away,
+    // which read as "distorted + can't tilt".
     final (bmin, bmax) = m.isEmpty
-        ? _cloudBounds(scan.pointCloud!)
+        ? (frameBounds ?? _cloudBounds(scan.pointCloud!))
         : m.bounds();
     final center = (bmin + bmax) * 0.5;
     final radius = math.max(1e-3, (bmax - bmin).length * 0.5);
@@ -168,7 +217,9 @@ class _MeshPainter extends CustomPainter {
     final view = CameraMath.lookAt(eye, center, vm.Vector3(0, 1, 0));
     final proj =
         CameraMath.perspective(fovY, aspect, camDist * 0.01, camDist * 4 + radius * 4);
-    final mvp = proj * view;
+    // vector_math 2.2.0 declares operator*/transform as returning dynamic —
+    // cast at the boundary so types flow through the rest of the painter.
+    final mvp = (proj * view) as vm.Matrix4;
 
     // light comes from just above the camera (a headlight)
     final lightDir = (center - eye).normalized();
@@ -178,9 +229,14 @@ class _MeshPainter extends CustomPainter {
 
     // Project a world point → screen (with pan). Returns null if behind camera.
     // Depth sorting uses _vertZ directly, so this only needs the 2D result.
+    // The clip w is recorded so the point renderer can size dots by depth
+    // (constant world-size dots) without a second matrix transform.
+    final lastClipW = [0.0];
     Offset? project(vm.Vector3 p) {
-      final clip = mvp.transform(vm.Vector4(p.x, p.y, p.z, 1));
+      final clip =
+          mvp.transform(vm.Vector4(p.x, p.y, p.z, 1)) as vm.Vector4;
       if (clip.w <= 1e-6) return null;
+      lastClipW[0] = clip.w;
       final ndcX = clip.x / clip.w;
       final ndcY = clip.y / clip.w;
       final sx = (ndcX * 0.5 + 0.5) * w + panPx.dx;
@@ -192,7 +248,9 @@ class _MeshPainter extends CustomPainter {
     final forcePoints = tris > MeshView.maxTrianglesForSolid;
 
     if (mode == ShadeMode.points || m.isEmpty || forcePoints) {
-      _paintPoints(canvas, m, scan.pointCloud, project);
+      _paintPoints(canvas, m, scan.pointCloud, project,
+          pxPerWorldAtUnitDepth: (h * 0.5) / math.tan(fovY / 2),
+          lastClipW: lastClipW);
       if (forcePoints && mode != ShadeMode.points) {
         _hint(canvas, size, 'Large mesh — showing points. Optimize to view solid.');
       }
@@ -289,8 +347,10 @@ class _MeshPainter extends CustomPainter {
     Canvas canvas,
     MeshData m,
     PointCloud? cloud,
-    Offset? Function(vm.Vector3) project,
-  ) {
+    Offset? Function(vm.Vector3) project, {
+    required double pxPerWorldAtUnitDepth,
+    required List<double> lastClipW,
+  }) {
     final dot = Paint()..style = PaintingStyle.fill;
     if (cloud != null && !cloud.isEmpty) {
       final hasColor = cloud.colors.isNotEmpty;
@@ -302,7 +362,11 @@ class _MeshPainter extends CustomPainter {
         dot.color = hasColor
             ? Color.fromARGB(255, cloud.colors[i * 4], cloud.colors[i * 4 + 1], cloud.colors[i * 4 + 2])
             : const Color(0xFF4CC2FF);
-        canvas.drawCircle(s, 1.1, dot);
+        // Constant world-size dots: closer points render larger, so the cloud
+        // keeps its shape instead of turning into a uniform pixel smear.
+        final radius =
+            (0.014 * pxPerWorldAtUnitDepth / lastClipW[0]).clamp(0.9, 4.5);
+        canvas.drawCircle(s, radius, dot);
       }
       return;
     }
@@ -324,7 +388,7 @@ class _MeshPainter extends CustomPainter {
 
   double _vertZ(MeshData m, int i, vm.Matrix4 mvp) {
     final v = mvp.transform(vm.Vector4(
-        m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2], 1));
+        m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2], 1)) as vm.Vector4;
     return v.w.abs() < 1e-6 ? 0 : v.z / v.w;
   }
 

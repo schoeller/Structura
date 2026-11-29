@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../ar/ar_service.dart';
 import '../export/export_service.dart';
@@ -6,6 +7,7 @@ import '../export/exporters.dart';
 import '../mesh/dedrift.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
+import '../storage/scan_store.dart';
 import 'mesh_view.dart';
 import 'theme.dart';
 
@@ -25,11 +27,54 @@ class _ViewerScreenState extends State<ViewerScreen> {
   final _export = ExportService();
   final _ar = ArService();
   bool _busy = false;
-  ShadeMode _mode = ShadeMode.solid;
+  // Cloud-only scans (Android before meshing lands) render in points mode;
+  // solid/wire/heatmap need triangles, so they start disabled.
+  late ShadeMode _mode = _scan.mesh.isEmpty
+      ? ShadeMode.points
+      : ShadeMode.solid;
 
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
   late DriftReport _drift = DeDrift.analyze(_scan.mesh);
+
+  /// Rename the scan. Persisted scans update in the store; unsaved (simulated)
+  /// scans rename in memory only.
+  Future<void> _rename() async {
+    final controller = TextEditingController(text: _scan.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename scan'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 60,
+          onSubmitted: (v) => Navigator.of(context).pop(v),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.of(context).pop(controller.text),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty || name.trim() == _scan.name) {
+      return;
+    }
+    setState(() => _scan.name = name.trim());
+    try {
+      await ScanStore.rename(_scan.id, _scan.name);
+    } catch (_) {
+      // Unsaved (simulated) scan — in-memory rename is enough.
+    }
+  }
+
+  /// Point-cloud extents, for cloud-only scans (mesh empty → dims were zeros).
+  vm.Vector3 get _cloudDims =>
+      _scan.pointCloud?.dimensions() ?? vm.Vector3.zero();
 
   @override
   Widget build(BuildContext context) {
@@ -37,7 +82,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
     final dims = m.dimensions();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Scan'),
+        title: GestureDetector(
+          onTap: _rename,
+          child: Text(_scan.name),
+        ),
         actions: [
           IconButton(
             onPressed: _busy ? null : _showExportSheet,
@@ -68,6 +116,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
                   right: Insets.l,
                   child: _ModeSelector(
                     mode: _mode,
+                    meshAvailable: !_scan.mesh.isEmpty,
                     onChanged: (m) => setState(() => _mode = m),
                   ),
                 ),
@@ -80,11 +129,23 @@ class _ViewerScreenState extends State<ViewerScreen> {
             child: Row(
               children: [
                 _Stat(label: 'Quality', value: _scan.quality.label),
-                _Stat(label: 'Triangles', value: _fmt(m.triangleCount)),
-                _Stat(
-                    label: 'Size',
-                    value:
-                        '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m'),
+                // Cloud-only scans (Android before meshing) report points, and
+                // Size comes from the cloud — an empty mesh would read zeros.
+                if (_scan.mesh.isEmpty) ...[
+                  _Stat(
+                      label: 'Points',
+                      value: _fmt(_scan.pointCloud?.count ?? 0)),
+                  _Stat(
+                      label: 'Size',
+                      value:
+                          '${_cloudDims.x.toStringAsFixed(2)}×${_cloudDims.y.toStringAsFixed(2)}×${_cloudDims.z.toStringAsFixed(2)} m'),
+                ] else ...[
+                  _Stat(label: 'Triangles', value: _fmt(m.triangleCount)),
+                  _Stat(
+                      label: 'Size',
+                      value:
+                          '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m'),
+                ],
               ],
             ),
           ),
@@ -119,28 +180,43 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           if (_drift.doubled) const SizedBox(height: Insets.m),
           // View in AR — place/walk the scan at real scale (iOS AR Quick Look).
+          // Needs a triangulated mesh: disabled (honestly) for cloud-only scans.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: _busy ? null : _viewInAR,
-                icon: const Icon(Icons.view_in_ar),
-                label: const Text('View in AR — real scale'),
+            child: Tooltip(
+              message: _scan.mesh.isEmpty
+                  ? 'AR preview needs a triangulated mesh — meshing is queued'
+                  : 'Open in AR at real scale',
+              child: SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: (_busy || _scan.mesh.isEmpty) ? null : _viewInAR,
+                  icon: const Icon(Icons.view_in_ar),
+                  label: Text(_scan.mesh.isEmpty
+                      ? 'View in AR — needs mesh (queued)'
+                      : 'View in AR — real scale'),
+                ),
               ),
             ),
           ),
           const SizedBox(height: Insets.m),
-          // optimize controls
+          // optimize controls — Optimize cleans a triangulated mesh; a
+          // points-only scan has nothing for it to do (the native fusion
+          // already voxel-reduces), so it's disabled honestly.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
             child: Row(
               children: [
                 Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _busy ? null : _autoClean,
-                    icon: const Icon(Icons.auto_fix_high),
-                    label: const Text('Optimize'),
+                  child: Tooltip(
+                    message: _scan.mesh.isEmpty
+                        ? 'Needs a mesh — points are already voxel-reduced'
+                        : 'Weld, de-speckle, decimate',
+                    child: OutlinedButton.icon(
+                      onPressed: (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
+                      icon: const Icon(Icons.auto_fix_high),
+                      label: const Text('Optimize'),
+                    ),
                   ),
                 ),
                 const SizedBox(width: Insets.s),
@@ -208,6 +284,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   }
 
   void _showExportSheet() {
+    final cloudOnly = _scan.mesh.isEmpty;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF14171F),
@@ -221,16 +298,44 @@ class _ViewerScreenState extends State<ViewerScreen> {
             const SizedBox(height: Insets.s),
             const Text('Export to…',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            if (cloudOnly) ...[
+              const SizedBox(height: Insets.s),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+                child: Text(
+                  'Points-only scan — mesh formats (STL/GLB/glTF/USDZ) need '
+                  'triangulation, which is queued. PLY opens in MeshLab / '
+                  'CloudCompare; OBJ exports vertices without faces.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+              ),
+            ],
             const SizedBox(height: Insets.s),
             for (final f in ExportService.offered)
               ListTile(
-                leading: const Icon(Icons.description_outlined),
-                title: Text(f.label),
+                enabled: !cloudOnly || !ExportService.formatNeedsMesh(f),
+                leading: Icon(
+                  Icons.description_outlined,
+                  color: cloudOnly && ExportService.formatNeedsMesh(f)
+                      ? Colors.white24
+                      : null,
+                ),
+                title: Text(f.label,
+                    style: TextStyle(
+                        color: cloudOnly && ExportService.formatNeedsMesh(f)
+                            ? Colors.white24
+                            : null)),
+                subtitle: cloudOnly && ExportService.formatNeedsMesh(f)
+                    ? const Text('needs mesh', style: TextStyle(fontSize: 11))
+                    : null,
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _doExport(f);
-                },
+                onTap: (cloudOnly && ExportService.formatNeedsMesh(f))
+                    ? null
+                    : () {
+                        Navigator.pop(ctx);
+                        _doExport(f);
+                      },
               ),
             const Divider(height: 1),
             ListTile(
@@ -308,9 +413,18 @@ class _Stat extends StatelessWidget {
 
 /// A compact vertical toggle for the four shade modes, floated over the viewport.
 class _ModeSelector extends StatelessWidget {
-  const _ModeSelector({required this.mode, required this.onChanged});
+  const _ModeSelector({
+    required this.mode,
+    required this.onChanged,
+    this.meshAvailable = true,
+  });
   final ShadeMode mode;
   final ValueChanged<ShadeMode> onChanged;
+
+  /// False for cloud-only scans: solid/wire/heatmap shade triangles, which a
+  /// points-only scan doesn't have — those modes render identically to Points,
+  /// so they're disabled instead of pretending to work.
+  final bool meshAvailable;
 
   @override
   Widget build(BuildContext context) {
@@ -326,12 +440,20 @@ class _ModeSelector extends StatelessWidget {
         children: [
           for (final m in ShadeMode.values)
             Tooltip(
-              message: m.label,
+              message: !meshAvailable && m != ShadeMode.points
+                  ? '${m.label} — needs a mesh'
+                  : m.label,
               child: IconButton(
                 visualDensity: VisualDensity.compact,
                 iconSize: 20,
-                color: m == mode ? const Color(0xFF4CC2FF) : Colors.white54,
-                onPressed: () => onChanged(m),
+                color: m == mode
+                    ? const Color(0xFF4CC2FF)
+                    : (!meshAvailable && m != ShadeMode.points
+                        ? Colors.white24
+                        : Colors.white54),
+                onPressed: (!meshAvailable && m != ShadeMode.points)
+                    ? null
+                    : () => onChanged(m),
                 icon: Icon(m.icon),
               ),
             ),
