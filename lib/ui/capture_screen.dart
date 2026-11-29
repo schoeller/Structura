@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../mesh/scan_processor.dart';
@@ -36,6 +38,15 @@ class _CaptureScreenState extends State<CaptureScreen> {
   }
 
   Future<void> _begin() async {
+    // ARCore needs the runtime camera permission before the session can resume.
+    final status = await Permission.camera.request();
+    if (!status.isGranted) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Camera permission is required to scan.')));
+      Navigator.of(context).pop();
+      return;
+    }
     await _channel.start();
     _sub = _channel.events().listen((e) {
       if (!mounted) return;
@@ -98,10 +109,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          // The native AR camera + live depth-mesh overlay renders here. Until the
-          // plugin is wired, this is a placeholder so the HUD is developable in
-          // the simulator.
-          const Positioned.fill(child: _ArSurfacePlaceholder()),
+          // The native AR camera + live depth overlay renders here (Android).
+          // Elsewhere (simulator / desktop) the honest placeholder stays, since
+          // capture needs a real ARCore device anyway.
+          const Positioned.fill(child: _ArSurface()),
 
           // top bar
           SafeArea(
@@ -228,6 +239,22 @@ class _FinishingIndicator extends StatelessWidget {
         Text(label, style: const TextStyle(color: Colors.white70)),
       ],
     );
+  }
+}
+
+/// The native capture surface. On Android this hosts the ARCore GL view
+/// (`structura/ar_view` platform view — camera background + depth PiP + the
+/// fusion feed). Everywhere else, the honest placeholder: capture needs a
+/// real device with a depth API regardless.
+class _ArSurface extends StatelessWidget {
+  const _ArSurface();
+
+  @override
+  Widget build(BuildContext context) {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      return const AndroidView(viewType: 'structura/ar_view');
+    }
+    return const _ArSurfacePlaceholder();
   }
 }
 
