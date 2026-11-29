@@ -21,7 +21,8 @@ void main() {
     expect(
         vLines.first, startsWith('v 0.000000 0.000000 0.000000 1.000000'),
         reason: 'position + vertex colour in one record');
-    expect(obj, contains('1.0 0.0 0.0 1.0 0.0 0.0'), reason: 'vertex colours present');
+    expect(obj, contains('1.000000 0.000000 0.000000 0.000000 1.000000'),
+        reason: 'vertex colours present');
     expect(obj, isNot(contains('f ')), reason: 'no faces exist in a point cloud');
     // guard against the old header-only bug: body must be substantial
     expect(obj.length, greaterThan(200));
