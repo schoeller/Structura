@@ -91,8 +91,10 @@ class ArDepthRenderer(
   }
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
+    // Depth test stays OFF for the camera background (a fullscreen quad has
+    // nothing to depth-test against); the point inset enables it per-frame.
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
 
     bgProgram = buildProgram(BG_VERTEX, BG_FRAGMENT)
     bgPosition = GLES20.glGetAttribLocation(bgProgram, "aPosition")
@@ -248,6 +250,8 @@ class ArDepthRenderer(
       bgUvBuf.put(bgUvArray)
       bgUvBuf.position(0)
     }
+    // Background must never depth-test — the inset leaves depth values behind.
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
     GLES20.glUseProgram(bgProgram)
@@ -308,24 +312,27 @@ class ArDepthRenderer(
     GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
     GLES20.glScissor(24, 24, insetW, insetH)
     GLES20.glViewport(24, 24, insetW, insetH)
-    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
-    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    // Depth-test the inset: near points occlude far ones, so the cloud reads
+    // as a solid surface (a pumpkin) instead of a see-through jumble.
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    GLES20.glDepthFunc(GLES20.GL_LEQUAL)
 
     GLES20.glUseProgram(ptProgram)
     GLES20.glUniformMatrix4fv(ptMvpLoc, 1, false, ptMvpMat, 0)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
-    for (pass in 0..1) {
-      val halo = pass == 0
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), if (halo) 5f else 3.5f)
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), if (halo) 0.15f else 1f)
-      GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
-      GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
-      GLES20.glEnableVertexAttribArray(ptPosition)
-      GLES20.glEnableVertexAttribArray(ptColor)
-      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
-      GLES20.glDisableVertexAttribArray(ptPosition)
-      GLES20.glDisableVertexAttribArray(ptColor)
-    }
+    // Single pass, full colour: with depth testing the dark halo pass would
+    // only add mud.
+    GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), 3f)
+    GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), 1f)
+    GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
+    GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
+    GLES20.glEnableVertexAttribArray(ptPosition)
+    GLES20.glEnableVertexAttribArray(ptColor)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
+    GLES20.glDisableVertexAttribArray(ptPosition)
+    GLES20.glDisableVertexAttribArray(ptColor)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     GLES20.glViewport(0, 0, width, height)
     GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
