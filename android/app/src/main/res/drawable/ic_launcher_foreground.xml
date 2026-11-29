@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A wireframe triangle: measured geometry, the whole point of the app.
+     Content stays inside the adaptive-icon 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- mesh face -->
+    <path
+        android:fillColor="#B34FD1C5"
+        android:strokeColor="#4FD1C5"
+        android:strokeWidth="2"
+        android:pathData="M54,30 L77,73 L31,73 Z" />
+    <!-- interior mesh lines -->
+    <path
+        android:strokeColor="#4FD1C5"
+        android:strokeWidth="1.5"
+        android:pathData="M54,30 L54,73 M54,51 L31,73 M54,51 L77,73" />
+    <!-- scanned vertices -->
+    <path
+        android:fillColor="#E6FAF8"
+        android:pathData="M54,30 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" />
+    <path
+        android:fillColor="#E6FAF8"
+        android:pathData="M31,73 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" />
+    <path
+        android:fillColor="#E6FAF8"
+        android:pathData="M77,73 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" />
+</vector>

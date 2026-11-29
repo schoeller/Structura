@@ -6,7 +6,13 @@
 build/
 .flutter-plugins
 .flutter-plugins-dependencies
-pubspec.lock          # app (not a published package) — lock is regenerated
+# app (not a published package) — lock is regenerated on install
+pubspec.lock
+
+# Files the Flutter tool regenerates on every build
+**/GeneratedPluginRegistrant.*
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/ephemeral/
 
 # iOS
 ios/Pods/
