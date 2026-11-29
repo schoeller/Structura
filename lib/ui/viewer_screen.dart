@@ -6,6 +6,7 @@ import '../export/exporters.dart';
 import '../mesh/dedrift.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
+import '../storage/scan_store.dart';
 import 'mesh_view.dart';
 import 'theme.dart';
 
@@ -31,13 +32,51 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
   late DriftReport _drift = DeDrift.analyze(_scan.mesh);
 
+  /// Rename the scan. Persisted scans update in the store; unsaved (simulated)
+  /// scans rename in memory only.
+  Future<void> _rename() async {
+    final controller = TextEditingController(text: _scan.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename scan'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 60,
+          onSubmitted: (v) => Navigator.of(context).pop(v),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.of(context).pop(controller.text),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty || name.trim() == _scan.name) {
+      return;
+    }
+    setState(() => _scan.name = name.trim());
+    try {
+      await ScanStore.rename(_scan.id, _scan.name);
+    } catch (_) {
+      // Unsaved (simulated) scan — in-memory rename is enough.
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final m = _scan.mesh;
     final dims = m.dimensions();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Scan'),
+        title: GestureDetector(
+          onTap: _rename,
+          child: Text(_scan.name),
+        ),
         actions: [
           IconButton(
             onPressed: _busy ? null : _showExportSheet,

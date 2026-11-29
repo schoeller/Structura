@@ -4,11 +4,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
+import '../storage/scan_store.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
 
@@ -33,6 +35,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
   bool _scanning = false;
   bool _finishing = false;
   ProcessStage? _processStage;
+  ScanGeo? _scanGeo;
 
   @override
   void initState() {
@@ -50,6 +53,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
       Navigator.of(context).pop();
       return;
     }
+    // Opt-in geotag: position + compass at session start give the full
+    // ARCore-world → East-North-Up alignment (see ScanGeo). Never blocks,
+    // never fails a scan.
+    _scanGeo = await _fetchGeo();
     await _channel.start();
     _sub = _channel.events().listen((e) {
       if (!mounted) return;
@@ -60,6 +67,38 @@ class _CaptureScreenState extends State<CaptureScreen> {
       });
     });
     setState(() => _scanning = true);
+  }
+
+  /// Position + heading for the geotag, only when the user opted in. Any
+  /// failure (permission, GPS off, timeout) degrades to an untagged scan.
+  Future<ScanGeo?> _fetchGeo() async {
+    try {
+      if (!await ScanStore.geotagEnabled()) return null;
+      final loc = await Permission.locationWhenInUse.request();
+      if (!loc.isGranted) return null;
+      if (!await Geolocator.isLocationServiceEnabled()) return null;
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.medium,
+          timeLimit: Duration(seconds: 10),
+        ),
+      );
+      final heading = ((pos.heading % 360) + 360) % 360;
+      return ScanGeo(
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        altitude: pos.altitude,
+        horizontalAccuracy: pos.accuracy,
+        verticalAccuracy: pos.altitudeAccuracy,
+        headingDegrees: heading,
+        // ARCore -Z ≈ initial facing (bearing `heading`); +X is 90° clockwise
+        // from it, so its bearing from East equals the heading itself.
+        worldYawOffsetDegrees: heading,
+        capturedAt: DateTime.now(),
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> _finish() async {
@@ -77,6 +116,20 @@ class _CaptureScreenState extends State<CaptureScreen> {
           if (mounted) setState(() => _processStage = stage);
         },
       );
+      // Auto-save: a finished scan is never lost to a forgotten tap. Assign
+      // the geotag (if any), persist, and surface failures without blocking.
+      // Simulated scans stay unsaved — they're demos, not captures.
+      scan.geo = _scanGeo;
+      if (!_channel.simulate) {
+        try {
+          await ScanStore.save(scan);
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Scan could not be saved: $e')));
+          }
+        }
+      }
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => ViewerScreen(scan: scan)),

@@ -1,0 +1,256 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' show Size;
+
+import 'package:path/path.dart' as p;
+import 'package:vector_math/vector_math_64.dart' as vm;
+import 'package:path_provider/path_provider.dart';
+
+import '../capture/capture_channel.dart';
+import '../model/scan.dart';
+import '../ui/mesh_view.dart' show renderScanToPng;
+
+/// One-line summary for the home grid — no geometry parsing.
+class ScanSummary {
+  ScanSummary({
+    required this.id,
+    required this.name,
+    required this.createdAt,
+    required this.quality,
+    required this.pointCount,
+    required this.triangleCount,
+    required this.thumbPath,
+    required this.hasGeo,
+  });
+
+  final String id;
+  final String name;
+  final DateTime createdAt;
+  final String quality;
+  final int pointCount;
+  final int triangleCount;
+  final String? thumbPath; // null when the render failed at save time
+  final bool hasGeo;
+}
+
+/// Local scan persistence: one directory per scan under
+/// `<documents>/scans/<id>/` — `scan.json` metadata, `mesh.stm1` +
+/// `cloud.stc1` (the same binary codecs the capture channel uses), a
+/// `thumb.png` render, and a `scan.geojson` sidecar when the scan is
+/// geotagged. Listing reads only the metadata, so the home grid never parses
+/// geometry.
+///
+/// The save root is injectable (`setOverrideRoot`) so tests run without the
+/// path_provider platform channel.
+class ScanStore {
+  ScanStore._();
+
+  static Directory? _overrideRoot;
+
+  /// Call in tests to point the store at a temp directory.
+  static void setOverrideRoot(Directory? dir) => _overrideRoot = dir;
+
+  static Future<Directory> root() async {
+    final override = _overrideRoot;
+    if (override != null) return override;
+    final docs = await getApplicationDocumentsDirectory();
+    return Directory(p.join(docs.path, 'scans'));
+  }
+
+  static Directory _scanDir(Directory base, String id) =>
+      Directory(p.join(base.path, id));
+
+  // ── save ─────────────────────────────────────────────────────────────────
+
+  /// Persist [scan]. Creates the directory, writes metadata + geometry + a
+  /// best-effort thumbnail + a GeoJSON sidecar when geotagged. Returns the
+  /// scan's directory path. Throws on I/O failure — callers decide how hard
+  /// to treat that (the capture screen shows a snackbar, the viewer keeps the
+  /// scan open).
+  static Future<String> save(Scan scan) async {
+    final base = await root();
+    await base.create(recursive: true);
+    final dir = _scanDir(base, scan.id);
+    await dir.create(recursive: true);
+
+    // geometry
+    await File(p.join(dir.path, 'mesh.stm1'))
+        .writeAsBytes(MeshCodec.encodeMesh(scan.mesh), flush: true);
+    if (scan.pointCloud != null) {
+      await File(p.join(dir.path, 'cloud.stc1'))
+          .writeAsBytes(MeshCodec.encodeCloud(scan.pointCloud!), flush: true);
+    }
+
+    // thumbnail — best effort; a failed render must never lose a scan
+    try {
+      final png = await renderScanToPng(scan, size: const Size(480, 360));
+      await File(p.join(dir.path, 'thumb.png')).writeAsBytes(png, flush: true);
+    } catch (_) {
+      // no thumbnail this time; the list shows a placeholder
+    }
+
+    // metadata (last, so its presence means the scan is complete)
+    final m = scan.mesh;
+    final bbox = m.isEmpty
+        ? (scan.pointCloud == null || scan.pointCloud!.isEmpty
+            ? null
+            : _extents(scan.pointCloud!.dimensions()))
+        : _extents(m.dimensions());
+    final meta = {
+      'version': 1,
+      'id': scan.id,
+      'name': scan.name,
+      'createdAt': scan.createdAt.toIso8601String(),
+      'quality': scan.quality.name,
+      'gravityAligned': scan.gravityAligned,
+      'triangleCount': m.indices.length ~/ 3,
+      'pointCount': scan.pointCloud?.count ?? 0,
+      if (bbox != null)
+        'bboxMeters': {
+          'x': bbox[0], 'y': bbox[1], 'z': bbox[2],
+        },
+      if (scan.geo != null) 'geo': scan.geo!.toJson(),
+    };
+    await File(p.join(dir.path, 'scan.json'))
+        .writeAsString(json.encode(meta), flush: true);
+
+    // GeoJSON sidecar for geotagged scans (lon, lat, alt — RFC 7946 order)
+    if (scan.geo != null) {
+      final g = scan.geo!;
+      final geojson = {
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [g.longitude, g.latitude, g.altitude],
+        },
+        'properties': {
+          'name': scan.name,
+          'capturedAt': g.capturedAt.toIso8601String(),
+          'horizontalAccuracyMeters': g.horizontalAccuracy,
+          'headingDegrees': g.headingDegrees,
+        },
+      };
+      await File(p.join(dir.path, 'scan.geojson'))
+          .writeAsString(json.encode(geojson), flush: true);
+    }
+    return dir.path;
+  }
+
+  // ── list / load / delete / rename ────────────────────────────────────────
+
+  static Future<List<ScanSummary>> list() async {
+    final base = await root();
+    if (!await base.exists()) return [];
+    final summaries = <ScanSummary>[];
+    await for (final dir in base.list()) {
+      if (dir is! Directory) continue;
+      final metaFile = File(p.join(dir.path, 'scan.json'));
+      if (!await metaFile.exists()) continue;
+      try {
+        final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+        final thumb = File(p.join(dir.path, 'thumb.png'));
+        summaries.add(ScanSummary(
+          id: j['id'] as String,
+          name: j['name'] as String,
+          createdAt: DateTime.parse(j['createdAt'] as String),
+          quality: j['quality'] as String,
+          pointCount: (j['pointCount'] as num?)?.toInt() ?? 0,
+          triangleCount: (j['triangleCount'] as num?)?.toInt() ?? 0,
+          thumbPath: await thumb.exists() ? thumb.path : null,
+          hasGeo: j['geo'] != null,
+        ));
+      } catch (_) {
+        // Corrupt metadata: skip rather than break the whole grid.
+      }
+    }
+    summaries.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return summaries;
+  }
+
+  static Future<Scan> load(String id) async {
+    final base = await root();
+    final dir = _scanDir(base, id);
+    final j =
+        json.decode(await File(p.join(dir.path, 'scan.json')).readAsString())
+            as Map<String, dynamic>;
+    final meshBlob = await File(p.join(dir.path, 'mesh.stm1')).readAsBytes();
+    final cloudFile = File(p.join(dir.path, 'cloud.stc1'));
+    final cloudBlob =
+        await cloudFile.exists() ? await cloudFile.readAsBytes() : null;
+
+    return Scan(
+      id: j['id'] as String,
+      name: j['name'] as String,
+      createdAt: DateTime.parse(j['createdAt'] as String),
+      quality: CaptureQuality.values.firstWhere(
+        (q) => q.name == j['quality'],
+        orElse: () => CaptureQuality.unknown,
+      ),
+      gravityAligned: j['gravityAligned'] as bool? ?? false,
+      geo: j['geo'] == null
+          ? null
+          : ScanGeo.fromJson(j['geo'] as Map<String, dynamic>),
+      mesh: MeshCodec.decodeMesh(meshBlob),
+      pointCloud:
+          cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
+    );
+  }
+
+  static Future<void> delete(String id) async {
+    final base = await root();
+    final dir = _scanDir(base, id);
+    if (await dir.exists()) await dir.delete(recursive: true);
+  }
+
+  static Future<void> rename(String id, String name) async {
+    final base = await root();
+    final metaFile = File(p.join(_scanDir(base, id).path, 'scan.json'));
+    if (!await metaFile.exists()) return; // unsaved (simulated) scan — no-op
+    final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    j['name'] = name;
+    await metaFile.writeAsString(json.encode(j), flush: true);
+    // Keep the GeoJSON sidecar's title in step too, when present.
+    final geoFile = File(p.join(_scanDir(base, id).path, 'scan.geojson'));
+    if (await geoFile.exists()) {
+      final g = json.decode(await geoFile.readAsString()) as Map<String, dynamic>;
+      (g['properties'] as Map<String, dynamic>)['name'] = name;
+      await geoFile.writeAsString(json.encode(g), flush: true);
+    }
+  }
+
+  // ── settings (geotag toggle lives here — no extra plugin) ────────────────
+
+  static Future<File> _settingsFile() async {
+    final base = await root();
+    await base.create(recursive: true);
+    return File(p.join(base.path, 'settings.json'));
+  }
+
+  static Future<bool> geotagEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return false;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['geotag'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setGeotagEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['geotag'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
+  // ── helpers ──────────────────────────────────────────────────────────────
+
+  /// Vector3 extents → [x, y, z] list for the metadata JSON.
+  static List<double> _extents(vm.Vector3 d) => [d.x, d.y, d.z];
+}
