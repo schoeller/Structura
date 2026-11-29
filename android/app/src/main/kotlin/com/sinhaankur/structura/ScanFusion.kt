@@ -44,10 +44,20 @@ class ScanFusion {
     val fy: Float,
     val cx: Float,
     val cy: Float,
+    val colorR: Float, // scan-direction hue at capture time (see renderer)
+    val colorG: Float,
+    val colorB: Float,
   )
 
   @Volatile var voxelSizeMeters = 0.03f
   @Volatile private var listener: ProgressListener? = null
+
+  /** Worker-thread callback: interleaved xyzrgb snapshot + point count. */
+  fun setSnapshotListener(l: ((FloatArray, Int) -> Unit)?) {
+    snapshotListener = l
+  }
+
+  @Volatile private var snapshotListener: ((FloatArray, Int) -> Unit)? = null
 
   private val thread = HandlerThread("structura-fusion").apply { start() }
   private val handler = Handler(thread.looper)
@@ -94,7 +104,9 @@ class ScanFusion {
             if (voxels.size < hardCap) {
               val key = key(reusableWorld[0], reusableWorld[1], reusableWorld[2], vs)
               if (!voxels.containsKey(key)) {
-                voxels[key] = floatArrayOf(reusableWorld[0], reusableWorld[1], reusableWorld[2])
+                voxels[key] = floatArrayOf(
+                    reusableWorld[0], reusableWorld[1], reusableWorld[2],
+                    f.colorR, f.colorG, f.colorB)
               }
             }
           }
@@ -103,12 +115,14 @@ class ScanFusion {
         v += 2
       }
       maybeEmitProgress()
+      maybeEmitSnapshot()
     } finally {
       pending.decrementAndGet()
     }
   }
 
   private var framesSinceProgress = 0
+  private var framesSinceSnapshot = 0
 
   private fun maybeEmitProgress() {
     if (++framesSinceProgress < 12) return
@@ -119,6 +133,46 @@ class ScanFusion {
       l.onProgress((n.toDouble() / coverageBudget).coerceAtMost(1.0), n)
     }
   }
+
+  /**
+   * Publish an interleaved xyzrgb snapshot for the GL preview, throttled to
+   * roughly twice a second so uploading never fights the worker. Subsamples
+   * when the cloud grows beyond the preview budget — [pack] (the export path)
+   * always sees every point.
+   */
+  private fun maybeEmitSnapshot() {
+    if (++framesSinceSnapshot < 30) return
+    framesSinceSnapshot = 0
+    val l = snapshotListener ?: return
+    val n = voxels.size
+    if (n == 0) return
+    val stride = if (n > previewBudget) n / previewBudget else 1
+    val out: FloatArray = if (stride == 1) {
+      FloatArray(n * 6)
+    } else {
+      FloatArray((n / stride + 1) * 6)
+    }
+    var i = 0
+    var seen = 0
+    for (p in voxels.values) {
+      if (stride > 1) {
+        seen++
+        if (seen % stride != 0) continue
+      }
+      if (i + 6 > out.size) break
+      out[i++] = p[0]
+      out[i++] = p[1]
+      out[i++] = p[2]
+      out[i++] = p[3]
+      out[i++] = p[4]
+      out[i++] = p[5]
+    }
+    val count = i / 6
+    if (count > 0) l(out, count)
+  }
+
+  /** Preview snapshot budget (points) — export keeps everything. */
+  private val previewBudget = 300_000
 
   /**
    * Snapshot the fused cloud. [onPacked] runs ON THE WORKER THREAD with a

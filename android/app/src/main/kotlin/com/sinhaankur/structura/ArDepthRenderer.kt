@@ -4,8 +4,11 @@ import android.app.Activity
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.util.Log
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
+import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
@@ -14,6 +17,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.atan2
 
 /**
  * ArDepthRenderer — the GL loop behind the capture screen's platform view.
@@ -21,13 +25,13 @@ import javax.microedition.khronos.opengles.GL10
  * Owns ALL ARCore session calls (ARCore requires a single thread): the renderer
  * creates/configures/resumes the session when the plugin raises its start flag,
  * draws the camera background every frame, copies a depth image every other
- * frame to [ScanFusion], and colorizes a copy as a picture-in-picture depth
- * readout so the user sees *what depth sees*, not just the camera.
+ * frame to [ScanFusion], and — the part the user judges scan coverage by —
+ * renders the fused point cloud **in place**, transformed by the current camera
+ * so scanned surfaces materialize around you aligned with reality.
  *
- * The depth PiP is intentionally a separate inset (not warp-aligned onto the
- * camera image): exact depth-to-color alignment needs per-frame coordinate
- * transforms per pixel; the inset is honest and cheap. Alignment is a later
- * polish.
+ * Points are coloured by the direction the phone was facing when that surface
+ * was captured (hue over 360°). Circling an object paints it with every hue;
+ * a missing hue is an angle you haven't scanned yet.
  */
 class ArDepthRenderer(
   private val activity: Activity,
@@ -38,74 +42,75 @@ class ArDepthRenderer(
   private var width = 1
   private var height = 1
   private var frameIndex = 0
-  private var pipTexture = 0
-  private var pipW = 0
-  private var pipH = 0
+  private var cameraTexture = 0
 
-  // DEPTH16 copy handed to the fusion worker and the colorizer (reused).
+  // DEPTH16 copy handed to the fusion worker (reused per-size).
   private var depthCopy: ByteBuffer? = null
   private var depthCopyW = 0
   private var depthCopyH = 0
   private var depthCopyStride = 0
-  private val colorBuf = ByteBuffer.allocateDirect(640 * 480 * 4)
 
   // ── camera background program ────────────────────────────────────────────
   private var bgProgram = 0
   private var bgPosition = 0
   private var bgTexCoord = 0
-  private var cameraTexture = 0
   private var bgPosBuf: FloatBuffer = floatBuffer(
       floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
-  // Heap-backed: transformCoordinates2d writes via the float[] overload, then
-  // the array is copied into the GL buffer. (Direct buffers have no backing
-  // array — .array() on them throws UnsupportedOperationException.)
   private val bgUvArray = FloatArray(8)
   private var bgUvBuf: FloatBuffer = floatBuffer(bgUvArray)
 
-  // ── depth pip program ────────────────────────────────────────────────────
-  private var pipProgram = 0
-  private var pipPosition = 0
-  private var pipTexCoord = 0
-  private var pipPosBuf: FloatBuffer
-  private var pipUvBuf: FloatBuffer = floatBuffer(
-      floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
+  // ── fused-point preview program ──────────────────────────────────────────
+  private var ptProgram = 0
+  private var ptPosition = 0
+  private var ptColor = 0
+  private var ptMvpLoc = 0
+  private var ptVbo = 0
+  private var ptVboCapacity = 0 // in points
+  private var ptCount = 0
+  private val ptMvpMat = FloatArray(16)
+  private val ptProj = FloatArray(16)
+  private val ptView = FloatArray(16)
+
+  // Snapshot hand-off: the fusion worker publishes, this thread uploads.
+  private val uploadLock = Any()
+  private var uploadData: FloatArray? = null
+  private var uploadCount = 0
+  private var previewAnnounced = false
 
   init {
-    // Bottom-left inset: honest depth readout, no warp-alignment pretense.
-    pipPosBuf = floatBuffer(floatArrayOf(-0.96f, -0.92f, -0.30f, -0.92f, -0.96f, -0.42f, -0.30f, -0.42f))
+    plugin.fusion.setSnapshotListener { data, count ->
+      synchronized(uploadLock) {
+        uploadData = data
+        uploadCount = count
+      }
+    }
   }
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
     GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+
     bgProgram = buildProgram(BG_VERTEX, BG_FRAGMENT)
     bgPosition = GLES20.glGetAttribLocation(bgProgram, "aPosition")
     bgTexCoord = GLES20.glGetAttribLocation(bgProgram, "aTexCoord")
 
-    pipProgram = buildProgram(TEX_VERTEX, TEX_FRAGMENT)
-    pipPosition = GLES20.glGetAttribLocation(pipProgram, "aPosition")
-    pipTexCoord = GLES20.glGetAttribLocation(pipProgram, "aTexCoord")
+    ptProgram = buildProgram(PT_VERTEX, PT_FRAGMENT)
+    ptPosition = GLES20.glGetAttribLocation(ptProgram, "aPosition")
+    ptColor = GLES20.glGetAttribLocation(ptProgram, "aColor")
+    ptMvpLoc = GLES20.glGetUniformLocation(ptProgram, "uMVP")
 
-    val tex = IntArray(1)
-    GLES20.glGenTextures(1, tex, 0)
-    cameraTexture = tex[0]
+    val cam = IntArray(1)
+    GLES20.glGenTextures(1, cam, 0)
+    cameraTexture = cam[0]
     GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
         GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
         GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
 
-    val pip = IntArray(1)
-    GLES20.glGenTextures(1, pip, 0)
-    pipTexture = pip[0]
-    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pipTexture)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
-        GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
-        GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
-        GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
-        GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    val vbo = IntArray(1)
+    GLES20.glGenBuffers(1, vbo, 0)
+    ptVbo = vbo[0]
   }
 
   override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -163,12 +168,8 @@ class ArDepthRenderer(
     }
 
     drawCameraBackground(frame)
-    if (frameIndex % 2 == 0) copyDepth(frame, session)
-    // Refresh the PiP texture periodically, but DRAW it every frame — the
-    // full-screen camera quad is drawn before it and would otherwise cover it
-    // between refreshes (perceived as flicker).
-    if (frameIndex % 4 == 1) uploadDepthPip()
-    if (pipReady) drawDepthPip()
+    if (frameIndex % 2 == 0) copyDepth(frame)
+    drawPointPreview(frame)
     frameIndex++
   }
 
@@ -255,9 +256,63 @@ class ArDepthRenderer(
     GLES20.glDisableVertexAttribArray(bgTexCoord)
   }
 
-  // ── depth: copy → fusion, colorize → pip ─────────────────────────────────
+  // ── fused-point preview ──────────────────────────────────────────────────
 
-  private fun copyDepth(frame: Frame, session: Session) {
+  private fun drawPointPreview(frame: Frame) {
+    val data = synchronized(uploadLock) {
+      val d = uploadData
+      uploadData = null
+      val n = uploadCount
+      d to n
+    }
+    if (data.first != null) {
+      uploadPoints(data.first!!, data.second)
+    }
+    if (ptCount == 0) return
+    if (!previewAnnounced) {
+      previewAnnounced = true
+      status("Preview ✓ — point colour = scan direction; circle the object to fill gaps.")
+    }
+
+    frame.camera.getProjectionMatrix(ptProj, 0, 0.03f, 40f)
+    frame.camera.getViewMatrix(ptView, 0)
+    Matrix.multiplyMM(ptMvpMat, 0, ptProj, 0, ptView, 0)
+
+    GLES20.glUseProgram(ptProgram)
+    GLES20.glUniformMatrix4fv(ptMvpLoc, 1, false, ptMvpMat, 0)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
+    GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
+    GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
+    GLES20.glEnableVertexAttribArray(ptPosition)
+    GLES20.glEnableVertexAttribArray(ptColor)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
+    GLES20.glDisableVertexAttribArray(ptPosition)
+    GLES20.glDisableVertexAttribArray(ptColor)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+  }
+
+  private fun uploadPoints(data: FloatArray, count: Int) {
+    if (count <= 0 || data.size < count * 6) return
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
+    if (ptVboCapacity < count) {
+      // Grow geometrically to avoid re-allocating every snapshot.
+      val capacity = (count * 3 / 2).coerceAtLeast(4096)
+      GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, capacity * 24, null, GLES20.GL_DYNAMIC_DRAW)
+      ptVboCapacity = capacity
+    }
+    // Interleaved xyzrgb lives in data already; upload the used prefix.
+    val buf = ByteBuffer.allocateDirect(count * 24).order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+    buf.put(data, 0, count * 6)
+    buf.position(0)
+    GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, count * 24, buf)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+    ptCount = count
+  }
+
+  // ── depth: copy → fusion ─────────────────────────────────────────────────
+
+  private fun copyDepth(frame: Frame) {
     if (frame.camera.trackingState != TrackingState.TRACKING) return
     val depth = try {
       frame.acquireDepthImage16Bits()
@@ -293,10 +348,16 @@ class ArDepthRenderer(
       val sx = if (dims[0] > 0) w.toFloat() / dims[0] else 1f
       val sy = if (dims[1] > 0) h.toFloat() / dims[1] else 1f
 
+      // Point colour = scan direction: hue over the camera's yaw at capture.
+      val z = frame.camera.pose.zAxis
+      val hue = ((atan2(z[0], z[2]) + Math.PI.toFloat()) / (2f * Math.PI.toFloat())).coerceIn(0f, 1f)
+      val (cr, cg, cb) = hsvToRgb(hue, 0.7f, 1f)
+
       plugin.fusion.submit(
           ScanFusion.DepthFrame(
               copy, w, h, stride, frame.camera.pose,
-              focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy))
+              focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy,
+              cr, cg, cb))
       depthSeen = true
       status("Depth ✓ — scanning…")
     } finally {
@@ -305,62 +366,21 @@ class ArDepthRenderer(
   }
 
   @Volatile private var depthSeen = false
-  @Volatile private var pipReady = false
 
-  private fun uploadDepthPip() {
-    val copy = depthCopy ?: return
-    val w = depthCopyW
-    val h = depthCopyH
-    if (w == 0 || h == 0) return
-    if (w * h * 4 > colorBuf.capacity()) return // defensive; D_16 max is documented ≤640×480
-    val stride = depthCopyStride
-    colorBuf.clear()
-    // Theme ramp: far = deep teal (#4FD1C5-ish) → near = warm amber.
-    var v = 0
-    while (v < h) {
-      var u = 0
-      val row = v * stride
-      while (u < w) {
-        val i = row + u * 2
-        val mm = (copy.get(i).toInt() and 0xFF) or ((copy.get(i + 1).toInt() and 0xFF) shl 8)
-        when {
-          mm == 0 -> colorBuf.put(BG_PIX)
-          else -> {
-            val t = ((mm - 200f) / 3800f).coerceIn(0f, 1f)
-            colorBuf.put((79f + (255f - 79f) * t).toInt().toByte())
-            colorBuf.put((209f + (180f - 209f) * t).toInt().toByte())
-            colorBuf.put((197f + (84f - 197f) * t).toInt().toByte())
-            colorBuf.put(0xFF.toByte())
-          }
-        }
-        u++
-      }
-      v++
+  private fun hsvToRgb(h: Float, s: Float, v: Float): FloatArray {
+    val i = (h * 6).toInt()
+    val f = h * 6 - i
+    val p = v * (1 - s)
+    val q = v * (1 - f * s)
+    val t = v * (1 - (1 - f) * s)
+    return when (i % 6) {
+      0 -> floatArrayOf(v, t, p)
+      1 -> floatArrayOf(q, v, p)
+      2 -> floatArrayOf(p, v, t)
+      3 -> floatArrayOf(p, q, v)
+      4 -> floatArrayOf(t, p, v)
+      else -> floatArrayOf(v, p, q)
     }
-    colorBuf.flip()
-
-    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pipTexture)
-    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
-        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, colorBuf)
-    pipReady = true
-  }
-
-  private fun drawDepthPip() {
-    GLES20.glEnable(GLES20.GL_BLEND)
-    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-    GLES20.glUseProgram(pipProgram)
-    pipPosBuf.position(0)
-    GLES20.glVertexAttribPointer(pipPosition, 2, GLES20.GL_FLOAT, false, 0, pipPosBuf)
-    pipUvBuf.position(0)
-    GLES20.glVertexAttribPointer(pipTexCoord, 2, GLES20.GL_FLOAT, false, 0, pipUvBuf)
-    GLES20.glEnableVertexAttribArray(pipPosition)
-    GLES20.glEnableVertexAttribArray(pipTexCoord)
-    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-    GLES20.glDisableVertexAttribArray(pipPosition)
-    GLES20.glDisableVertexAttribArray(pipTexCoord)
-    GLES20.glDisable(GLES20.GL_BLEND)
   }
 
   fun shutdown() {
@@ -395,7 +415,6 @@ class ArDepthRenderer(
 
   companion object {
     private val NDC_QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
-    private val BG_PIX = byteArrayOf(16, 24, 32, 255.toByte())
 
     private const val BG_VERTEX = """
         attribute vec4 aPosition;
@@ -417,22 +436,23 @@ class ArDepthRenderer(
         }
     """
 
-    private const val TEX_VERTEX = """
-        attribute vec4 aPosition;
-        attribute vec2 aTexCoord;
-        varying vec2 vTexCoord;
+    private const val PT_VERTEX = """
+        attribute vec3 aPosition;
+        attribute vec3 aColor;
+        uniform mat4 uMVP;
+        varying vec3 vColor;
         void main() {
-          gl_Position = aPosition;
-          vTexCoord = aTexCoord;
+          gl_Position = uMVP * vec4(aPosition, 1.0);
+          gl_PointSize = 3.0;
+          vColor = aColor;
         }
     """
 
-    private const val TEX_FRAGMENT = """
+    private const val PT_FRAGMENT = """
         precision mediump float;
-        uniform sampler2D uTexture;
-        varying vec2 vTexCoord;
+        varying vec3 vColor;
         void main() {
-          gl_FragColor = texture2D(uTexture, vTexCoord);
+          gl_FragColor = vec4(vColor, 1.0);
         }
     """
   }
