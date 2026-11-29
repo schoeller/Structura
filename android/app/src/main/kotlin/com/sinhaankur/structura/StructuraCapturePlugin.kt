@@ -1,6 +1,9 @@
 package com.sinhaankur.structura
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Session
@@ -12,27 +15,43 @@ import io.flutter.plugin.common.MethodChannel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Android capture bridge — ARCore Depth API.
  *
  * Implements the `structura/capture` MethodChannel + `structura/capture/events`
  * EventChannel that lib/capture/capture_channel.dart talks to. Depth comes from
- * ARCore's [com.google.ar.core.Frame.acquireDepthImage16Bits]; we back-project it
- * to a world point cloud each frame, fuse into a TSDF-style voxel grid, and march
- * a mesh at finish. Devices without a ToF sensor still work (depth-from-motion),
- * labelled honestly as such.
+ * ARCore's [com.google.ar.core.Frame.acquireDepthImage16Bits]; [ArDepthRenderer]
+ * (the `structura/ar_view` platform view) owns the render loop: camera
+ * background, depth PiP, and per-frame depth copies fed to [ScanFusion], which
+ * voxel-hashes world points. `finish` packs the fused cloud into an STC1 blob
+ * (plus an empty STM1 mesh — meshing/marching cubes is the next build).
  *
- * Wire-up: register from MainActivity.configureFlutterEngine():
- *   StructuraCapturePlugin(this).register(flutterEngine.dartExecutor.binaryMessenger)
+ * Threading contract: ARCore session calls happen ONLY on the GL render thread.
+ * Channel calls arrive on the platform thread and communicate through volatile
+ * flags ([glStartRequested], [glCancelRequested], [finishRequest]) the renderer
+ * consumes each frame; `finish` synchronizes on a latch.
  */
 class StructuraCapturePlugin(private val activity: Activity) :
-    MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+    MethodChannel.MethodCallHandler, EventChannel.StreamHandler, ScanFusion.ProgressListener {
 
-  private var session: Session? = null
   private var eventSink: EventChannel.EventSink? = null
   private var frameCount = 0
-  private var hasTof = false
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  val fusion = ScanFusion().apply { setProgressListener(this@StructuraCapturePlugin) }
+
+  // ── session state machine — session touched only on the GL thread ────────
+  @Volatile var glSession: Session? = null
+  @Volatile var glStartRequested = false
+    private set
+  @Volatile private var glPauseRequested = false
+  @Volatile private var glResumeRequested = false
+  @Volatile private var cancelRequested = false
+  @Volatile private var finishRequest: FinishRequest? = null
+  @Volatile private var pendingVoxelSize = 0.03f
 
   fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
     MethodChannel(messenger, "structura/capture").setMethodCallHandler(this)
@@ -42,15 +61,28 @@ class StructuraCapturePlugin(private val activity: Activity) :
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
       "querySupport" -> querySupport(result)
-      "start" -> { start(); result.success(null) }
-      "pause" -> { session?.pause(); result.success(null) }
-      "resume" -> { session?.resume(); result.success(null) }
+      "start" -> {
+        start((call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f)
+        result.success(null)
+      }
+      "pause" -> { glPauseRequested = true; result.success(null) }
+      "resume" -> { glResumeRequested = true; result.success(null) }
       "finish" -> result.success(finish())
-      "cancel" -> { session?.close(); session = null; result.success(null) }
+      "cancel" -> { cancelRequested = true; result.success(null) }
       "requestInstall" -> requestInstall(result)
       else -> result.notImplemented()
     }
   }
+
+  private fun start(voxelSize: Float) {
+    pendingVoxelSize = voxelSize
+    fusion.voxelSizeMeters = voxelSize
+    fusion.reset()
+    frameCount = 0
+    glStartRequested = true
+  }
+
+  // ── support query (async availability — see querySupport docs) ───────────
 
   /**
    * Async availability check. `checkAvailability()` (sync) can answer
@@ -79,7 +111,6 @@ class StructuraCapturePlugin(private val activity: Activity) :
         // falls back to depth-from-motion. ARCore doesn't let us distinguish the two
         // at query time, so the honest label is depth-from-motion until capture
         // refines it from depth-confidence data.
-        hasTof = depthSupported // refined at runtime from depth confidence
         s.close()
         if (depthSupported) {
           result.success(mapOf("supported" to true, "quality" to "depthFromMotion"))
@@ -125,66 +156,102 @@ class StructuraCapturePlugin(private val activity: Activity) :
     }
   }
 
-  private fun start() {
-    val s = Session(activity)
-    val config = Config(s).apply {
-      depthMode = Config.DepthMode.AUTOMATIC
-      focusMode = Config.FocusMode.AUTO
-      updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-    }
-    s.configure(config)
-    s.resume()
-    session = s
-    frameCount = 0
-    // A render thread would call session.update() each frame, acquire the depth
-    // image, back-project, and fuse. That GL loop lives in the platform view;
-    // this stub focuses on the channel contract + event shape.
-  }
-
-  /** Called from the render loop each frame (once wired) to push progress. */
-  fun onFrame(coverage: Double, vertexCount: Int) {
-    frameCount++
-    if (frameCount % 6 != 0) return
-    eventSink?.success(
-      mapOf(
-        "coverage" to coverage,
-        "frameCount" to frameCount,
-        "vertexCount" to vertexCount,
-      )
-    )
-  }
+  // ── finish: fuse handshake with the GL thread ────────────────────────────
 
   private fun finish(): Map<String, Any> {
-    // Marching-cubes over the fused TSDF grid → positions/normals/indices, then
-    // pack into the STM1 blob the Dart MeshCodec decodes. Placeholder returns an
-    // empty mesh blob until the fuse+march step lands.
-    val blob = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())
-    session?.close()
-    session = null
-    return mapOf(
-      "id" to UUID.randomUUID().toString(),
-      "quality" to if (hasTof) "lidar" else "depthFromMotion",
-      "gravityAligned" to true, // ARCore world Y is gravity-aligned
-      "mesh" to blob,
+    val req = FinishRequest()
+    finishRequest = req
+    try {
+      req.latch.await(8, TimeUnit.SECONDS)
+    } catch (_: InterruptedException) {
+      // Fall through with whatever is packed (possibly nothing).
+    }
+    val mesh = req.meshBlob ?: encodeStm1(FloatArray(0))
+    val out = linkedMapOf<String, Any>(
+        "id" to UUID.randomUUID().toString(),
+        "quality" to "depthFromMotion", // refined from depth confidence in a later build
+        "gravityAligned" to true, // ARCore world Y is gravity-aligned
+        "mesh" to mesh,
+    )
+    req.cloudBlob?.let { out["pointCloud"] = it }
+    return out
+  }
+
+  class FinishRequest {
+    val latch = CountDownLatch(1)
+    @Volatile var meshBlob: ByteArray? = null
+      private set
+    @Volatile var cloudBlob: ByteArray? = null
+      private set
+
+    fun complete(mesh: ByteArray, cloud: ByteArray) {
+      meshBlob = mesh
+      cloudBlob = cloud
+      latch.countDown()
+    }
+  }
+
+  // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
+
+  fun glTakeFinishRequest(): FinishRequest? {
+    val r = finishRequest
+    if (r != null) finishRequest = null
+    return r
+  }
+
+  val glCancelRequested: Boolean get() = cancelRequested
+
+  fun glAckCancel() {
+    cancelRequested = false
+    glStartRequested = false
+  }
+
+  fun glAckFinishSessionClosed() {
+    glStartRequested = false
+  }
+
+  fun glConsumePauseResume(): Boolean? = when {
+    glPauseRequested -> { glPauseRequested = false; false }
+    glResumeRequested -> { glResumeRequested = false; true }
+    else -> null
+  }
+
+  // ── events ───────────────────────────────────────────────────────────────
+
+  @Volatile private var lastCoverage = 0.0
+  @Volatile private var lastVertexCount = 0
+
+  /** Progress from the fusion worker (main thread, throttled by the worker). */
+  override fun onProgress(coverage: Double, vertexCount: Int) {
+    lastCoverage = coverage
+    lastVertexCount = vertexCount
+    frameCount++
+    eventSink?.success(
+        mapOf(
+            "coverage" to coverage,
+            "frameCount" to frameCount,
+            "vertexCount" to vertexCount,
+        )
     )
   }
 
-  /** STM1 blob: magic, vCount, iCount, flags, positions, normals, indices. */
-  private fun encodeStm1(positions: FloatArray, normals: FloatArray, indices: IntArray): ByteArray {
-    val vCount = positions.size / 3
-    val iCount = indices.size
-    val hasNormals = normals.isNotEmpty()
-    val flags = if (hasNormals) 0x1 else 0x0
-    val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) + iCount * 4
-    val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-    buf.putInt(0x53544D31) // 'STM1'
-    buf.putInt(vCount)
-    buf.putInt(iCount)
-    buf.putInt(flags)
-    for (f in positions) buf.putFloat(f)
-    if (hasNormals) for (f in normals) buf.putFloat(f)
-    for (i in indices) buf.putInt(i)
-    return buf.array()
+  /** Human-readable capture state (AR session/tracking/depth) for the HUD. */
+  fun emitStatus(status: String) {
+    mainHandler.post {
+      eventSink?.success(
+          mapOf(
+              "coverage" to lastCoverage,
+              "frameCount" to frameCount,
+              "vertexCount" to lastVertexCount,
+              "status" to status,
+          )
+      )
+    }
+  }
+
+  fun emitError(message: String) {
+    Log.w("StructuraCapture", message)
+    emitStatus(message)
   }
 
   override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
@@ -193,5 +260,39 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   override fun onCancel(arguments: Any?) {
     eventSink = null
+  }
+
+  // ── wire format ──────────────────────────────────────────────────────────
+
+  /** STM1 mesh blob: magic, vCount, iCount, flags, positions, normals, indices. */
+  fun encodeStm1(positions: FloatArray, normals: FloatArray = FloatArray(0), indices: IntArray = IntArray(0)): ByteArray {
+    val hasNormals = normals.isNotEmpty()
+    val flags = if (hasNormals) 0x1 else 0x0
+    val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) + indices.size * 4
+    val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+    buf.putInt(0x53544D31) // 'STM1'
+    buf.putInt(positions.size / 3)
+    buf.putInt(indices.size)
+    buf.putInt(flags)
+    for (f in positions) buf.putFloat(f)
+    if (hasNormals) for (f in normals) buf.putFloat(f)
+    for (i in indices) buf.putInt(i)
+    return buf.array()
+  }
+
+  /**
+   * STC1 point-cloud blob: magic, pCount, flags (bit0 = has RGBA colours),
+   * positions, then colours (4 bytes/point, matching MeshCodec.decodeCloud).
+   */
+  fun encodeStc1(positions: FloatArray, colors: ByteArray? = null): ByteArray {
+    val hasColors = colors != null && colors.isNotEmpty()
+    val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0)
+    val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+    buf.putInt(0x53544331) // 'STC1'
+    buf.putInt(positions.size / 3)
+    buf.putInt(if (hasColors) 0x1 else 0x0)
+    for (f in positions) buf.putFloat(f)
+    if (hasColors) buf.put(colors)
+    return buf.array()
   }
 }

@@ -1,6 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
+import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../mesh/scan_processor.dart';
@@ -25,6 +29,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
   StreamSubscription<CaptureEvent>? _sub;
   double _coverage = 0;
   int _vertexCount = 0;
+  String? _status;
   bool _scanning = false;
   bool _finishing = false;
   ProcessStage? _processStage;
@@ -36,12 +41,22 @@ class _CaptureScreenState extends State<CaptureScreen> {
   }
 
   Future<void> _begin() async {
+    // ARCore needs the runtime camera permission before the session can resume.
+    final status = await Permission.camera.request();
+    if (!status.isGranted) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Camera permission is required to scan.')));
+      Navigator.of(context).pop();
+      return;
+    }
     await _channel.start();
     _sub = _channel.events().listen((e) {
       if (!mounted) return;
       setState(() {
         _coverage = e.coverage;
         _vertexCount = e.vertexCount;
+        if (e.status != null) _status = e.status;
       });
     });
     setState(() => _scanning = true);
@@ -98,10 +113,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          // The native AR camera + live depth-mesh overlay renders here. Until the
-          // plugin is wired, this is a placeholder so the HUD is developable in
-          // the simulator.
-          const Positioned.fill(child: _ArSurfacePlaceholder()),
+          // The native AR camera + live depth overlay renders here (Android).
+          // Elsewhere (simulator / desktop) the honest placeholder stays, since
+          // capture needs a real ARCore device anyway.
+          Positioned.fill(child: _ArSurface()),
 
           // top bar
           SafeArea(
@@ -130,6 +145,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     ? _FinishingIndicator(stage: _processStage)
                     : _CaptureButton(
                         scanning: _scanning,
+                        status: _status,
                         onFinish: _finish,
                       ),
               ),
@@ -178,15 +194,30 @@ class _CoverageChip extends StatelessWidget {
 }
 
 class _CaptureButton extends StatelessWidget {
-  const _CaptureButton({required this.scanning, required this.onFinish});
+  const _CaptureButton({
+    required this.scanning,
+    required this.onFinish,
+    this.status,
+  });
   final bool scanning;
   final VoidCallback onFinish;
+
+  /// Native capture state (AR session / tracking / depth), from the plugin.
+  /// Shown so the camera area is never a black box — if depth or tracking
+  /// stalls, this says why.
+  final String? status;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (status != null) ...[
+          Text(status!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFFFFB454), fontSize: 12)),
+          const SizedBox(height: Insets.xs),
+        ],
         Text(
           scanning ? 'Move slowly to cover every surface' : 'Starting…',
           style: const TextStyle(color: Colors.white70, fontSize: 13),
@@ -227,6 +258,74 @@ class _FinishingIndicator extends StatelessWidget {
         const SizedBox(height: Insets.s),
         Text(label, style: const TextStyle(color: Colors.white70)),
       ],
+    );
+  }
+}
+
+/// The native capture surface. On Android this hosts the ARCore GL view
+/// (`structura/ar_view` platform view — camera background + depth PiP + the
+/// fusion feed). GLSurfaceView is a SurfaceView, so it MUST use hybrid
+/// composition (`initExpensiveAndroidView`): the default virtual-display
+/// embedding can't host SurfaceView rendering. Elsewhere, the honest
+/// placeholder: capture needs a real device with a depth API regardless.
+class _ArSurface extends StatefulWidget {
+  const _ArSurface();
+
+  @override
+  State<_ArSurface> createState() => _ArSurfaceState();
+}
+
+class _ArSurfaceState extends State<_ArSurface> {
+  static int _nextId = 1000;
+  AndroidViewController? _controller;
+  bool _created = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _create();
+  }
+
+  Future<void> _create() async {
+    final controller = PlatformViewsService.initExpensiveAndroidView(
+      id: _nextId++,
+      viewType: 'structura/ar_view',
+      layoutDirection: Directionality.of(context),
+      creationParams: null,
+      creationParamsCodec: const StandardMessageCodec(),
+    );
+    controller.addOnPlatformViewCreatedListener((_) {
+      if (mounted) setState(() => _created = true);
+    });
+    setState(() => _controller = controller);
+    await controller.create();
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return const _ArSurfacePlaceholder();
+    }
+    final controller = _controller;
+    if (controller == null || !_created) {
+      return Container(
+          color: const Color(0xFF0A0C10),
+          child: const Center(
+              child: SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: CircularProgressIndicator(strokeWidth: 2))));
+    }
+    return AndroidViewSurface(
+      controller: controller,
+      gestureRecognizers: const {},
+      hitTestBehavior: PlatformViewHitTestBehavior.opaque,
     );
   }
 }

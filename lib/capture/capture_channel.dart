@@ -51,6 +51,7 @@ class CaptureChannel {
         supported: false,
         quality: CaptureQuality.unknown,
         reason: e.message,
+        canInstall: false,
       );
     } on MissingPluginException {
       return const CaptureSupport(
@@ -180,6 +181,7 @@ class CaptureEvent {
     required this.vertexCount,
     this.keyframes = 0,
     this.incrementalMesh,
+    this.status,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -195,6 +197,10 @@ class CaptureEvent {
   /// Optional incremental mesh preview (decimated) for the live overlay.
   final MeshData? incrementalMesh;
 
+  /// Native capture-state line (AR session/tracking/depth) for the HUD. Null
+  /// when nothing has changed — the HUD keeps showing the last status.
+  final String? status;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
@@ -203,6 +209,7 @@ class CaptureEvent {
       vertexCount: (m['vertexCount'] as num?)?.toInt() ?? 0,
       keyframes: (m['keyframes'] as num?)?.toInt() ?? 0,
       incrementalMesh: blob != null ? MeshCodec.decodeMesh(blob) : null,
+      status: m['status'] as String?,
     );
   }
 }

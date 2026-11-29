@@ -2,6 +2,7 @@ package com.sinhaankur.structura
 
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.plugins.FlutterPlugin
 
 /// The Android entry point — and where the native capture plugin gets **connected**.
 ///
@@ -20,7 +21,20 @@ class MainActivity : FlutterActivity() {
         // (GeneratedPluginRegistrant is invoked by the framework in v2 embedding.)
 
         // Wire OUR capture plugin to the engine's messenger.
-        StructuraCapturePlugin(this)
-            .register(flutterEngine.dartExecutor.binaryMessenger)
+        val plugin = StructuraCapturePlugin(this)
+        plugin.register(flutterEngine.dartExecutor.binaryMessenger)
+
+        // The live AR depth view the capture screen embeds. Registered through
+        // the plugin binding — the documented path to the platform-view registry.
+        flutterEngine.plugins.add(object : FlutterPlugin {
+            override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+                binding.platformViewRegistry
+                    .registerViewFactory("structura/ar_view", ArDepthViewFactory(this@MainActivity, plugin))
+            }
+
+            override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+                // Session teardown happens on the GL thread when the view disposes.
+            }
+        })
     }
 }
