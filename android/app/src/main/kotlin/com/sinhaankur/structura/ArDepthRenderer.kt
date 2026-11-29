@@ -54,6 +54,11 @@ class ArDepthRenderer(
   private var camBufW = 0
   private var camBufH = 0
 
+  // Raw-depth confidence copy (8-bit/px) — gates motion-smear pixels.
+  private var confBuf: ByteBuffer? = null
+  private var confBufW = 0
+  private var confBufStride = 0
+
   // ── camera background program ────────────────────────────────────────────
   private var bgProgram = 0
   private var bgPosition = 0
@@ -467,13 +472,44 @@ class ArDepthRenderer(
         }
       }
 
+      // Confidence image (same dimensions as depth): gates motion-smear
+      // pixels in the fusion worker. NotYetAvailable early → no gating.
+      var conf: ByteBuffer? = null
+      var confRow = 0
+      val confImage = try {
+        frame.acquireRawDepthConfidenceImage()
+      } catch (_: Exception) {
+        null
+      }
+      if (confImage != null) {
+        try {
+          val cp = confImage.planes[0]
+          confRow = cp.rowStride
+          if (confBuf == null || confBufW != w || confBufStride != confRow) {
+            confBuf = ByteBuffer.allocateDirect(confRow * h).order(ByteOrder.nativeOrder())
+            confBufW = w
+            confBufStride = confRow
+          }
+          val src = cp.buffer.duplicate()
+          src.position(0)
+          src.limit(minOf(src.capacity(), confRow * h))
+          confBuf!!.clear()
+          confBuf!!.put(src)
+          confBuf!!.flip()
+          conf = confBuf
+        } finally {
+          confImage.close()
+        }
+      }
+
       plugin.fusion.submit(
           ScanFusion.DepthFrame(
               copy, w, h, stride, frame.camera.pose,
               focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy,
               camY, camU, camV, camW, camH,
               camYRow, camURow, camVRow, camYPix, camUPix, camVPix,
-              focal[0], focal[1], center[0], center[1]))
+              focal[0], focal[1], center[0], center[1],
+              conf, confRow))
       depthSeen = true
       status("Depth ✓ — scanning…")
     } finally {

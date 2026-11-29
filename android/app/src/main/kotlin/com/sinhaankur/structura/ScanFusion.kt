@@ -65,6 +65,8 @@ class ScanFusion {
     val camFy: Float,
     val camCx: Float,
     val camCy: Float,
+    val conf: ByteBuffer?, // raw-depth confidence (8-bit/px); null → no gating
+    val confRow: Int,
   )
 
   /** TSDF voxel: running weighted SDF + averaged colour. */
@@ -125,9 +127,49 @@ class ScanFusion {
           val mm = (f.depth.get(i).toInt() and 0xFF) or
               ((f.depth.get(i + 1).toInt() and 0xFF) shl 8)
           if (mm in 200..12_000) {
+            // Confidence gating: ARCore documents ≥128 as trustworthy. Motion
+            // smear and depth holes are exactly what this filters out.
+            if (f.conf != null) {
+              val c = f.conf.get(v * f.confRow + u).toInt() and 0xFF
+              if (c < 128) { u += 2; continue }
+            }
             val z = mm / 1000f
             val dx = (u + 0.5f - f.cx) / f.fx
             val dy = (v + 0.5f - f.cy) / f.fy
+
+            // Surface normal from the local depth gradient → angle weight.
+            // Grazing samples (surface near-parallel to the view ray) are the
+            // ones that smear into slabs on curved surfaces — weight them by
+            // |cos(ray · normal)| and drop the worst.
+            val wInc: Float
+            val zr = depthAtOrNull(f, u + 1, v) ?: depthAtOrNull(f, u - 1, v)
+            val zd = depthAtOrNull(f, u, v + 1) ?: depthAtOrNull(f, u, v - 1)
+            if (zr == null || zd == null ||
+                kotlin.math.abs(zr - z) > 0.06f || kotlin.math.abs(zd - z) > 0.06f) {
+              wInc = 1f // depth edge — gradient unreliable, keep but unweighted
+            } else {
+              val ax = (u + 1.5f - f.cx) / f.fx * zr
+              val ay = (v + 0.5f - f.cy) / f.fy * zr
+              val az = -zr
+              val bx = (u + 0.5f - f.cx) / f.fx * zd
+              val by = (v + 1.5f - f.cy) / f.fy * zd
+              val bz = -zd
+              val px = dx * z; val py = dy * z; val pz = -z
+              val e1x = ax - px; val e1y = ay - py; val e1z = az - pz
+              val e2x = bx - px; val e2y = by - py; val e2z = bz - pz
+              var nx = e1y * e2z - e1z * e2y
+              var ny = e1z * e2x - e1x * e2z
+              var nz = e1x * e2y - e1y * e2x
+              val nl = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+              if (nl < 1e-9f) { u += 2; continue }
+              nx /= nl; ny /= nl; nz /= nl
+              val rl = kotlin.math.sqrt(dx * dx + dy * dy + 1f)
+              val cosv = kotlin.math.abs(
+                  (nx * dx + ny * dy - nz) / rl)
+              if (cosv < 0.15f) { u += 2; continue } // grazing — drop
+              wInc = cosv
+            }
+
             // colour sample at the surface point (once per pixel)
             var r = 0.72f; var g = 0.74f; var b = 0.78f
             var haveColour = false
@@ -145,12 +187,14 @@ class ScanFusion {
                 haveColour = true
               }
             }
-            // TSDF band integration along the ray around the surface
+            // Projective TSDF band along the pixel ray around the surface.
+            // sdf = t − z keeps the convention: negative toward the camera
+            // (empty space), positive behind the surface (solid).
             var t = (z - trunc).coerceAtLeast(0.15f)
             while (t <= z + trunc) {
               p[0] = dx * t; p[1] = dy * t; p[2] = -t
               f.pose.transformPoint(p, 0, p, 0) // in-place → world
-              integrate(p[0], p[1], p[2], vs, t - z, r, g, b, haveColour)
+              integrate(p[0], p[1], p[2], vs, t - z, wInc, r, g, b, haveColour)
               t += step
             }
           }
@@ -165,9 +209,17 @@ class ScanFusion {
     }
   }
 
+  private fun depthAtOrNull(f: DepthFrame, u: Int, v: Int): Float? {
+    if (u < 0 || v < 0 || u >= f.width || v >= f.height) return null
+    val i = v * f.rowStride + u * 2
+    val mm = (f.depth.get(i).toInt() and 0xFF) or
+        ((f.depth.get(i + 1).toInt() and 0xFF) shl 8)
+    return if (mm in 200..12_000) mm / 1000f else null
+  }
+
   private fun integrate(
     x: Float, y: Float, z: Float, vs: Float,
-    sdf: Float, r: Float, g: Float, b: Float, haveColour: Boolean,
+    sdf: Float, wInc: Float, r: Float, g: Float, b: Float, haveColour: Boolean,
   ) {
     if (voxels.size > hardCap) return
     val xi = floor(x / vs).toInt()
@@ -178,19 +230,19 @@ class ScanFusion {
     if (v == null) {
       val n = Voxel()
       n.sdf = sdf
-      n.weight = 1f
+      n.weight = wInc.coerceAtLeast(0.5f)
       if (haveColour) { n.r = r; n.g = g; n.b = b }
       voxels[key] = n
       if (xi < minXI) minXI = xi; if (xi > maxXI) maxXI = xi
       if (yi < minYI) minYI = yi; if (yi > maxYI) maxYI = yi
       if (zi < minZI) minZI = zi; if (zi > maxZI) maxZI = zi
     } else {
-      val wNew = (v.weight + 1f).coerceAtMost(maxWeight)
-      v.sdf = (v.sdf * v.weight + sdf) / wNew
+      val wNew = (v.weight + wInc).coerceAtMost(maxWeight)
+      v.sdf = (v.sdf * v.weight + sdf * wInc) / wNew
       if (haveColour) {
-        v.r = (v.r * v.weight + r) / wNew
-        v.g = (v.g * v.weight + g) / wNew
-        v.b = (v.b * v.weight + b) / wNew
+        v.r = (v.r * v.weight + r * wInc) / wNew
+        v.g = (v.g * v.weight + g * wInc) / wNew
+        v.b = (v.b * v.weight + b * wInc) / wNew
       }
       v.weight = wNew
     }
