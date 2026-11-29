@@ -284,13 +284,20 @@ class ArDepthRenderer(
     GLES20.glUseProgram(ptProgram)
     GLES20.glUniformMatrix4fv(ptMvpLoc, 1, false, ptMvpMat, 0)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
-    GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
-    GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
-    GLES20.glEnableVertexAttribArray(ptPosition)
-    GLES20.glEnableVertexAttribArray(ptColor)
-    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
-    GLES20.glDisableVertexAttribArray(ptPosition)
-    GLES20.glDisableVertexAttribArray(ptColor)
+    // Two passes: a dark halo pass first (bigger, dimmed), then the true
+    // colours — real-scene colours at 3px vanish against the camera feed.
+    for (pass in 0..1) {
+      val halo = pass == 0
+      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), if (halo) 7f else 4.5f)
+      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), if (halo) 0.18f else 1f)
+      GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
+      GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
+      GLES20.glEnableVertexAttribArray(ptPosition)
+      GLES20.glEnableVertexAttribArray(ptColor)
+      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
+      GLES20.glDisableVertexAttribArray(ptPosition)
+      GLES20.glDisableVertexAttribArray(ptColor)
+    }
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
   }
 
@@ -484,19 +491,21 @@ class ArDepthRenderer(
         attribute vec3 aPosition;
         attribute vec3 aColor;
         uniform mat4 uMVP;
+        uniform float uSize;
         varying vec3 vColor;
         void main() {
           gl_Position = uMVP * vec4(aPosition, 1.0);
-          gl_PointSize = 3.0;
+          gl_PointSize = uSize;
           vColor = aColor;
         }
     """
 
     private const val PT_FRAGMENT = """
         precision mediump float;
+        uniform float uDim;
         varying vec3 vColor;
         void main() {
-          gl_FragColor = vec4(vColor, 1.0);
+          gl_FragColor = vec4(vColor * uDim, 1.0);
         }
     """
   }
