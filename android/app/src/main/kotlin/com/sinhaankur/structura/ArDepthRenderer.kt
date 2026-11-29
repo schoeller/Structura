@@ -17,6 +17,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.tan
 
 /**
  * ArDepthRenderer — the GL loop behind the capture screen's platform view.
@@ -172,7 +173,7 @@ class ArDepthRenderer(
 
     drawCameraBackground(frame)
     if (frameIndex % 2 == 0) copyDepth(frame)
-    drawPointPreview(frame)
+    drawPointInset()
     frameIndex++
   }
 
@@ -259,9 +260,14 @@ class ArDepthRenderer(
     GLES20.glDisableVertexAttribArray(bgTexCoord)
   }
 
-  // ── fused-point preview ──────────────────────────────────────────────────
+  // ── fused-point preview (bottom-left inset) ─────────────────────────────
 
-  private fun drawPointPreview(frame: Frame) {
+  // Cloud bounds, updated on every snapshot upload (GL thread only).
+  private var ptMinX = 0f; private var ptMinY = 0f; private var ptMinZ = 0f
+  private var ptMaxX = 0f; private var ptMaxY = 0f; private var ptMaxZ = 0f
+  private var ptHaveBounds = false
+
+  private fun drawPointInset() {
     val data = synchronized(uploadLock) {
       val d = uploadData
       uploadData = null
@@ -274,22 +280,41 @@ class ArDepthRenderer(
     if (ptCount == 0) return
     if (!previewAnnounced) {
       previewAnnounced = true
-      status("Preview ✓ — circle the object; real colours fill in as you scan.")
+      status("Preview ✓ — bottom-left shows the scan so far; circle the object to fill all sides.")
     }
 
-    frame.camera.getProjectionMatrix(ptProj, 0, 0.03f, 40f)
-    frame.camera.getViewMatrix(ptView, 0)
+    // Auto-orbit camera around the cloud centre: every side of the object
+    // cycles past while scanning, so unscanned angles are visibly absent.
+    val cx = (ptMinX + ptMaxX) / 2f
+    val cy = (ptMinY + ptMaxY) / 2f
+    val cz = (ptMinZ + ptMaxZ) / 2f
+    val radius = maxOf(ptMaxX - ptMinX, ptMaxY - ptMinY, ptMaxZ - ptMinZ) * 0.5f
+    val r = radius.coerceAtLeast(0.25f)
+    val dist = r / tan(Math.toRadians(22.5)).toFloat() * 1.3f
+    val a = frameIndex * 0.008f
+    Matrix.setLookAtM(
+        ptView, 0,
+        cx + dist * kotlin.math.cos(a), cy + dist * 0.45f, cz + dist * kotlin.math.sin(a),
+        cx, cy, cz,
+        0f, 1f, 0f)
+    val insetW = (width * 0.34f).toInt().coerceAtLeast(96)
+    val insetH = (insetW * 0.72f).toInt()
+    Matrix.perspectiveM(ptProj, 0, 45f, insetW.toFloat() / insetH, dist * 0.05f, dist * 4f + r * 4f)
     Matrix.multiplyMM(ptMvpMat, 0, ptProj, 0, ptView, 0)
+
+    GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+    GLES20.glScissor(24, 24, insetW, insetH)
+    GLES20.glViewport(24, 24, insetW, insetH)
+    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
     GLES20.glUseProgram(ptProgram)
     GLES20.glUniformMatrix4fv(ptMvpLoc, 1, false, ptMvpMat, 0)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
-    // Two passes: a dark halo pass first (bigger, dimmed), then the true
-    // colours — real-scene colours at 3px vanish against the camera feed.
     for (pass in 0..1) {
       val halo = pass == 0
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), if (halo) 7f else 4.5f)
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), if (halo) 0.18f else 1f)
+      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), if (halo) 5f else 3.5f)
+      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), if (halo) 0.15f else 1f)
       GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
       GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
       GLES20.glEnableVertexAttribArray(ptPosition)
@@ -299,10 +324,24 @@ class ArDepthRenderer(
       GLES20.glDisableVertexAttribArray(ptColor)
     }
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+    GLES20.glViewport(0, 0, width, height)
+    GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
   }
 
   private fun uploadPoints(data: FloatArray, count: Int) {
     if (count <= 0 || data.size < count * 6) return
+    var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE
+    var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+    var i = 0
+    while (i < count) {
+      val x = data[i * 6]; val y = data[i * 6 + 1]; val z = data[i * 6 + 2]
+      if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z
+      if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z
+      i++
+    }
+    ptMinX = minX; ptMinY = minY; ptMinZ = minZ
+    ptMaxX = maxX; ptMaxY = maxY; ptMaxZ = maxZ
+    ptHaveBounds = true
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
     if (ptVboCapacity < count) {
       // Grow geometrically to avoid re-allocating every snapshot.
