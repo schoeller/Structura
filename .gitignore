@@ -38,6 +38,9 @@ android/key.properties
 .idea/
 .vscode/
 
+# Local toolchains (Flutter / Android SDK / JDK live here for dev builds)
+.toolchains/
+
 # Scan artifacts / large captures (never commit user data)
 *.usdz
 *.ply
