@@ -38,9 +38,13 @@ class SyntheticScan {
     // fusion produces, and what weld() must collapse.
     void quad(
       _V origin, _V uAxis, _V vAxis, {
-      int nu = subdivisions,
-      int nv = subdivisions,
+      int? nu,
+      int? nv,
     }) {
+      // Default parameter values must be constant expressions, so fall back to
+      // the room's [subdivisions] here instead of in the signature.
+      nu ??= subdivisions;
+      nv ??= subdivisions;
       for (var i = 0; i < nu; i++) {
         for (var j = 0; j < nv; j++) {
           final u0 = i / nu, u1 = (i + 1) / nu;

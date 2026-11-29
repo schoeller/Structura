@@ -1,0 +1,51 @@
+plugins {
+    id "com.android.application"
+    id "kotlin-android"
+    id "dev.flutter.flutter-gradle-plugin"
+}
+
+android {
+    namespace = "com.sinhaankur.structura"
+    // 36 = Android 16. AGP 8.9.1+ is required for compileSdk 36 (see settings.gradle).
+    compileSdk = 36
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    defaultConfig {
+        applicationId = "com.sinhaankur.structura"
+        // ARCore requires minSdk 24 (Android 7.0).
+        minSdk = 24
+        // Target Android 16 so we exercise the enforced edge-to-edge +
+        // predictive-back behavior of API 36 on every test install.
+        targetSdk = 36
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+    }
+
+    buildTypes {
+        release {
+            // Debug-signed on purpose: test builds must sideload without any
+            // keystore secrets. Add a real signingConfig before Play release.
+            signingConfig = signingConfigs.debug
+            minifyEnabled = false
+            shrinkResources = false
+        }
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+dependencies {
+    // ARCore Depth API — used by StructuraCapturePlugin.kt.
+    // 1.57 supports 16 KB page sizes (mandatory for Play updates on Android 15+).
+    implementation("com.google.ar:core:1.57.0")
+}
