@@ -44,6 +44,7 @@ class CaptureChannel {
         supported: r['supported'] as bool? ?? false,
         quality: _qualityFromString(r['quality'] as String?),
         reason: r['reason'] as String?,
+        canInstall: r['canInstall'] as bool? ?? false,
       );
     } on PlatformException catch (e) {
       return CaptureSupport(
@@ -57,6 +58,20 @@ class CaptureChannel {
         quality: CaptureQuality.unknown,
         reason: 'Capture plugin not available on this platform build.',
       );
+    }
+  }
+
+  /// Launch the Play Store page for Google Play Services for AR (Android).
+  /// Returns true when ARCore is already usable; false when an install/update
+  /// was requested (or the platform can't do it) — re-query [querySupport]
+  /// when the user comes back.
+  Future<bool> requestArCoreInstall() async {
+    try {
+      return await _method.invokeMethod('requestInstall') == 'INSTALLED';
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
@@ -144,12 +159,17 @@ class CaptureSupport {
     required this.supported,
     required this.quality,
     this.reason,
+    this.canInstall = false,
   });
   final bool supported;
   final CaptureQuality quality;
 
   /// Human-readable reason when [supported] is false (no ToF, ARCore missing…).
   final String? reason;
+
+  /// True when the blocker is a missing/outdated ARCore the user can fix —
+  /// the UI can offer an install/update button ([CaptureChannel.requestArCoreInstall]).
+  final bool canInstall;
 }
 
 /// A live update during a capture session.

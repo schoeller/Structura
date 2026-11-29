@@ -4,6 +4,8 @@ import android.app.Activity
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Session
+import com.google.ar.core.exceptions.UnavailableApkTooOldException
+import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -39,44 +41,87 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
-      "querySupport" -> result.success(querySupport())
+      "querySupport" -> querySupport(result)
       "start" -> { start(); result.success(null) }
       "pause" -> { session?.pause(); result.success(null) }
       "resume" -> { session?.resume(); result.success(null) }
       "finish" -> result.success(finish())
       "cancel" -> { session?.close(); session = null; result.success(null) }
+      "requestInstall" -> requestInstall(result)
       else -> result.notImplemented()
     }
   }
 
-  private fun querySupport(): Map<String, Any> {
-    val availability = ArCoreApk.getInstance().checkAvailability(activity)
-    if (!availability.isSupported) {
-      return mapOf(
-        "supported" to false,
-        "quality" to "unknown",
-        "reason" to "ARCore isn't supported on this device.",
-      )
-    }
-    // A Session is needed to know if the Depth API is available on this hardware.
-    return try {
-      val s = Session(activity)
-      val depthSupported = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
-      // ToF presence is not directly exposed; AUTOMATIC uses ToF where present and
-      // falls back to depth-from-motion. We report the coarse bucket honestly.
-      hasTof = depthSupported // refined at runtime from depth confidence
-      s.close()
-      if (depthSupported) {
-        mapOf("supported" to true, "quality" to if (hasTof) "lidar" else "depthFromMotion")
-      } else {
-        mapOf(
+  /**
+   * Async availability check. `checkAvailability()` (sync) can answer
+   * UNKNOWN_CHECKING on the first call in a fresh process while Google Play
+   * resolves device support — `isSupported` is false there, so the sync call
+   * misreports perfectly capable phones as unsupported. The async variant
+   * waits out the transient state before the callback fires.
+   */
+  private fun querySupport(result: MethodChannel.Result) {
+    ArCoreApk.getInstance().checkAvailabilityAsync(activity) { availability ->
+      if (!availability.isSupported) {
+        val reason = when (availability) {
+          ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE ->
+            "This phone isn't ARCore-capable, so there's no depth API to scan with."
+          else ->
+            "ARCore support couldn't be confirmed yet — try again in a moment."
+        }
+        result.success(mapOf("supported" to false, "quality" to "unknown", "reason" to reason))
+        return@checkAvailabilityAsync
+      }
+      // A Session is needed to know if the Depth API is available on this hardware.
+      try {
+        val s = Session(activity)
+        val depthSupported = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+        // ToF presence is not directly exposed; AUTOMATIC uses ToF where present and
+        // falls back to depth-from-motion. ARCore doesn't let us distinguish the two
+        // at query time, so the honest label is depth-from-motion until capture
+        // refines it from depth-confidence data.
+        hasTof = depthSupported // refined at runtime from depth confidence
+        s.close()
+        if (depthSupported) {
+          result.success(mapOf("supported" to true, "quality" to "depthFromMotion"))
+        } else {
+          result.success(mapOf(
+            "supported" to false,
+            "quality" to "unknown",
+            "reason" to "ARCore works on this phone, but it isn't on Google's Depth API device list — no depth data to scan with.",
+          ))
+        }
+      } catch (e: UnavailableArcoreNotInstalledException) {
+        result.success(mapOf(
           "supported" to false,
           "quality" to "unknown",
-          "reason" to "This phone's ARCore build has no Depth API support.",
-        )
+          "reason" to "Google Play Services for AR isn't installed on this phone.",
+          "canInstall" to true,
+        ))
+      } catch (e: UnavailableApkTooOldException) {
+        result.success(mapOf(
+          "supported" to false,
+          "quality" to "unknown",
+          "reason" to "Google Play Services for AR is too old — update it in the Play Store.",
+          "canInstall" to true,
+        ))
+      } catch (e: Exception) {
+        result.success(mapOf("supported" to false, "quality" to "unknown", "reason" to (e.message ?: "ARCore error")))
       }
+    }
+  }
+
+  /**
+   * Launch the Play Store page for Google Play Services for AR when it is
+   * missing or outdated. Replies with the resulting status: "INSTALL_REQUESTED"
+   * (Play was launched — re-query support when the user comes back) or
+   * "INSTALLED" (ARCore was already current).
+   */
+  private fun requestInstall(result: MethodChannel.Result) {
+    try {
+      val status = ArCoreApk.getInstance().requestInstall(activity, true)
+      result.success(status.name)
     } catch (e: Exception) {
-      mapOf("supported" to false, "quality" to "unknown", "reason" to (e.message ?: "ARCore error"))
+      result.error("arcore-install", e.message ?: "Could not launch the ARCore install.", null)
     }
   }
 
