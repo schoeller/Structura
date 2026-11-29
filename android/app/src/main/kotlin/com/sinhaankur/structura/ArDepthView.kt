@@ -38,6 +38,10 @@ class ArDepthView(
     renderer = ArDepthRenderer(activity, plugin, glView)
     glView.setRenderer(renderer)
     glView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+    // GLSurfaceView only starts its render thread in onResume() — and inside a
+    // Flutter platform view NOTHING calls the Android lifecycle for us. Without
+    // this the renderer never draws a single frame (black surface).
+    glView.onResume()
   }
 
   override fun getView(): View = glView

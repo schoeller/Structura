@@ -218,8 +218,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── events ───────────────────────────────────────────────────────────────
 
+  @Volatile private var lastCoverage = 0.0
+  @Volatile private var lastVertexCount = 0
+
   /** Progress from the fusion worker (main thread, throttled by the worker). */
   override fun onProgress(coverage: Double, vertexCount: Int) {
+    lastCoverage = coverage
+    lastVertexCount = vertexCount
     frameCount++
     eventSink?.success(
         mapOf(
@@ -230,8 +235,23 @@ class StructuraCapturePlugin(private val activity: Activity) :
     )
   }
 
+  /** Human-readable capture state (AR session/tracking/depth) for the HUD. */
+  fun emitStatus(status: String) {
+    mainHandler.post {
+      eventSink?.success(
+          mapOf(
+              "coverage" to lastCoverage,
+              "frameCount" to frameCount,
+              "vertexCount" to lastVertexCount,
+              "status" to status,
+          )
+      )
+    }
+  }
+
   fun emitError(message: String) {
     Log.w("StructuraCapture", message)
+    emitStatus(message)
   }
 
   override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {

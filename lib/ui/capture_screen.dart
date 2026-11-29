@@ -29,6 +29,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
   StreamSubscription<CaptureEvent>? _sub;
   double _coverage = 0;
   int _vertexCount = 0;
+  String? _status;
   bool _scanning = false;
   bool _finishing = false;
   ProcessStage? _processStage;
@@ -55,6 +56,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
       setState(() {
         _coverage = e.coverage;
         _vertexCount = e.vertexCount;
+        if (e.status != null) _status = e.status;
       });
     });
     setState(() => _scanning = true);
@@ -143,6 +145,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     ? _FinishingIndicator(stage: _processStage)
                     : _CaptureButton(
                         scanning: _scanning,
+                        status: _status,
                         onFinish: _finish,
                       ),
               ),
@@ -191,15 +194,30 @@ class _CoverageChip extends StatelessWidget {
 }
 
 class _CaptureButton extends StatelessWidget {
-  const _CaptureButton({required this.scanning, required this.onFinish});
+  const _CaptureButton({
+    required this.scanning,
+    required this.onFinish,
+    this.status,
+  });
   final bool scanning;
   final VoidCallback onFinish;
+
+  /// Native capture state (AR session / tracking / depth), from the plugin.
+  /// Shown so the camera area is never a black box — if depth or tracking
+  /// stalls, this says why.
+  final String? status;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (status != null) ...[
+          Text(status!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFFFFB454), fontSize: 12)),
+          const SizedBox(height: Insets.xs),
+        ],
         Text(
           scanning ? 'Move slowly to cover every surface' : 'Starting…',
           style: const TextStyle(color: Colors.white70, fontSize: 13),

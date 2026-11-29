@@ -120,6 +120,15 @@ class ArDepthRenderer(
     }
   }
 
+  private var lastStatus: String? = null
+
+  /** Emit a state string to the HUD only when it changes. */
+  private fun status(s: String) {
+    if (s == lastStatus) return
+    lastStatus = s
+    plugin.emitStatus(s)
+  }
+
   private fun drawFrame() {
     handleLifecycle()
 
@@ -137,9 +146,16 @@ class ArDepthRenderer(
     val frame: Frame = try {
       session.update()
     } catch (_: CameraNotAvailableException) {
+      status("Camera unavailable — check permissions, then reopen the scan.")
       return
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      status("AR update failed: ${e.message ?: e.javaClass.simpleName}")
       return
+    }
+
+    when (frame.camera.trackingState) {
+      TrackingState.TRACKING -> if (!depthSeen) status("Tracking ✓ — waiting for depth…")
+      else -> status("Waiting for motion tracking — point the camera at a surface and move slowly.")
     }
 
     drawCameraBackground(frame)
@@ -191,10 +207,11 @@ class ArDepthRenderer(
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
+      status("AR session starting — move the phone to wake tracking…")
     } catch (e: Exception) {
-      // Camera permission revoked mid-session, ARCore paused, etc. — surface via
-      // the progress channel; the Dart layer already gates on permission.
-      plugin.emitError(e.message ?: "Could not start the AR session.")
+      // Camera permission revoked mid-session, ARCore paused, etc. — the status
+      // channel surfaces it on the HUD; Dart already gates on permission.
+      status("AR session failed: ${e.message ?: e.javaClass.simpleName}")
     }
   }
 
@@ -270,10 +287,14 @@ class ArDepthRenderer(
           ScanFusion.DepthFrame(
               copy, w, h, stride, frame.camera.pose,
               focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy))
+      depthSeen = true
+      status("Depth ✓ — scanning…")
     } finally {
       depth.close()
     }
   }
+
+  @Volatile private var depthSeen = false
 
   private fun drawDepthPip() {
     val copy = depthCopy ?: return
