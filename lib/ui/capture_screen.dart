@@ -36,6 +36,9 @@ class _CaptureScreenState extends State<CaptureScreen> {
   bool _finishing = false;
   ProcessStage? _processStage;
   ScanGeo? _scanGeo;
+  // Capture preset: small objects need fine voxels + short range; rooms need
+  // the opposite. Feeds straight into the native fusion parameters.
+  bool _objectPreset = false;
 
   @override
   void initState() {
@@ -57,7 +60,11 @@ class _CaptureScreenState extends State<CaptureScreen> {
     // ARCore-world → East-North-Up alignment (see ScanGeo). Never blocks,
     // never fails a scan.
     _scanGeo = await _fetchGeo();
-    await _channel.start();
+    await _channel.start(
+      voxelSizeMeters: _objectPreset ? 0.005 : 0.03,
+      minDepthMeters: _objectPreset ? 0.15 : 0.2,
+      maxDepthMeters: _objectPreset ? 2.5 : 12.0,
+    );
     _sub = _channel.events().listen((e) {
       if (!mounted) return;
       setState(() {
@@ -182,6 +189,19 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     icon: const Icon(Icons.close),
                   ),
                   const Spacer(),
+                  // Capture preset: voxel size + depth range for the fusion.
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('Room')),
+                      ButtonSegment(value: true, label: Text('Object')),
+                    ],
+                    selected: {_objectPreset},
+                    showSelectedIcon: false,
+                    onSelectionChanged: _scanning
+                        ? null
+                        : (s) => setState(() => _objectPreset = s.first),
+                  ),
+                  const SizedBox(width: Insets.s),
                   _CoverageChip(coverage: _coverage, verts: _vertexCount),
                 ],
               ),

@@ -6,6 +6,7 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.Log
+import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.Pose
@@ -221,12 +222,21 @@ class ArDepthRenderer(
   private fun openSession() {
     try {
       val s = Session(activity)
+      // Depth precision: request the highest-resolution CPU camera config the
+      // device supports (default config is often lower-res than capable).
+      val best = try {
+        s.getSupportedCameraConfigs(CameraConfigFilter(s))
+            .maxByOrNull { it.imageSize.width * it.imageSize.height }
+      } catch (_: Exception) {
+        null
+      }
       val config = com.google.ar.core.Config(s).apply {
         depthMode = com.google.ar.core.Config.DepthMode.AUTOMATIC
         focusMode = com.google.ar.core.Config.FocusMode.AUTO
         updateMode = com.google.ar.core.Config.UpdateMode.LATEST_CAMERA_IMAGE
       }
       s.configure(config)
+      if (best != null) s.cameraConfig = best
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
@@ -378,10 +388,18 @@ class ArDepthRenderer(
 
   private fun copyDepth(frame: Frame) {
     if (frame.camera.trackingState != TrackingState.TRACKING) return
+    // Raw Depth (unsmoothed, higher per-pixel accuracy + confidence) — the
+    // full Depth API's smoothing/interpolation is the wrong source for fusion.
     val depth = try {
-      frame.acquireDepthImage16Bits()
+      frame.acquireRawDepthImage16Bits()
     } catch (_: Exception) {
       return // NotYetAvailable in the first seconds, or NotTracking
+    }
+    // Freshness gate: between real raw-depth updates (~10 Hz) ARCore hands us
+    // reprojections of the previous frame — integrating those adds nothing.
+    if (depth.timestamp != frame.timestamp) {
+      depth.close()
+      return
     }
     try {
       val plane = depth.planes[0]

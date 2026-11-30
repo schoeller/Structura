@@ -54,8 +54,23 @@ jobs:
         # Report them, but do not let them block shipping test APKs.
         run: flutter test || echo "::warning::flutter test failed (known scaffold stubs); APK build continues"
 
+      - name: Restore CI signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/structura-ci.jks"
+          echo "STRUCTURA_STORE_FILE=$RUNNER_TEMP/structura-ci.jks" >> "$GITHUB_ENV"
+          echo "STRUCTURA_STORE_PASSWORD=${{ secrets.ANDROID_STORE_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "STRUCTURA_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
+          echo "STRUCTURA_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
       - name: Build universal release APK
         run: flutter build apk --release
+        env:
+          STRUCTURA_STORE_FILE: ${{ env.STRUCTURA_STORE_FILE }}
+          STRUCTURA_STORE_PASSWORD: ${{ env.STRUCTURA_STORE_PASSWORD }}
+          STRUCTURA_KEY_ALIAS: ${{ env.STRUCTURA_KEY_ALIAS }}
+          STRUCTURA_KEY_PASSWORD: ${{ env.STRUCTURA_KEY_PASSWORD }}
 
       - name: Name the APK
         run: |

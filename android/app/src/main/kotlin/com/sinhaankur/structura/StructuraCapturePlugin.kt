@@ -62,7 +62,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
     when (call.method) {
       "querySupport" -> querySupport(result)
       "start" -> {
-        start((call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f)
+        start(
+            (call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f,
+            (call.argument<Any>("minDepth") as? Number)?.toFloat() ?: 0.2f,
+            (call.argument<Any>("maxDepth") as? Number)?.toFloat() ?: 12f)
         result.success(null)
       }
       "pause" -> { glPauseRequested = true; result.success(null) }
@@ -74,9 +77,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
     }
   }
 
-  private fun start(voxelSize: Float) {
+  private fun start(voxelSize: Float, minDepth: Float, maxDepth: Float) {
     pendingVoxelSize = voxelSize
     fusion.voxelSizeMeters = voxelSize
+    fusion.minDepthMeters = minDepth
+    fusion.maxDepthMeters = maxDepth
     fusion.reset()
     frameCount = 0
     glStartRequested = true

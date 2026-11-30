@@ -79,6 +79,8 @@ class ScanFusion {
   }
 
   @Volatile var voxelSizeMeters = 0.03f
+  @Volatile var minDepthMeters = 0.2f
+  @Volatile var maxDepthMeters = 12f
   @Volatile private var listener: ProgressListener? = null
   @Volatile private var snapshotListener: ((FloatArray, Int) -> Unit)? = null
 
@@ -126,7 +128,7 @@ class ScanFusion {
           val i = v * f.rowStride + u * 2
           val mm = (f.depth.get(i).toInt() and 0xFF) or
               ((f.depth.get(i + 1).toInt() and 0xFF) shl 8)
-          if (mm in 200..12_000) {
+          if (mm >= minDepthMeters * 1000 && mm <= maxDepthMeters * 1000) {
             // Confidence gating: ARCore documents ≥128 as trustworthy. Motion
             // smear and depth holes are exactly what this filters out.
             if (f.conf != null) {
@@ -214,7 +216,7 @@ class ScanFusion {
     val i = v * f.rowStride + u * 2
     val mm = (f.depth.get(i).toInt() and 0xFF) or
         ((f.depth.get(i + 1).toInt() and 0xFF) shl 8)
-    return if (mm in 200..12_000) mm / 1000f else null
+    return if (mm >= minDepthMeters * 1000 && mm <= maxDepthMeters * 1000) mm / 1000f else null
   }
 
   private fun integrate(

@@ -79,9 +79,18 @@ class CaptureChannel {
   /// Start a live capture session. Native begins pushing [CaptureEvent]s on the
   /// event stream (progress, incremental mesh chunks, coverage). In [simulate]
   /// mode there's no native session — the synthetic coverage stream drives the UI.
-  Future<void> start({double voxelSizeMeters = 0.03}) {
+  /// [voxelSizeMeters] and the depth range tune the preset (small object vs room).
+  Future<void> start({
+    double voxelSizeMeters = 0.03,
+    double minDepthMeters = 0.2,
+    double maxDepthMeters = 12.0,
+  }) {
     if (simulate) return Future<void>.value();
-    return _method.invokeMethod('start', {'voxelSize': voxelSizeMeters});
+    return _method.invokeMethod('start', {
+      'voxelSize': voxelSizeMeters,
+      'minDepth': minDepthMeters,
+      'maxDepth': maxDepthMeters,
+    });
   }
 
   /// Pause without discarding accumulated geometry.

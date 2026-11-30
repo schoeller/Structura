@@ -1,8 +1,18 @@
+import java.util.Properties
+
 plugins {
     id "com.android.application"
     id "kotlin-android"
     id "dev.flutter.flutter-gradle-plugin"
 }
+
+// Stable CI signing: when the workflow provides STRUCTURA_* env vars, release
+// builds are signed with the shared CI key so test APKs update in place on
+// devices. Without them (local dev), release falls back to debug signing.
+def ciStoreFile = System.getenv("STRUCTURA_STORE_FILE")
+def ciStorePassword = System.getenv("STRUCTURA_STORE_PASSWORD")
+def ciKeyAlias = System.getenv("STRUCTURA_KEY_ALIAS")
+def ciKeyPassword = System.getenv("STRUCTURA_KEY_PASSWORD")
 
 android {
     namespace = "com.sinhaankur.structura"
@@ -31,12 +41,27 @@ android {
 
     buildTypes {
         release {
-            // Debug-signed on purpose: test builds must sideload without any
+            // Debug-signed by default: test builds must sideload without any
             // keystore secrets. Add a real signingConfig before Play release.
             signingConfig = signingConfigs.debug
             minifyEnabled = false
             shrinkResources = false
         }
+    }
+
+    // Stable CI signing: when the workflow provides STRUCTURA_* env vars,
+    // release builds are signed with the shared CI key so test APKs update
+    // in place on devices instead of requiring uninstall/reinstall.
+    if (ciStoreFile != null) {
+        signingConfigs {
+            ci {
+                storeFile file(ciStoreFile)
+                storePassword ciStorePassword
+                keyAlias ciKeyAlias
+                keyPassword ciKeyPassword
+            }
+        }
+        buildTypes.release.signingConfig = signingConfigs.ci
     }
 }
 
