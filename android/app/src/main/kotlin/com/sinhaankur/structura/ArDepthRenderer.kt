@@ -9,10 +9,13 @@ import android.util.Log
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
+import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
+import org.json.JSONArray
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -190,12 +193,15 @@ class ArDepthRenderer(
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
     if (finishReq != null) {
+      // Structural planes must be read before the session closes.
+      val planesJson = plugin.glSession?.let { plugin.collectPlanesJson(it) }
       // Real mesh from the TSDF field (Surface Nets), plus the coloured cloud.
       plugin.fusion.extractMesh { mesh ->
         plugin.fusion.pack { positions, colors ->
           finishReq.complete(
               plugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
-              plugin.encodeStc1(positions, colors))
+              plugin.encodeStc1(positions, colors),
+              planesJson)
         }
       }
       closeSession()

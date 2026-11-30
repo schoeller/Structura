@@ -6,12 +6,16 @@ import android.os.Looper
 import android.util.Log
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
+import com.google.ar.core.Plane
 import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -179,6 +183,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
         "mesh" to mesh,
     )
     req.cloudBlob?.let { out["pointCloud"] = it }
+    req.planesJson?.let { out["planes"] = it }
     return out
   }
 
@@ -188,10 +193,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var cloudBlob: ByteArray? = null
       private set
+    @Volatile var planesJson: String? = null
+      private set
 
-    fun complete(mesh: ByteArray, cloud: ByteArray) {
+    fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?) {
       meshBlob = mesh
       cloudBlob = cloud
+      planesJson = planes
       latch.countDown()
     }
   }
@@ -202,6 +210,37 @@ class StructuraCapturePlugin(private val activity: Activity) :
     val r = finishRequest
     if (r != null) finishRequest = null
     return r
+  }
+
+  /**
+   * Structural recognition layer: all fully-tracked ARCore planes as JSON.
+   * ARCore's strongest indoor primitive — walls/floors/ceilings with metric
+   * extents — and the base of the civil-engineering scene model. Collected on
+   * the GL session thread before teardown.
+   */
+  fun collectPlanesJson(session: Session): String {
+    val arr = JSONArray()
+    for (p in session.getAllTrackables(Plane::class.java)) {
+      if (p.trackingState != TrackingState.TRACKING) continue
+      if (p.subsumedBy != null) continue // fully contained in another plane
+      val o = JSONObject()
+      o.put("type", p.type.name)
+      val c = p.centerPose.translation
+      o.put("cx", c[0].toDouble())
+      o.put("cy", c[1].toDouble())
+      o.put("cz", c[2].toDouble())
+      // plane normal = pose Y axis
+      val n = p.centerPose.rotateVector(floatArrayOf(0f, 1f, 0f))
+      o.put("nx", n[0].toDouble())
+      o.put("ny", n[1].toDouble())
+      o.put("nz", n[2].toDouble())
+      o.put("extentX", p.extentX.toDouble())
+      o.put("extentZ", p.extentZ.toDouble())
+      o.put("polygonVertices", p.polygon.remaining() / 2)
+      arr.put(o)
+    }
+    Log.w("ScanFusion", "planes tracked: ${arr.length()}")
+    return arr.toString()
   }
 
   val glCancelRequested: Boolean get() = cancelRequested

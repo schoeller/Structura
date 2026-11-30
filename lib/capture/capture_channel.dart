@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -112,6 +113,12 @@ class CaptureChannel {
         await _method.invokeMethod('finish') as Map<Object?, Object?>;
     final meshBlob = r['mesh'] as Uint8List?;
     final cloudBlob = r['pointCloud'] as Uint8List?;
+    final planesRaw = r['planes'] as String?;
+    final planes = planesRaw == null
+        ? const <ScanPlaneInfo>[]
+        : (jsonDecode(planesRaw) as List)
+            .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
+            .toList();
     return Scan(
       id: r['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
@@ -119,6 +126,7 @@ class CaptureChannel {
       mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
       pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
       gravityAligned: r['gravityAligned'] as bool? ?? false,
+      planes: planes,
     );
   }
 

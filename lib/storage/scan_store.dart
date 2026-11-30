@@ -110,6 +110,7 @@ class ScanStore {
           'x': bbox[0], 'y': bbox[1], 'z': bbox[2],
         },
       if (scan.geo != null) 'geo': scan.geo!.toJson(),
+      'planes': scan.planes.map((p) => p.toJson()).toList(),
     };
     await File(p.join(dir.path, 'scan.json'))
         .writeAsString(json.encode(meta), flush: true);
@@ -190,12 +191,16 @@ class ScanStore {
       geo: j['geo'] == null
           ? null
           : ScanGeo.fromJson(j['geo'] as Map<String, dynamic>),
+      planes: j['planes'] == null
+          ? const <ScanPlaneInfo>[]
+          : (j['planes'] as List)
+              .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
+              .toList(),
       mesh: MeshCodec.decodeMesh(meshBlob),
       pointCloud:
           cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
     );
   }
-
   static Future<void> delete(String id) async {
     final base = await root();
     final dir = _scanDir(base, id);

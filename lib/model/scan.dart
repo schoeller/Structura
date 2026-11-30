@@ -118,6 +118,59 @@ class PointCloud {
   }
 }
 
+/// A structural surface tracked by ARCore (wall/floor/ceiling/table).
+/// ARCore's strongest indoor primitive: metric extents + plane normal in the
+/// ARCore world frame (Y-up, gravity-aligned).
+class ScanPlaneInfo {
+  const ScanPlaneInfo({
+    required this.type,
+    required this.cx,
+    required this.cy,
+    required this.cz,
+    required this.nx,
+    required this.ny,
+    required this.nz,
+    required this.extentX,
+    required this.extentZ,
+    required this.polygonVertices,
+  });
+
+  /// HORIZONTAL_UPWARD (floor/table), HORIZONTAL_DOWNWARD (ceiling), VERTICAL (wall).
+  final String type;
+  final double cx, cy, cz; // plane centre (ARCore world, metres)
+  final double nx, ny, nz; // plane normal (unit)
+  final double extentX, extentZ; // metric extents along the plane axes
+  final int polygonVertices;
+
+  String get surfaceKind => switch (type) {
+        'HORIZONTAL_UPWARD' => 'Floor / table',
+        'HORIZONTAL_DOWNWARD' => 'Ceiling',
+        'VERTICAL' => 'Wall',
+        _ => 'Plane',
+      };
+
+  Map<String, dynamic> toJson() => {
+        'type': type,
+        'cx': cx, 'cy': cy, 'cz': cz,
+        'nx': nx, 'ny': ny, 'nz': nz,
+        'extentX': extentX, 'extentZ': extentZ,
+        'polygonVertices': polygonVertices,
+      };
+
+  static ScanPlaneInfo fromJson(Map<String, dynamic> j) => ScanPlaneInfo(
+        type: j['type'] as String,
+        cx: (j['cx'] as num).toDouble(),
+        cy: (j['cy'] as num).toDouble(),
+        cz: (j['cz'] as num).toDouble(),
+        nx: (j['nx'] as num).toDouble(),
+        ny: (j['ny'] as num).toDouble(),
+        nz: (j['nz'] as num).toDouble(),
+        extentX: (j['extentX'] as num).toDouble(),
+        extentZ: (j['extentZ'] as num).toDouble(),
+        polygonVertices: (j['polygonVertices'] as num?)?.toInt() ?? 0,
+      );
+}
+
 /// A completed capture: the mesh (primary), the point cloud, quality, and meta.
 class Scan {
   Scan({
@@ -129,6 +182,7 @@ class Scan {
     this.name = 'Scan',
     this.gravityAligned = false,
     this.geo,
+    this.planes = const [],
   });
 
   final String id;
@@ -149,6 +203,10 @@ class Scan {
   /// WGS84 geotag captured at scan start (opt-in). Null when geotagging is
   /// disabled or unavailable — scans work identically without it.
   ScanGeo? geo;
+
+  /// Structural surfaces tracked by ARCore during the capture (walls, floors,
+  /// ceilings, tables) — the indoor recognition layer.
+  List<ScanPlaneInfo> planes;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.
