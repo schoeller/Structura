@@ -6,6 +6,7 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.Log
+import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
@@ -228,13 +229,23 @@ class ArDepthRenderer(
   private fun openSession() {
     try {
       val s = Session(activity)
-      // Depth precision: request the highest-resolution CPU camera config the
-      // device supports (default config is often lower-res than capable).
+      // Depth precision: restrict camera configs to depth-capable ones
+      // (REQUIRE_AND_MANDATE) — the largest-res config may otherwise be a
+      // non-depth camera, leaving raw depth permanently unavailable — then
+      // pick the highest CPU image resolution among them.
       val best = try {
-        s.getSupportedCameraConfigs(CameraConfigFilter(s))
+        val filter = CameraConfigFilter(s).apply {
+          setDepthSensorUsage(
+              java.util.EnumSet.of(CameraConfig.DepthSensorUsage.REQUIRE_AND_USE))
+        }
+        s.getSupportedCameraConfigs(filter)
             .maxByOrNull { it.imageSize.width * it.imageSize.height }
       } catch (_: Exception) {
         null
+      }
+      // cameraConfig must be applied before configure() (docs order).
+      if (best != null) {
+        try { s.cameraConfig = best } catch (_: Exception) { }
       }
       val config = com.google.ar.core.Config(s).apply {
         depthMode = com.google.ar.core.Config.DepthMode.AUTOMATIC
@@ -242,7 +253,6 @@ class ArDepthRenderer(
         updateMode = com.google.ar.core.Config.UpdateMode.LATEST_CAMERA_IMAGE
       }
       s.configure(config)
-      if (best != null) s.cameraConfig = best
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
@@ -401,12 +411,17 @@ class ArDepthRenderer(
     } catch (_: Exception) {
       return // NotYetAvailable in the first seconds, or NotTracking
     }
-    // Freshness gate: between real raw-depth updates (~10 Hz) ARCore hands us
-    // reprojections of the previous frame — integrating those adds nothing.
-    if (depth.timestamp != frame.timestamp) {
+    // Fresh-data gate: between real raw-depth updates (~10 Hz) ARCore hands
+    // back a reprojection of the PREVIOUS depth image (same depth timestamp).
+    // Integrating those adds nothing. Compare against OUR last-seen depth
+    // timestamp — depth and camera timestamps are different streams and must
+    // not be compared to each other.
+    val ts = depth.timestamp
+    if (ts == lastRawDepthTs) {
       depth.close()
       return
     }
+    lastRawDepthTs = ts
     try {
       val plane = depth.planes[0]
       val w = depth.width
@@ -542,6 +557,7 @@ class ArDepthRenderer(
   }
 
   @Volatile private var depthSeen = false
+  private var lastRawDepthTs = 0L
 
   fun shutdown() {
     glView.queueEvent {
