@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../model/scan.dart';
+import 'self_test.dart';
 import 'synthetic_scan.dart';
 
 /// The Dart side of the native capture bridge.
@@ -74,6 +75,45 @@ class CaptureChannel {
       return false;
     } on MissingPluginException {
       return false;
+    }
+  }
+
+  /// Run the staged on-device fusion self-test (`ScanFusionSelfTest`): the
+  /// real TSDF + Surface-Nets + codec pipeline against a synthetic analytic
+  /// cube, with per-stage error against ground truth. This is what turns
+  /// "unusable, unknown why" into a named failing stage. Android capture
+  /// build only — any other platform (or a crashed engine) yields a
+  /// [SelfTestOutcome] with [SelfTestOutcome.error] set. Runs for a few
+  /// seconds; don't call it from a build path.
+  Future<SelfTestOutcome> runSelfTest() async {
+    try {
+      final Map<Object?, Object?> r =
+          await _method.invokeMethod('runSelfTest') as Map<Object?, Object?>;
+      final deviceRaw = r['device'] as String?;
+      final device = deviceRaw == null
+          ? null
+          : DeviceDiagnostics.fromJson(
+              (jsonDecode(deviceRaw) as Map).cast<String, dynamic>(),
+            );
+      final reportRaw = r['report'] as String?;
+      final error = r['error'] as String?;
+      if (error != null || reportRaw == null) {
+        return SelfTestOutcome(
+          error: error ?? 'Self-test returned no report.',
+          device: device,
+        );
+      }
+      return SelfTestOutcome(
+        report: SelfTestReport.fromJson(reportRaw),
+        device: device,
+        durationMs: (r['durationMs'] as num?)?.toInt() ?? 0,
+      );
+    } on PlatformException catch (e) {
+      return SelfTestOutcome(error: e.message ?? 'Self-test failed.');
+    } on MissingPluginException {
+      return const SelfTestOutcome(
+        error: 'Self-test needs the Android capture build.',
+      );
     }
   }
 
