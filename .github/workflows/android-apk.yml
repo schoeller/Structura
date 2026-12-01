@@ -67,6 +67,18 @@ jobs:
           echo "STRUCTURA_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
           echo "STRUCTURA_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
 
+      - name: Install NDK 27.0.12077973 (with retries)
+        # AGP's auto-install of SDK components can download corrupt zips on
+        # runners; installing explicitly with retries is deterministic. The
+        # version matches flutter.ndkVersion for the pinned Flutter release.
+        run: |
+          for i in 1 2 3; do
+            "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.0.12077973" && exit 0
+            echo "attempt $i failed — retrying in 10s"
+            sleep 10
+          done
+          exit 1
+
       - name: Build universal release APK
         run: flutter build apk --release
         env:

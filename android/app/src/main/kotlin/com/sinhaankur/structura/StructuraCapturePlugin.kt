@@ -309,44 +309,46 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── wire format ──────────────────────────────────────────────────────────
 
-  /** STM1 mesh blob: magic, vCount, iCount, flags, positions, [normals],
-   *  [colors], indices. */
-  fun encodeStm1(
-    positions: FloatArray,
-    normals: FloatArray = FloatArray(0),
-    indices: IntArray = IntArray(0),
-    colors: ByteArray? = null,
-  ): ByteArray {
-    val hasNormals = normals.isNotEmpty()
-    val hasColors = colors != null && colors.isNotEmpty()
-    val flags = (if (hasNormals) 0x1 else 0x0) or (if (hasColors) 0x2 else 0x0)
-    val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) +
-        (if (hasColors) colors.size else 0) + indices.size * 4
-    val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-    buf.putInt(0x53544D31) // 'STM1'
-    buf.putInt(positions.size / 3)
-    buf.putInt(indices.size)
-    buf.putInt(flags)
-    for (f in positions) buf.putFloat(f)
-    if (hasNormals) for (f in normals) buf.putFloat(f)
-    if (hasColors) buf.put(colors)
-    for (i in indices) buf.putInt(i)
-    return buf.array()
-  }
+  companion object {
+    /** STM1 mesh blob: magic, vCount, iCount, flags, positions, [normals],
+     *  [colors], indices. */
+    fun encodeStm1(
+      positions: FloatArray,
+      normals: FloatArray = FloatArray(0),
+      indices: IntArray = IntArray(0),
+      colors: ByteArray? = null,
+    ): ByteArray {
+      val hasNormals = normals.isNotEmpty()
+      val hasColors = colors != null && colors.isNotEmpty()
+      val flags = (if (hasNormals) 0x1 else 0x0) or (if (hasColors) 0x2 else 0x0)
+      val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) +
+          (if (hasColors) colors.size else 0) + indices.size * 4
+      val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+      buf.putInt(0x53544D31) // 'STM1'
+      buf.putInt(positions.size / 3)
+      buf.putInt(indices.size)
+      buf.putInt(flags)
+      for (f in positions) buf.putFloat(f)
+      if (hasNormals) for (f in normals) buf.putFloat(f)
+      if (hasColors) buf.put(colors)
+      for (i in indices) buf.putInt(i)
+      return buf.array()
+    }
 
-  /**
-   * STC1 point-cloud blob: magic, pCount, flags (bit0 = has RGBA colours),
-   * positions, then colours (4 bytes/point, matching MeshCodec.decodeCloud).
-   */
-  fun encodeStc1(positions: FloatArray, colors: ByteArray? = null): ByteArray {
-    val hasColors = colors != null && colors.isNotEmpty()
-    val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0)
-    val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-    buf.putInt(0x53544331) // 'STC1'
-    buf.putInt(positions.size / 3)
-    buf.putInt(if (hasColors) 0x1 else 0x0)
-    for (f in positions) buf.putFloat(f)
-    if (hasColors) buf.put(colors)
-    return buf.array()
+    /**
+     * STC1 point-cloud blob: magic, pCount, flags (bit0 = has RGBA colours),
+     * positions, then colours (4 bytes/point, matching MeshCodec.decodeCloud).
+     */
+    fun encodeStc1(positions: FloatArray, colors: ByteArray? = null): ByteArray {
+      val hasColors = colors != null && colors.isNotEmpty()
+      val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0)
+      val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+      buf.putInt(0x53544331) // 'STC1'
+      buf.putInt(positions.size / 3)
+      buf.putInt(if (hasColors) 0x1 else 0x0)
+      for (f in positions) buf.putFloat(f)
+      if (hasColors) buf.put(colors)
+      return buf.array()
+    }
   }
 }
