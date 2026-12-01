@@ -210,6 +210,11 @@ class ScanFusion {
       }
       maybeEmitProgress()
       maybeEmitSnapshot()
+    } catch (t: Throwable) {
+      // The worker must never kill the app: a bad frame is dropped, logged,
+      // and scanning continues. (Uncaught throwables on a HandlerThread take
+      // the process down — that's how the first self-test release crashed.)
+      Log.e("ScanFusion", "frame integration failed: ${t.javaClass.simpleName}: ${t.message}")
     } finally {
       pending.decrementAndGet()
     }
@@ -329,7 +334,17 @@ class ScanFusion {
    * stays open.
    */
   fun extractMesh(onReady: (MeshResult) -> Unit) {
-    handler.post { onReady(extract()) }
+    handler.post {
+      // Extraction runs on this worker; a failure here must degrade (empty
+      // result) rather than escape the thread and kill the process.
+      val result = try {
+        extract()
+      } catch (t: Throwable) {
+        Log.e("ScanFusion", "mesh extraction failed: ${t.javaClass.simpleName}: ${t.message}")
+        MeshResult(FloatArray(0), FloatArray(0), ByteArray(0), IntArray(0))
+      }
+      onReady(result)
+    }
   }
 
   // corner c of a cell: x bit0, y bit1, z bit2 of c
@@ -514,25 +529,29 @@ class ScanFusion {
    */
   fun pack(onPacked: (FloatArray, ByteArray) -> Unit) {
     handler.post {
-      val n = voxels.size
-      val positions = FloatArray(n * 3)
-      val colors = ByteArray(n * 4)
-      val vs = voxelSizeMeters
-      var i = 0
-      for ((key, v) in voxels) {
-        val xi = (signed21((key shr 42).toInt()) + 0.5f) * vs
-        val yi = (signed21(((key shr 21) and 0x1FFFFF).toInt()) + 0.5f) * vs
-        val zi = (signed21((key and 0x1FFFFF).toInt()) + 0.5f) * vs
-        positions[i * 3] = xi
-        positions[i * 3 + 1] = yi
-        positions[i * 3 + 2] = zi
-        colors[i * 4] = (v.r * 255f).toInt().coerceIn(0, 255).toByte()
-        colors[i * 4 + 1] = (v.g * 255f).toInt().coerceIn(0, 255).toByte()
-        colors[i * 4 + 2] = (v.b * 255f).toInt().coerceIn(0, 255).toByte()
-        colors[i * 4 + 3] = 255.toByte()
-        i++
+      try {
+        val n = voxels.size
+        val positions = FloatArray(n * 3)
+        val colors = ByteArray(n * 4)
+        val vs = voxelSizeMeters
+        var i = 0
+        for ((key, v) in voxels) {
+          val xi = (signed21((key shr 42).toInt()) + 0.5f) * vs
+          val yi = (signed21(((key shr 21) and 0x1FFFFF).toInt()) + 0.5f) * vs
+          val zi = (signed21((key and 0x1FFFFF).toInt()) + 0.5f) * vs
+          positions[i * 3] = xi
+          positions[i * 3 + 1] = yi
+          positions[i * 3 + 2] = zi
+          colors[i * 4] = (v.r * 255f).toInt().coerceIn(0, 255).toByte()
+          colors[i * 4 + 1] = (v.g * 255f).toInt().coerceIn(0, 255).toByte()
+          colors[i * 4 + 2] = (v.b * 255f).toInt().coerceIn(0, 255).toByte()
+          colors[i * 4 + 3] = 255.toByte()
+          i++
+        }
+        onPacked(positions, colors)
+      } catch (t: Throwable) {
+        Log.e("ScanFusion", "cloud packing failed: ${t.javaClass.simpleName}: ${t.message}")
       }
-      onPacked(positions, colors)
     }
   }
 

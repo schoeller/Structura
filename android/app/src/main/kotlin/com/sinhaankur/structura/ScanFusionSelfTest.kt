@@ -102,10 +102,16 @@ object ScanFusionSelfTest {
         if (miss || tmax < tmin || tmin <= 0f) { bd.putShort((x + y * W) * 2, 0); continue }
         val dLen = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
         val zDepth = tmin / dLen // camera-space Z of the hit (matches fusion)
-        bd.putShort((x + y * W) * 2, (zDepth * 1000f).toInt().coerceIn(1, 65535).toShort())
-        // analytic world hit every 8th pixel (for back-projection validation)
+        val mmQ = (zDepth * 1000f).toInt().coerceIn(1, 65535)
+        bd.putShort((x + y * W) * 2, mmQ.toShort())
+        // analytic world hit every 8th pixel (for back-projection validation).
+        // Reconstructed from the QUANTIZED depth the buffer actually carries,
+        // so this stage isolates intrinsics + pose maths from DEPTH16
+        // quantization — using the pre-quantization z here (or the ray length
+        // tmin) fails the gate spuriously by design.
         if ((pi++ and 7) == 0) {
-          val hit = floatArrayOf(dx * tmin, dy * tmin, -tmin)
+          val zq = mmQ / 1000f
+          val hit = floatArrayOf(dx * zq, dy * zq, -zq)
           pose.transformPoint(hit, 0, hit, 0)
           hits[x + y * W] = hit
         }
@@ -114,20 +120,33 @@ object ScanFusionSelfTest {
     return OrbitFrame(depth, pose, hits, W, H)
   }
 
-  /** collision-free cell key on a 1 cm lattice, offset to allow negatives */
-  private fun cellKey(x: Float, y: Float, z: Float): Long =
-      ((x / 0.01).toInt() + 4096).toLong() * 16_777_216L +
-          ((y / 0.01).toInt() + 4096).toLong() * 4096L +
-          ((z / 0.01).toInt() + 4096).toLong()
+  /** Collision-free cell key on a 1 cm lattice, offset to allow negatives.
+   *  Built from lattice INDICES. Never feed world coordinates through a
+   *  second /0.01 here (the original world-coord variant made the NN search
+   *  key mismatch every ground-truth bucket, so mesh-extraction reported
+   *  rms = Float.MAX_VALUE). */
+  private fun cellKeyI(xi: Int, yi: Int, zi: Int): Long =
+      (xi + 4096).toLong() * 16_777_216L +
+          (yi + 4096).toLong() * 4096L +
+          (zi + 4096).toLong()
 
   // ── the staged self-test ──────────────────────────────────────────────────
+
+  /**
+   * Scoping block for one test stage. Deliberately NOT kotlin's `run { }`:
+   * this object has a member [run], and member resolution beats the stdlib
+   * top-level function — `run { ... }` inside here would recurse into [run]
+   * forever (StackOverflowError → process death the moment the self-test
+   * starts). Discovered the hard way on-device.
+   */
+  private inline fun stage(block: () -> Unit) = block()
 
   fun run(voxelMeters: Float = 0.005f, onLog: (String) -> Unit = {}): Report {
     val stages = ArrayList<Stage>()
     val vs = voxelMeters
 
     // ── stage 0: orbit pose sanity ──────────────────────────────────────────
-    run {
+    stage {
       var maxErr = 0f
       for (k in 0 until 8) {
         val ang = k * (Math.PI.toFloat() / 4f)
@@ -141,7 +160,7 @@ object ScanFusionSelfTest {
     }
 
     // ── stage 1: back-projection (intrinsics + pose round-trip) ─────────────
-    run {
+    stage {
       val frame = renderFrame(0f)
       var sumSq = 0.0; var maxE = 0.0; var n = 0
       for ((pix, gt) in frame.hits) {
@@ -166,7 +185,7 @@ object ScanFusionSelfTest {
     // ── stage 2+3: real fusion integration + Surface-Nets extraction ───────
     var mesh: ScanFusion.MeshResult? = null
     var voxelCount = 0
-    run {
+    stage {
       val fusion = ScanFusion()
       fusion.voxelSizeMeters = vs
       fusion.reset()
@@ -209,7 +228,7 @@ object ScanFusionSelfTest {
     }
 
     // ── stage 4: mesh vs analytic surface (dense NN) ─────────────────────────
-    run {
+    stage {
       // dense analytic samples: 33×33 per face
       val gt = ArrayList<FloatArray>()
       val gN = 32
@@ -222,10 +241,10 @@ object ScanFusionSelfTest {
           gt.add(floatArrayOf(u, w2, -HALF)); gt.add(floatArrayOf(u, w2, HALF))
         }
       }
-      // uniform grid NN (1 cm cells)
+      // uniform grid NN (1 cm cells) — keys built from lattice indices
       val grid = HashMap<Long, MutableList<FloatArray>>()
       for (g in gt) {
-        val k = cellKey(g[0], g[1], g[2])
+        val k = cellKeyI((g[0] / 0.01).toInt(), (g[1] / 0.01).toInt(), (g[2] / 0.01).toInt())
         grid.getOrPut(k) { ArrayList() }.add(g)
       }
       var sumSq = 0.0; var maxE = 0.0; var n = 0
@@ -234,7 +253,7 @@ object ScanFusionSelfTest {
         var best = Float.MAX_VALUE
         val cx = (x / 0.01).toInt(); val cy = (y / 0.01).toInt(); val cz = (z / 0.01).toInt()
         for (dx in -2..2) for (dy in -2..2) for (dz in -2..2) {
-          val k = cellKey((cx + dx).toFloat(), (cy + dy).toFloat(), (cz + dz).toFloat())
+          val k = cellKeyI(cx + dx, cy + dy, cz + dz)
           val bucket = grid[k] ?: continue
           for (g in bucket) {
             val e = (g[0] - x) * (g[0] - x) + (g[1] - y) * (g[1] - y) + (g[2] - z) * (g[2] - z)
@@ -250,7 +269,7 @@ object ScanFusionSelfTest {
     }
 
     // ── stage 5: codec round-trip (STM1 losslessness) ────────────────────────
-    run {
+    stage {
       // re-parse the blob with a local reader and compare against the arrays
       val blob = StructuraCapturePluginAccess.encodeForTest(m)
       val bd = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
@@ -258,7 +277,7 @@ object ScanFusionSelfTest {
       val vCount = bd.int; o += 4
       val iCount = bd.int; o += 4
       val flags = bd.int; o += 4
-      var ok = magic == 0x53544D31 && vCount == m.vertexCount && iCount == m.triangleCount
+      var ok = magic == 0x53544D31 && vCount == m.vertexCount && iCount == m.indices.size
       var maxE = 0.0
       for (i in 0 until vCount * 3) {
         val v = bd.getFloat(o); o += 4
@@ -275,7 +294,7 @@ object ScanFusionSelfTest {
     }
 
     // ── stage 6: point-cloud blob sanity ─────────────────────────────────────
-    run {
+    stage {
       val cloudBlob = StructuraCapturePluginAccess.cloudForTest(m)
       val bd = ByteBuffer.wrap(cloudBlob).order(ByteOrder.LITTLE_ENDIAN)
       val magic = bd.int

@@ -208,8 +208,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "report" to report.toJson(),
               "device" to device.toString(),
               "durationMs" to (SystemClock.elapsedRealtime() - t0))
-        } catch (e: Exception) {
-          mapOf("error" to (e.message ?: e.javaClass.simpleName), "device" to device.toString())
+        } catch (t: Throwable) {
+          // Throwable, not Exception: an Error (the original release crashed
+          // with a StackOverflowError here) must surface as an error outcome,
+          // never escape the thread and kill the app.
+          mapOf("error" to "${t.javaClass.simpleName}: ${t.message}", "device" to device.toString())
         }
         mainHandler.post { result.success(reply) }
       }.start()
