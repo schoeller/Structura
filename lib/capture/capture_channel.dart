@@ -159,6 +159,10 @@ class CaptureChannel {
         : (jsonDecode(planesRaw) as List)
             .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
             .toList();
+    final loopRaw = r['loop'] as String?;
+    final loop = loopRaw == null
+        ? null
+        : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
     return Scan(
       id: r['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
@@ -167,6 +171,7 @@ class CaptureChannel {
       pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
       gravityAligned: r['gravityAligned'] as bool? ?? false,
       planes: planes,
+      loop: loop,
     );
   }
 
@@ -239,6 +244,9 @@ class CaptureEvent {
     this.keyframes = 0,
     this.incrementalMesh,
     this.status,
+    this.loopClosed = false,
+    this.driftMeters,
+    this.pathMeters,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -258,6 +266,15 @@ class CaptureEvent {
   /// when nothing has changed — the HUD keeps showing the last status.
   final String? status;
 
+  /// Loop closure detected (360° walk returned to its start) — fires once.
+  final bool loopClosed;
+
+  /// Start↔current distance at closure, metres — the seam offset estimate.
+  final double? driftMeters;
+
+  /// Walking distance accumulated before closure, metres.
+  final double? pathMeters;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
@@ -267,6 +284,9 @@ class CaptureEvent {
       keyframes: (m['keyframes'] as num?)?.toInt() ?? 0,
       incrementalMesh: blob != null ? MeshCodec.decodeMesh(blob) : null,
       status: m['status'] as String?,
+      loopClosed: m['loopClosed'] as bool? ?? false,
+      driftMeters: (m['driftMeters'] as num?)?.toDouble(),
+      pathMeters: (m['pathMeters'] as num?)?.toDouble(),
     );
   }
 }

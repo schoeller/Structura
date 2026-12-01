@@ -82,6 +82,24 @@ void main() {
     expect(loaded.geo!.capturedAt, DateTime(2026, 1, 1, 12, 30, 5));
   });
 
+  test('loop-closure metadata round-trips through scan.json', () async {
+    final scan = makeScan()
+      ..loop = const ScanLoopInfo(
+          closed: true, driftMeters: 0.13, pathMeters: 8.4);
+    await ScanStore.save(scan);
+    final loaded = await ScanStore.load('test-1');
+    expect(loaded.loop, isNotNull);
+    expect(loaded.loop!.closed, true);
+    expect(loaded.loop!.driftMeters, closeTo(0.13, 1e-6));
+    expect(loaded.loop!.pathMeters, closeTo(8.4, 1e-6));
+    expect(loaded.loop!.summary, contains('13 cm'));
+
+    // open scans (no closure) keep null and load as null
+    await ScanStore.save(makeScan());
+    final plain = await ScanStore.load('test-1');
+    expect(plain.loop, isNull);
+  });
+
   test('geojson sidecar is written for geotagged scans (lon, lat order)',
       () async {
     await ScanStore.save(makeScan());

@@ -237,12 +237,15 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var planesJson: String? = null
       private set
+    @Volatile var loopJson: String? = null
+      private set
     var onDeliver: ((Map<String, Any>) -> Unit)? = null
 
-    fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?) {
+    fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?, loop: String? = null) {
       meshBlob = mesh
       cloudBlob = cloud
       planesJson = planes
+      loopJson = loop
       val out = linkedMapOf<String, Any>(
           "id" to UUID.randomUUID().toString(),
           "quality" to "depthFromMotion",
@@ -251,6 +254,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       )
       cloudBlob?.let { out["pointCloud"] = it }
       planesJson?.let { out["planes"] = it }
+      loopJson?.let { out["loop"] = it }
       onDeliver?.invoke(out)
       latch.countDown()
     }
@@ -340,6 +344,27 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "frameCount" to frameCount,
               "vertexCount" to lastVertexCount,
               "status" to status,
+          )
+      )
+    }
+  }
+
+  /**
+   * Loop closure detected (GL thread → main): the camera physically returned
+   * to its start after a full orbit, and the tracker measured how far ARCore's
+   * world thinks the two spots are apart — the seam offset the de-drift pass
+   * can fuse. Told to the HUD once, live, and shipped in finish()'s payload.
+   */
+  fun onLoopClosed(driftMeters: Float, pathMeters: Float) {
+    mainHandler.post {
+      eventSink?.success(
+          mapOf(
+              "coverage" to lastCoverage,
+              "frameCount" to frameCount,
+              "vertexCount" to lastVertexCount,
+              "loopClosed" to true,
+              "driftMeters" to driftMeters.toDouble(),
+              "pathMeters" to pathMeters.toDouble(),
           )
       )
     }

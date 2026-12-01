@@ -31,6 +31,13 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
   scan path (independent per-copy jitter used to shatter the room into
   3.4k islands and process to an EMPTY scan) and adds an islands safety
   net: a non-empty mesh can never process to empty
+- ✅ **Loop-closure detection (360° scans)** — `LoopClosureTracker` feeds
+  camera poses per tracking frame, measures the walked path and the seam
+  offset when the camera physically returns to its start; the HUD says
+  "Loop closed · seam ≈ X cm" live, and finish() ships the measurement
+  with the scan (`scan.json` `loop` metadata) so the de-drift pass knows
+  what it's fusing. Measures the seam honestly — closing it needs image
+  re-localization, still open
 
 ## Next
 1. ✅ **3D viewport** (`lib/ui/mesh_view.dart`) — interactive software renderer

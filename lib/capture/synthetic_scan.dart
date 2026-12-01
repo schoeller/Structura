@@ -88,7 +88,7 @@ class SyntheticScan {
     }
 
     // Floor, ceiling, and four walls of the box (origin at a corner).
-    final o = const _V(0, 0, 0);
+    const o = _V(0, 0, 0);
     final x = _V(w, 0, 0), y = _V(0, h, 0), z = _V(0, 0, d);
     quad(o, x, z); // floor  (y=0)
     quad(o + y, x, z); // ceiling (y=h)

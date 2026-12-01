@@ -171,6 +171,44 @@ class ScanPlaneInfo {
       );
 }
 
+/// Loop-closure metadata for a scan that walked a full 360° circuit: the
+/// tracker detected the return to start and measured how far ARCore's world
+/// thinks the two spots are apart — the seam offset the de-drift pass fuses.
+/// Null when the scan never closed a loop (or ran on a build without the
+/// tracker).
+class ScanLoopInfo {
+  const ScanLoopInfo({
+    required this.closed,
+    required this.driftMeters,
+    this.pathMeters = 0,
+  });
+
+  factory ScanLoopInfo.fromJson(Map<String, dynamic> j) => ScanLoopInfo(
+        closed: j['closed'] as bool? ?? false,
+        driftMeters: (j['driftMeters'] as num?)?.toDouble() ?? 0,
+        pathMeters: (j['pathMeters'] as num?)?.toDouble() ?? 0,
+      );
+
+  final bool closed;
+  final double driftMeters;
+
+  /// Walking distance accumulated before closure — drift grows with it, so
+  /// it's the honest context for [driftMeters].
+  final double pathMeters;
+
+  Map<String, dynamic> toJson() => {
+        'closed': closed,
+        'driftMeters': driftMeters,
+        'pathMeters': pathMeters,
+      };
+
+  /// One-line honest summary for the viewer/home UI.
+  String get summary => closed
+      ? 'Loop closed after ${pathMeters.toStringAsFixed(1)} m — '
+          'seam offset ≈ ${(driftMeters * 100).toStringAsFixed(0)} cm'
+      : 'No loop closure detected';
+}
+
 /// A completed capture: the mesh (primary), the point cloud, quality, and meta.
 class Scan {
   Scan({
@@ -183,6 +221,7 @@ class Scan {
     this.gravityAligned = false,
     this.geo,
     this.planes = const [],
+    this.loop,
   });
 
   final String id;
@@ -207,6 +246,10 @@ class Scan {
   /// Structural surfaces tracked by ARCore during the capture (walls, floors,
   /// ceilings, tables) — the indoor recognition layer.
   List<ScanPlaneInfo> planes;
+
+  /// Loop-closure measurement, when the capture walked a full circuit (see
+  /// [ScanLoopInfo]). Null for open scans and older saved files.
+  ScanLoopInfo? loop;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.

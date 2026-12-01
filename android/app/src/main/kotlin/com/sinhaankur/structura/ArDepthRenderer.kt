@@ -64,6 +64,11 @@ class ArDepthRenderer(
   private var confBufW = 0
   private var confBufStride = 0
 
+  // Loop-closure detection (360° scans): tracks the walked path and measures
+  // the drift when the camera returns to its start — the seam offset.
+  private val loopTracker = LoopClosureTracker()
+  private var loopNotified = false
+
   // ── camera background program ────────────────────────────────────────────
   private var bgProgram = 0
   private var bgPosition = 0
@@ -196,13 +201,20 @@ class ArDepthRenderer(
     if (finishReq != null) {
       // Structural planes must be read before the session closes.
       val planesJson = plugin.glSession?.let { plugin.collectPlanesJson(it) }
+      // Loop-closure metadata, when the scan closed its own loop (360° pass):
+      // the seam offset the de-drift pass can then fuse.
+      val loopJson = if (loopTracker.closed) {
+          """{"closed":true,"driftMeters":${loopTracker.driftMeters},""" +
+              """"pathMeters":${loopTracker.pathMeters}}"""
+      } else null
       // Real mesh from the TSDF field (Surface Nets), plus the coloured cloud.
       plugin.fusion.extractMesh { mesh ->
         plugin.fusion.pack { positions, colors ->
           finishReq.complete(
               StructuraCapturePlugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
               StructuraCapturePlugin.encodeStc1(positions, colors),
-              planesJson)
+              planesJson,
+              loopJson)
         }
       }
       closeSession()
@@ -404,6 +416,14 @@ class ArDepthRenderer(
 
   private fun copyDepth(frame: Frame) {
     if (frame.camera.trackingState != TrackingState.TRACKING) return
+    // Loop-closure detection: feed the camera pose. When the user walks back
+    // to the start, the tracker measures the drift (the seam offset) and the
+    // HUD says so — and finish() ships it with the scan metadata.
+    loopTracker.onPose(frame.camera.pose)
+    if (loopTracker.closed && !loopNotified) {
+      loopNotified = true
+      plugin.onLoopClosed(loopTracker.driftMeters, loopTracker.pathMeters)
+    }
     // Raw Depth (unsmoothed, higher per-pixel accuracy + confidence) — the
     // full Depth API's smoothing/interpolation is the wrong source for fusion.
     val depth = try {

@@ -32,6 +32,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double _coverage = 0;
   int _vertexCount = 0;
   String? _status;
+
+  /// Loop-closure seam offset (metres) once the walk returned to its start —
+  /// shown in the HUD and shipped with the scan metadata.
+  double? _loopDrift;
   bool _scanning = false;
   bool _finishing = false;
   ProcessStage? _processStage;
@@ -71,7 +75,21 @@ class _CaptureScreenState extends State<CaptureScreen> {
         _coverage = e.coverage;
         _vertexCount = e.vertexCount;
         if (e.status != null) _status = e.status;
+        if (e.loopClosed) _loopDrift = e.driftMeters;
       });
+      // Loop closure is a one-shot, worth saying out loud: the seam at the
+      // end of this scan is measured, and processing will fuse it.
+      if (e.loopClosed && e.driftMeters != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Loop closed — the start seam is off by '
+              '${(e.driftMeters! * 100).toStringAsFixed(0)} cm; '
+              'processing will fuse the overlap.',
+            ),
+          ),
+        );
+      }
     });
     setState(() => _scanning = true);
   }
@@ -229,6 +247,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     : _CaptureButton(
                         scanning: _scanning,
                         status: _status,
+                        loopDrift: _loopDrift,
                         onFinish: _finish,
                       ),
               ),
@@ -281,6 +300,7 @@ class _CaptureButton extends StatelessWidget {
     required this.scanning,
     required this.onFinish,
     this.status,
+    this.loopDrift,
   });
   final bool scanning;
   final VoidCallback onFinish;
@@ -289,6 +309,9 @@ class _CaptureButton extends StatelessWidget {
   /// Shown so the camera area is never a black box — if depth or tracking
   /// stalls, this says why.
   final String? status;
+
+  /// Loop-closure seam offset (metres) once the walk returned to start.
+  final double? loopDrift;
 
   @override
   Widget build(BuildContext context) {
@@ -299,6 +322,14 @@ class _CaptureButton extends StatelessWidget {
           Text(status!,
               textAlign: TextAlign.center,
               style: const TextStyle(color: Color(0xFFFFB454), fontSize: 12)),
+          const SizedBox(height: Insets.xs),
+        ],
+        if (loopDrift != null) ...[
+          Text(
+            'Loop closed · seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Color(0xFF33CC88), fontSize: 12),
+          ),
           const SizedBox(height: Insets.xs),
         ],
         Text(

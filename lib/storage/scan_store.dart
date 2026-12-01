@@ -111,6 +111,7 @@ class ScanStore {
         },
       if (scan.geo != null) 'geo': scan.geo!.toJson(),
       'planes': scan.planes.map((p) => p.toJson()).toList(),
+      if (scan.loop != null) 'loop': scan.loop!.toJson(),
     };
     await File(p.join(dir.path, 'scan.json'))
         .writeAsString(json.encode(meta), flush: true);
@@ -150,16 +151,18 @@ class ScanStore {
       try {
         final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
         final thumb = File(p.join(dir.path, 'thumb.png'));
-        summaries.add(ScanSummary(
-          id: j['id'] as String,
-          name: j['name'] as String,
-          createdAt: DateTime.parse(j['createdAt'] as String),
-          quality: j['quality'] as String,
-          pointCount: (j['pointCount'] as num?)?.toInt() ?? 0,
-          triangleCount: (j['triangleCount'] as num?)?.toInt() ?? 0,
-          thumbPath: await thumb.exists() ? thumb.path : null,
-          hasGeo: j['geo'] != null,
-        ));
+        summaries.add(
+          ScanSummary(
+            id: j['id'] as String,
+            name: j['name'] as String,
+            createdAt: DateTime.parse(j['createdAt'] as String),
+            quality: j['quality'] as String,
+            pointCount: (j['pointCount'] as num?)?.toInt() ?? 0,
+            triangleCount: (j['triangleCount'] as num?)?.toInt() ?? 0,
+            thumbPath: await thumb.exists() ? thumb.path : null,
+            hasGeo: j['geo'] != null,
+          ),
+        );
       } catch (_) {
         // Corrupt metadata: skip rather than break the whole grid.
       }
@@ -191,6 +194,9 @@ class ScanStore {
       geo: j['geo'] == null
           ? null
           : ScanGeo.fromJson(j['geo'] as Map<String, dynamic>),
+      loop: j['loop'] == null
+          ? null
+          : ScanLoopInfo.fromJson(j['loop'] as Map<String, dynamic>),
       planes: j['planes'] == null
           ? const <ScanPlaneInfo>[]
           : (j['planes'] as List)
