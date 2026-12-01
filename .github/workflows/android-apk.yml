@@ -49,10 +49,11 @@ jobs:
         run: flutter pub get
 
       - name: Run Dart tests
-        # Non-blocking on purpose: the scaffold's mesh-op stubs (decimate,
-        # weld, splat writer) still fail their tests — see README "Status".
-        # Report them, but do not let them block shipping test APKs.
-        run: flutter test || echo "::warning::flutter test failed (known scaffold stubs); APK build continues"
+        # Hard-failing on purpose: the suite is fully green (71 tests) and
+        # there is no tolerated-failure list left. A regression here must stop
+        # the pipeline — the old || echo tolerance masked real bugs (the empty
+        # simulated-scan processing shipped unnoticed for several releases).
+        run: flutter test
 
       - name: Restore CI signing key
         # Forks without the secret skip this step — the build falls back to
