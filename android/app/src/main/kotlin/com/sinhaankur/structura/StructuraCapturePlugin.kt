@@ -1,8 +1,10 @@
 package com.sinhaankur.structura
 
 import android.app.Activity
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
@@ -78,6 +80,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "finish" -> finish(result)
       "cancel" -> { cancelRequested = true; result.success(null) }
       "requestInstall" -> requestInstall(result)
+      "runSelfTest" -> runSelfTest(result)
       else -> result.notImplemented()
     }
   }
@@ -166,7 +169,52 @@ class StructuraCapturePlugin(private val activity: Activity) :
     }
   }
 
-  // ── finish: fuse handshake with the GL thread ────────────────────────────
+  /**
+   * Run the staged [ScanFusionSelfTest] and reply with
+   * `{ report: String(json), device: String(json), durationMs: Long }` — or
+   * `{ error, device }` if the engine threw. Two things matter here:
+   *
+   *  - the test BLOCKS up to 15 s on the fusion worker's extraction latch, so
+   *    it runs on its own thread — the platform thread only delivers the reply;
+   *  - device capability checks ride along, so the diagnostics screen can
+   *    distinguish "fusion pipeline broken" from "device never could".
+   */
+  private fun runSelfTest(result: MethodChannel.Result) {
+    ArCoreApk.getInstance().checkAvailabilityAsync(activity) { availability ->
+      val device = JSONObject()
+      try {
+        device.put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+        device.put("android", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        device.put("arcoreSupported", availability.isSupported)
+        var depthSupported = false
+        if (availability.isSupported) {
+          // Diagnostics only — no live session exists off the capture screen,
+          // and any failure here is itself the answer, not a crash.
+          try {
+            val s = Session(activity)
+            depthSupported = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+            s.close()
+          } catch (_: Exception) {
+          }
+        }
+        device.put("depthModeSupported", depthSupported)
+      } catch (_: Exception) {
+      }
+      Thread {
+        val reply: Map<String, Any> = try {
+          val t0 = SystemClock.elapsedRealtime()
+          val report = ScanFusionSelfTest.run()
+          mapOf(
+              "report" to report.toJson(),
+              "device" to device.toString(),
+              "durationMs" to (SystemClock.elapsedRealtime() - t0))
+        } catch (e: Exception) {
+          mapOf("error" to (e.message ?: e.javaClass.simpleName), "device" to device.toString())
+        }
+        mainHandler.post { result.success(reply) }
+      }.start()
+    }
+  }
 
   // ── finish: fuse handshake with the GL thread ────────────────────────────
 

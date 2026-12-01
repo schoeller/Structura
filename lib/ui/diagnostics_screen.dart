@@ -1,0 +1,266 @@
+import 'package:flutter/material.dart';
+
+import '../capture/capture_channel.dart';
+import '../capture/self_test.dart';
+import 'theme.dart';
+
+/// On-device diagnostics: capability checks plus the staged fusion self-test.
+///
+/// The point is honest localization — when scans come out unusable, this
+/// screen turns "unusable, unknown why" into a named failing stage
+/// (back-projection → fusion-integration → mesh-extraction → codec) or
+/// proves the input (ARCore depth/pose on that scene) is the problem.
+class DiagnosticsScreen extends StatefulWidget {
+  const DiagnosticsScreen({super.key});
+
+  @override
+  State<DiagnosticsScreen> createState() => _DiagnosticsScreenState();
+}
+
+class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
+  SelfTestOutcome? _outcome;
+  bool _running = false;
+
+  Future<void> _run() async {
+    setState(() => _running = true);
+    final o = await CaptureChannel.instance.runSelfTest();
+    if (mounted) {
+      setState(() {
+        _outcome = o;
+        _running = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final o = _outcome;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Diagnostics')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(Insets.l),
+          children: [
+            Text(
+              'Is the scan pipeline healthy on THIS device?',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: Insets.xs),
+            const Text(
+              'The self-test fuses a synthetic 20 cm cube through the real '
+              'TSDF pipeline — no camera involved — and reports each stage’s '
+              'error against ground truth. It runs for a few seconds.',
+              style: TextStyle(color: Colors.white60, fontSize: 13),
+            ),
+            const SizedBox(height: Insets.l),
+            if (o?.device case final DeviceDiagnostics d) ...[
+              _DeviceChecksCard(d: d),
+              const SizedBox(height: Insets.l),
+            ],
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _running ? null : _run,
+                icon: _running
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.fact_check_outlined),
+                label: Text(_running ? 'Running…' : 'Run fusion self-test'),
+              ),
+            ),
+            const SizedBox(height: Insets.l),
+            if (_running)
+              const Text(
+                'Integrating 8 synthetic orbit frames at 5 mm voxels…',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white38, fontSize: 13),
+              ),
+            if (o != null && !o.ran) _ErrorCard(error: o.error ?? 'Unknown error'),
+            if (o?.ran ?? false) _ReportView(report: o!.report!, durationMs: o.durationMs),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Capability checks from the platform — read these first. A red stage below
+/// means the fusion code; a red capability row means the device.
+class _DeviceChecksCard extends StatelessWidget {
+  const _DeviceChecksCard({required this.d});
+  final DeviceDiagnostics d;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(Insets.m),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Device',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: Insets.s),
+            _checkRow('Model', d.model, null),
+            _checkRow('OS', d.android, null),
+            _checkRow(
+              'ARCore',
+              d.arcoreSupported ? 'supported' : 'not supported',
+              d.arcoreSupported,
+            ),
+            _checkRow(
+              'Depth API',
+              d.depthModeSupported
+                  ? 'available'
+                  : 'unavailable — scans can’t work here',
+              d.depthModeSupported,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _checkRow(String label, String value, bool? ok) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 92,
+            child: Text(label, style: const TextStyle(color: Colors.white60, fontSize: 13)),
+          ),
+          Expanded(
+            child: Text(value, style: const TextStyle(fontSize: 13)),
+          ),
+          if (ok != null)
+            Icon(
+              ok ? Icons.check_circle : Icons.error_outline,
+              color: ok ? const Color(0xFF33CC88) : const Color(0xFFFFB454),
+              size: 18,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ErrorCard extends StatelessWidget {
+  const _ErrorCard({required this.error});
+  final String error;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(Insets.m),
+        child: Row(
+          children: [
+            const Icon(Icons.report_outlined, color: Color(0xFFFFB454)),
+            const SizedBox(width: Insets.m),
+            Expanded(
+              child: Text(
+                'Self-test could not run: $error',
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The staged results table: one row per pipeline stage, pass/fail at a
+/// glance, millimetre numbers for the record.
+class _ReportView extends StatelessWidget {
+  const _ReportView({required this.report, required this.durationMs});
+  final SelfTestReport report;
+  final int durationMs;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(Insets.m),
+            child: Row(
+              children: [
+                Icon(
+                  report.passed ? Icons.verified_outlined : Icons.warning_amber_outlined,
+                  color: report.passed ? const Color(0xFF33CC88) : const Color(0xFFFFB454),
+                  size: 34,
+                ),
+                const SizedBox(width: Insets.m),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        report.passed ? 'Pipeline PASSED' : 'Pipeline FAILED',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: report.passed
+                              ? const Color(0xFF33CC88)
+                              : const Color(0xFFFFB454),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${report.vertices} verts / ${report.triangles} tris · '
+                        '${report.voxelMm.toStringAsFixed(0)} mm voxels · '
+                        '${(durationMs / 1000).toStringAsFixed(1)} s',
+                        style: const TextStyle(color: Colors.white60, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: Insets.s),
+        ...report.stages.map(_stageCard),
+      ],
+    );
+  }
+
+  Widget _stageCard(SelfTestStage s) {
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      child: ListTile(
+        leading: Icon(
+          s.pass ? Icons.check_circle_outline : Icons.cancel_outlined,
+          color: s.pass ? const Color(0xFF33CC88) : const Color(0xFFFF6B6B),
+        ),
+        title: Text(
+          s.name,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        ),
+        subtitle: Text(
+          s.detail,
+          style: const TextStyle(color: Colors.white54, fontSize: 12),
+        ),
+        trailing: Text(
+          'rms ${s.rmsMm.toStringAsFixed(2)} mm\nmax ${s.maxMm.toStringAsFixed(2)} mm',
+          textAlign: TextAlign.right,
+          style: TextStyle(
+            color: s.pass ? Colors.white60 : const Color(0xFFFF6B6B),
+            fontSize: 12,
+          ),
+        ),
+      ),
+    );
+  }
+}

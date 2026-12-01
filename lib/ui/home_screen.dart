@@ -7,6 +7,7 @@ import '../capture/capture_channel.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'capture_screen.dart';
+import 'diagnostics_screen.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
 
@@ -135,6 +136,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           ? Icons.location_on
                           : Icons.location_off_outlined,
                       color: _geotag ? const Color(0xFF4CC2FF) : Colors.white38,
+                    ),
+                  ),
+                  // Diagnostics: device checks + staged fusion self-test.
+                  IconButton(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const DiagnosticsScreen(),
+                      ),
+                    ),
+                    tooltip: 'Diagnostics & self-test',
+                    icon: const Icon(
+                      Icons.monitor_heart_outlined,
+                      color: Colors.white38,
                     ),
                   ),
                 ],

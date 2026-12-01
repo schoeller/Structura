@@ -18,6 +18,11 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
   point cloud (DEPTH16 back-projection through camera-image intrinsics, YUV
   colour sampled per point), auto-orbiting coverage preview inset, saved as a
   coloured cloud through `ScanProcessor` into the viewer
+- ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the
+  staged synthetic-cube roundtrip (`ScanFusionSelfTest`) on a worker thread;
+  Diagnostics screen (home app bar) shows device capability checks plus
+  per-stage error (RMS/max mm), so an unusable scan localizes to a named
+  failing stage — or proves the ARCore depth/pose input was the problem
 
 ## Next
 1. ✅ **3D viewport** (`lib/ui/mesh_view.dart`) — interactive software renderer
