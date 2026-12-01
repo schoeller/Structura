@@ -555,6 +555,32 @@ class ScanFusion {
     }
   }
 
+  /**
+   * Raw TSDF field as parallel (keys, sdf, weight) arrays; [onField] runs ON
+   * THE WORKER THREAD, FIFO after any queued frames. Diagnostics/self-test
+   * only — not part of the capture path.
+   */
+  fun sdfFieldSnapshot(onField: (LongArray, FloatArray, FloatArray) -> Unit) {
+    handler.post {
+      try {
+        val n = voxels.size
+        val keys = LongArray(n)
+        val sdfs = FloatArray(n)
+        val weights = FloatArray(n)
+        var i = 0
+        for ((key, v) in voxels) {
+          keys[i] = key
+          sdfs[i] = v.sdf
+          weights[i] = v.weight
+          i++
+        }
+        onField(keys, sdfs, weights)
+      } catch (t: Throwable) {
+        Log.e("ScanFusion", "sdf snapshot failed: ${t.javaClass.simpleName}: ${t.message}")
+      }
+    }
+  }
+
   fun reset() {
     handler.post {
       voxels.clear()

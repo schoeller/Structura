@@ -253,7 +253,7 @@ class _ReportView extends StatelessWidget {
           style: const TextStyle(color: Colors.white54, fontSize: 12),
         ),
         trailing: Text(
-          'rms ${s.rmsMm.toStringAsFixed(2)} mm\nmax ${s.maxMm.toStringAsFixed(2)} mm',
+          'rms ${_fmtMm(s.rmsMm)} mm\nmax ${_fmtMm(s.maxMm)} mm',
           textAlign: TextAlign.right,
           style: TextStyle(
             color: s.pass ? Colors.white60 : const Color(0xFFFF6B6B),
@@ -262,5 +262,14 @@ class _ReportView extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  /// Maths-noise stages read as "0.00" at 2 decimals — scale the decimals
+  /// down (4 → 6) so every stage reports a visible measured value.
+  String _fmtMm(double v) {
+    final a = v.abs();
+    if (a == 0 || a >= 0.01) return v.toStringAsFixed(2);
+    if (a >= 0.0001) return v.toStringAsFixed(4);
+    return v.toStringAsFixed(6);
   }
 }
