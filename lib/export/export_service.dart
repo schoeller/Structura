@@ -79,13 +79,16 @@ class ExportService {
   }
 
   /// A convenience list of formats to offer in the UI, in a sensible order.
+  /// The formats the export sheet offers. `.gltf` is intentionally absent —
+  /// the encoder emits a self-contained GLB and a `.gltf` extension would be
+  /// rejected by strict parsers; GLB covers the same tooling. USDZ needs the
+  /// native iOS channel (Android ships without it).
   static List<ExportFormat> get offered => const [
-        ExportFormat.usdz,
         ExportFormat.glb,
         ExportFormat.obj,
-        ExportFormat.gltf,
         ExportFormat.ply,
         ExportFormat.stl,
+        ExportFormat.dxf,
       ];
 
   // ── encoding dispatch ──────────────────────────────────────────────────────
@@ -117,7 +120,13 @@ class ExportService {
         // it. Split gltf+bin is a later option (docs/EXPORT.md).
         return GltfExporter.encodeGlb(m, name: scan.name);
       case ExportFormat.usdz:
+        // Unreachable on Android (writeToFile routes USDZ to the native
+        // channel before this switch); kept for exhaustiveness.
         throw StateError('USDZ is exported via the native channel');
+      case ExportFormat.dxf:
+        // Structural planes as 3DFACE rectangles — the CAD-ready deliverable
+        // of the recognition layer.
+        return MeshExporters.encodeDxfPlanes(scan.planes);
     }
   }
 

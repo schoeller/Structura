@@ -352,11 +352,17 @@ class _ArSurfaceState extends State<_ArSurface> {
   static int _nextId = 1000;
   AndroidViewController? _controller;
   bool _created = false;
+  bool _createScheduled = false;
 
   @override
-  void initState() {
-    super.initState();
-    _create();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Create here, not in initState: the controller factory reads
+    // Directionality.of(context), which asserts before the first build.
+    if (!_createScheduled) {
+      _createScheduled = true;
+      _create();
+    }
   }
 
   Future<void> _create() async {

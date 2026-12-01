@@ -61,6 +61,7 @@ class ScanProcessor {
       name: scan.name,
       gravityAligned: scan.gravityAligned,
       pointCloud: scan.pointCloud,
+      planes: scan.planes,
       mesh: MeshData(
         positions: result.positions,
         indices: result.indices,

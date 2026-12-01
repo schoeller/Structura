@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../ar/ar_service.dart';
@@ -27,6 +28,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   final _export = ExportService();
   final _ar = ArService();
   bool _busy = false;
+  bool _measure = false;
   // Cloud-only scans (Android before meshing lands) render in points mode;
   // solid/wire/heatmap need triangles, so they start disabled.
   late ShadeMode _mode = _scan.mesh.isEmpty
@@ -88,6 +90,12 @@ class _ViewerScreenState extends State<ViewerScreen> {
         ),
         actions: [
           IconButton(
+            onPressed: () => setState(() => _measure = !_measure),
+            tooltip: _measure ? 'Exit measure mode' : 'Measure (tap two points)',
+            color: _measure ? const Color(0xFF4CC2FF) : null,
+            icon: const Icon(Icons.square_foot),
+          ),
+          IconButton(
             onPressed: _busy ? null : _showExportSheet,
             icon: const Icon(Icons.ios_share),
             tooltip: 'Export / Share',
@@ -108,7 +116,11 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       borderRadius: BorderRadius.circular(16),
                       border: Border.all(color: Colors.white10),
                     ),
-                    child: MeshView(scan: _scan, mode: _mode),
+                    child: MeshView(
+                      scan: _scan,
+                      mode: _mode,
+                      measureMode: _measure,
+                    ),
                   ),
                 ),
                 Positioned(
@@ -319,6 +331,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
       await _ar.viewInAR(_scan);
     } on ArException catch (e) {
       _toast(e.message);
+    } on MissingPluginException {
+      _toast('AR viewing isn’t available in this build');
     } finally {
       if (mounted) setState(() => _busy = false);
     }

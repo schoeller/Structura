@@ -560,10 +560,9 @@ class ArDepthRenderer(
   private var lastRawDepthTs = 0L
 
   fun shutdown() {
-    glView.queueEvent {
-      closeSession()
-      plugin.fusion.shutdown()
-    }
+    // Session teardown happens on the GL thread; the fusion HandlerThread is
+    // plugin-lifetime and must NOT be killed here — later captures reuse it.
+    glView.queueEvent { closeSession() }
     glView.onPause()
   }
 

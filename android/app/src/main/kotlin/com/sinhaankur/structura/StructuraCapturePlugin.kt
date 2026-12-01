@@ -36,7 +36,8 @@ import java.util.concurrent.TimeUnit
  * Threading contract: ARCore session calls happen ONLY on the GL render thread.
  * Channel calls arrive on the platform thread and communicate through volatile
  * flags ([glStartRequested], [glCancelRequested], [finishRequest]) the renderer
- * consumes each frame; `finish` synchronizes on a latch.
+ * consumes each frame; `finish` replies asynchronously (extraction can take
+ * seconds — the platform thread is never blocked).
  */
 class StructuraCapturePlugin(private val activity: Activity) :
     MethodChannel.MethodCallHandler, EventChannel.StreamHandler, ScanFusion.ProgressListener {
@@ -74,7 +75,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       }
       "pause" -> { glPauseRequested = true; result.success(null) }
       "resume" -> { glResumeRequested = true; result.success(null) }
-      "finish" -> result.success(finish())
+      "finish" -> finish(result)
       "cancel" -> { cancelRequested = true; result.success(null) }
       "requestInstall" -> requestInstall(result)
       else -> result.notImplemented()
@@ -167,24 +168,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── finish: fuse handshake with the GL thread ────────────────────────────
 
-  private fun finish(): Map<String, Any> {
+  // ── finish: fuse handshake with the GL thread ────────────────────────────
+
+  private fun finish(result: MethodChannel.Result) {
+    // Reply ASYNC: Surface-Nets extraction over a dense field can take
+    // seconds — blocking the platform thread here would ANR the app.
     val req = FinishRequest()
     finishRequest = req
-    try {
-      req.latch.await(8, TimeUnit.SECONDS)
-    } catch (_: InterruptedException) {
-      // Fall through with whatever is packed (possibly nothing).
-    }
-    val mesh = req.meshBlob ?: encodeStm1(FloatArray(0))
-    val out = linkedMapOf<String, Any>(
-        "id" to UUID.randomUUID().toString(),
-        "quality" to "depthFromMotion", // refined from depth confidence in a later build
-        "gravityAligned" to true, // ARCore world Y is gravity-aligned
-        "mesh" to mesh,
-    )
-    req.cloudBlob?.let { out["pointCloud"] = it }
-    req.planesJson?.let { out["planes"] = it }
-    return out
+    req.onDeliver = { payload -> mainHandler.post { result.success(payload) } }
   }
 
   class FinishRequest {
@@ -195,11 +186,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var planesJson: String? = null
       private set
+    var onDeliver: ((Map<String, Any>) -> Unit)? = null
 
     fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?) {
       meshBlob = mesh
       cloudBlob = cloud
       planesJson = planes
+      val out = linkedMapOf<String, Any>(
+          "id" to UUID.randomUUID().toString(),
+          "quality" to "depthFromMotion",
+          "gravityAligned" to true,
+          "mesh" to mesh,
+      )
+      cloudBlob?.let { out["pointCloud"] = it }
+      planesJson?.let { out["planes"] = it }
+      onDeliver?.invoke(out)
       latch.countDown()
     }
   }

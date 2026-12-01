@@ -177,8 +177,12 @@ class ScanFusion {
             var haveColour = false
             val camY = f.camY
             if (camY != null) {
-              val uc = (f.camCx + dx * z * f.camFx).toInt()
-              val vc = (f.camCy + dy * z * f.camFy).toInt()
+              // Pinhole projection into the camera image: offset from the
+              // principal point is focal * ray-direction — NOT scaled by
+              // depth. The previous z factor drifted the sample pixel
+              // linearly with distance and destroyed the colours.
+              val uc = (f.camCx + dx * f.camFx).toInt()
+              val vc = (f.camCy + dy * f.camFy).toInt()
               if (uc in 0 until f.camW && vc in 0 until f.camH) {
                 val yv = camY.get(vc * f.camYRow + uc * f.camYPix).toInt() and 0xFF
                 val uu = (f.camU!!.get((vc / 2) * f.camURow + (uc / 2) * f.camUPix).toInt() and 0xFF) - 128

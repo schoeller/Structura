@@ -55,6 +55,9 @@ jobs:
         run: flutter test || echo "::warning::flutter test failed (known scaffold stubs); APK build continues"
 
       - name: Restore CI signing key
+        # Forks without the secret skip this step — the build falls back to
+        # debug signing (local behavior).
+        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
