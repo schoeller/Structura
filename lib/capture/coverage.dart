@@ -84,8 +84,19 @@ class CoverageGrid {
       if (wy < ctr.y) dir['down'] = dir['down']! + e.value; else dir['up'] = dir['up']! + e.value;
       if (wz < ctr.z) dir['back'] = dir['back']! + e.value; else dir['front'] = dir['front']! + e.value;
     }
-    // find the emptiest axis end with a meaningful imbalance
-    final entries = dir.entries.toList()..sort((a, b) => a.value.compareTo(b.value));
+    // find the emptiest axis end with a meaningful imbalance. Axes along which
+    // the data has (near-)no extent are skipped: a planar scan (a floor, a
+    // single wall) otherwise always reports the planar axis as "empty" — the
+    // y axis of a floor is fully covered by definition, not a gap.
+    final span = _max! - _min!;
+    bool alive(String d) => switch (d) {
+          'left' || 'right' => span.x >= voxel,
+          'down' || 'up' => span.y >= voxel,
+          _ => span.z >= voxel,
+        };
+    final entries = dir.entries.where((e) => alive(e.key)).toList()
+      ..sort((a, b) => a.value.compareTo(b.value));
+    if (entries.isEmpty) return null;
     final emptiest = entries.first;
     final fullest = entries.last;
     if (fullest.value == 0) return null;

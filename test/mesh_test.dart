@@ -56,8 +56,32 @@ void main() {
     });
 
     test('decimate reduces triangle count', () {
-      final m = MeshOptimizer.decimate(_cube(), targetRatio: 0.3);
-      expect(m.triangleCount, lessThan(12));
+      // A dense grid: an 8-vert cube is already minimal (12 tris is the
+      // floor for a closed box), so decimation needs real density to show.
+      final pos = <double>[];
+      final idx = <int>[];
+      const n = 10, spacing = 0.1;
+      for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+          pos..add(i * spacing)..add(0)..add(j * spacing);
+        }
+      }
+      for (var i = 0; i < n - 1; i++) {
+        for (var j = 0; j < n - 1; j++) {
+          final a = i * n + j, b = a + 1, c = a + n, d = c + 1;
+          idx..add(a)..add(b)..add(c)..add(b)..add(d)..add(c);
+        }
+      }
+      final m = MeshData(
+        positions: Float32List.fromList(pos),
+        indices: Uint32List.fromList(idx),
+      );
+      final reduced = MeshOptimizer.decimate(m, targetRatio: 0.3);
+      expect(reduced.triangleCount, lessThan(m.triangleCount));
+      expect(reduced.triangleCount, greaterThan(0));
+      for (final i in reduced.indices) {
+        expect(i, lessThan(reduced.vertexCount));
+      }
     });
 
     test('autoClean returns a valid indexed mesh with normals', () {

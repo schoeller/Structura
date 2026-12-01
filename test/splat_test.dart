@@ -21,7 +21,12 @@ void main() {
       );
 
   String headerOf(Uint8List ply) {
-    final end = utf8.decode(ply.sublist(0, 800), allowMalformed: true);
+    // the header of a small seed cloud is well under 800 bytes — clamp to the
+    // blob length instead of slicing past the end.
+    final end = utf8.decode(
+      ply.sublist(0, ply.length < 800 ? ply.length : 800),
+      allowMalformed: true,
+    );
     return end.substring(0, end.indexOf('end_header') + 'end_header'.length);
   }
 

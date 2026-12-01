@@ -129,11 +129,12 @@ class MeshOptimizer {
         largestRoot = e.key;
       }
     }
+    final anyQualifies = triPerComp.values.any((s) => s >= minTriangles);
     final keep = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
       final root = find(m.indices[t]);
       final size = triPerComp[root] ?? 0;
-      if (size >= minTriangles || (keep.isEmpty && size > 0 && root == largestRoot && largestSize < minTriangles)) {
+      if (size >= minTriangles || (!anyQualifies && root == largestRoot)) {
         keep..add(m.indices[t])..add(m.indices[t + 1])..add(m.indices[t + 2]);
       }
     }

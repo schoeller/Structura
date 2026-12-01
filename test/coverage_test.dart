@@ -29,14 +29,32 @@ void main() {
     expect(g.coverage(), greaterThan(0.9));
   });
 
-  test('a lopsided scan hints the empty direction', () {
+  test('a lopsided scan hints the thin direction', () {
     final g = CoverageGrid();
-    // dense on the left half only (x 0..1), nothing on the right (x 2..4)
+    // Full floor, plus a second and third pass over the left half — the
+    // right side then has well under half the coverage of the left, a real
+    // imbalance the grid can see from data alone (it cannot know about
+    // area you never touched, so a hint must come from density imbalance).
+    g.addVertices(grid(0, 3, 0, 3));
+    g.addVertices(grid(0, 1, 0, 3));
     g.addVertices(grid(0, 1, 0, 3));
     final hint = g.biggestGap();
     expect(hint, isNotNull);
     expect(hint!.direction, 'right');
     expect(hint.message.toLowerCase().contains('right'), true);
+  });
+
+  test('a planar scan never hints along its flat axis', () {
+    // A floor slab: no y extent at all. The old logic read the flat axis as
+    // "fully empty" and told the user to 'aim down' at the floor they were
+    // scanning. Degenerate axes must carry no hint.
+    final g = CoverageGrid();
+    g.addVertices(grid(0, 1, 0, 3)); // dense on the left half only
+    final hint = g.biggestGap();
+    if (hint != null) {
+      expect(hint.direction, isNot('down'));
+      expect(hint.direction, isNot('up'));
+    }
   });
 
   test('an even scan gives no strong hint', () {

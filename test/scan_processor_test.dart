@@ -12,8 +12,10 @@ Scan _rawScan(CaptureQuality quality) {
   final positions = Float32List.fromList([
     // quad, tri A (0,1,2)
     0, 0, 0, 1, 0, 0, 1, 1, 0,
-    // quad, tri B (3,4,5) — verts 3,4 DUPLICATE verts 2,0 at the same positions
-    1, 1, 0, 0, 0, 0, 0, 1, 0,
+    // quad, tri B (3,4,5) — verts 3,4 DUPLICATE verts 2,0 at the same
+    // positions, wound the SAME way as tri A (real fusion output is
+    // consistently wound; opposite winding would cancel vertex normals).
+    0, 0, 0, 1, 1, 0, 0, 1, 0,
     // a speckle island, 1 tri, far away
     5, 5, 5, 5.01, 5, 5, 5, 5.01, 5,
   ]);
