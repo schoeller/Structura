@@ -6,12 +6,17 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.Log
+import com.google.ar.core.CameraConfig
+import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
+import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
+import org.json.JSONArray
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -54,6 +59,11 @@ class ArDepthRenderer(
   private var camBufW = 0
   private var camBufH = 0
 
+  // Raw-depth confidence copy (8-bit/px) — gates motion-smear pixels.
+  private var confBuf: ByteBuffer? = null
+  private var confBufW = 0
+  private var confBufStride = 0
+
   // ── camera background program ────────────────────────────────────────────
   private var bgProgram = 0
   private var bgPosition = 0
@@ -91,8 +101,10 @@ class ArDepthRenderer(
   }
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
+    // Depth test stays OFF for the camera background (a fullscreen quad has
+    // nothing to depth-test against); the point inset enables it per-frame.
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
 
     bgProgram = buildProgram(BG_VERTEX, BG_FRAGMENT)
     bgPosition = GLES20.glGetAttribLocation(bgProgram, "aPosition")
@@ -182,10 +194,16 @@ class ArDepthRenderer(
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
     if (finishReq != null) {
-      plugin.fusion.pack { positions, colors ->
-        finishReq.complete(
-            plugin.encodeStm1(positions),
-            plugin.encodeStc1(positions, colors))
+      // Structural planes must be read before the session closes.
+      val planesJson = plugin.glSession?.let { plugin.collectPlanesJson(it) }
+      // Real mesh from the TSDF field (Surface Nets), plus the coloured cloud.
+      plugin.fusion.extractMesh { mesh ->
+        plugin.fusion.pack { positions, colors ->
+          finishReq.complete(
+              plugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
+              plugin.encodeStc1(positions, colors),
+              planesJson)
+        }
       }
       closeSession()
       return
@@ -211,6 +229,24 @@ class ArDepthRenderer(
   private fun openSession() {
     try {
       val s = Session(activity)
+      // Depth precision: restrict camera configs to depth-capable ones
+      // (REQUIRE_AND_MANDATE) — the largest-res config may otherwise be a
+      // non-depth camera, leaving raw depth permanently unavailable — then
+      // pick the highest CPU image resolution among them.
+      val best = try {
+        val filter = CameraConfigFilter(s).apply {
+          setDepthSensorUsage(
+              java.util.EnumSet.of(CameraConfig.DepthSensorUsage.REQUIRE_AND_USE))
+        }
+        s.getSupportedCameraConfigs(filter)
+            .maxByOrNull { it.imageSize.width * it.imageSize.height }
+      } catch (_: Exception) {
+        null
+      }
+      // cameraConfig must be applied before configure() (docs order).
+      if (best != null) {
+        try { s.cameraConfig = best } catch (_: Exception) { }
+      }
       val config = com.google.ar.core.Config(s).apply {
         depthMode = com.google.ar.core.Config.DepthMode.AUTOMATIC
         focusMode = com.google.ar.core.Config.FocusMode.AUTO
@@ -245,6 +281,8 @@ class ArDepthRenderer(
       bgUvBuf.put(bgUvArray)
       bgUvBuf.position(0)
     }
+    // Background must never depth-test — the inset leaves depth values behind.
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture)
     GLES20.glUseProgram(bgProgram)
@@ -305,24 +343,27 @@ class ArDepthRenderer(
     GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
     GLES20.glScissor(24, 24, insetW, insetH)
     GLES20.glViewport(24, 24, insetW, insetH)
-    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
-    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    // Depth-test the inset: near points occlude far ones, so the cloud reads
+    // as a solid surface (a pumpkin) instead of a see-through jumble.
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    GLES20.glDepthFunc(GLES20.GL_LEQUAL)
 
     GLES20.glUseProgram(ptProgram)
     GLES20.glUniformMatrix4fv(ptMvpLoc, 1, false, ptMvpMat, 0)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
-    for (pass in 0..1) {
-      val halo = pass == 0
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), if (halo) 5f else 3.5f)
-      GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), if (halo) 0.15f else 1f)
-      GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
-      GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
-      GLES20.glEnableVertexAttribArray(ptPosition)
-      GLES20.glEnableVertexAttribArray(ptColor)
-      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
-      GLES20.glDisableVertexAttribArray(ptPosition)
-      GLES20.glDisableVertexAttribArray(ptColor)
-    }
+    // Single pass, full colour: with depth testing the dark halo pass would
+    // only add mud.
+    GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uSize"), 3f)
+    GLES20.glUniform1f(GLES20.glGetUniformLocation(ptProgram, "uDim"), 1f)
+    GLES20.glVertexAttribPointer(ptPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
+    GLES20.glVertexAttribPointer(ptColor, 3, GLES20.GL_FLOAT, false, 24, 12)
+    GLES20.glEnableVertexAttribArray(ptPosition)
+    GLES20.glEnableVertexAttribArray(ptColor)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
+    GLES20.glDisableVertexAttribArray(ptPosition)
+    GLES20.glDisableVertexAttribArray(ptColor)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     GLES20.glViewport(0, 0, width, height)
     GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
@@ -363,11 +404,24 @@ class ArDepthRenderer(
 
   private fun copyDepth(frame: Frame) {
     if (frame.camera.trackingState != TrackingState.TRACKING) return
+    // Raw Depth (unsmoothed, higher per-pixel accuracy + confidence) — the
+    // full Depth API's smoothing/interpolation is the wrong source for fusion.
     val depth = try {
-      frame.acquireDepthImage16Bits()
+      frame.acquireRawDepthImage16Bits()
     } catch (_: Exception) {
       return // NotYetAvailable in the first seconds, or NotTracking
     }
+    // Fresh-data gate: between real raw-depth updates (~10 Hz) ARCore hands
+    // back a reprojection of the PREVIOUS depth image (same depth timestamp).
+    // Integrating those adds nothing. Compare against OUR last-seen depth
+    // timestamp — depth and camera timestamps are different streams and must
+    // not be compared to each other.
+    val ts = depth.timestamp
+    if (ts == lastRawDepthTs) {
+      depth.close()
+      return
+    }
+    lastRawDepthTs = ts
     try {
       val plane = depth.planes[0]
       val w = depth.width
@@ -457,13 +511,44 @@ class ArDepthRenderer(
         }
       }
 
+      // Confidence image (same dimensions as depth): gates motion-smear
+      // pixels in the fusion worker. NotYetAvailable early → no gating.
+      var conf: ByteBuffer? = null
+      var confRow = 0
+      val confImage = try {
+        frame.acquireRawDepthConfidenceImage()
+      } catch (_: Exception) {
+        null
+      }
+      if (confImage != null) {
+        try {
+          val cp = confImage.planes[0]
+          confRow = cp.rowStride
+          if (confBuf == null || confBufW != w || confBufStride != confRow) {
+            confBuf = ByteBuffer.allocateDirect(confRow * h).order(ByteOrder.nativeOrder())
+            confBufW = w
+            confBufStride = confRow
+          }
+          val src = cp.buffer.duplicate()
+          src.position(0)
+          src.limit(minOf(src.capacity(), confRow * h))
+          confBuf!!.clear()
+          confBuf!!.put(src)
+          confBuf!!.flip()
+          conf = confBuf
+        } finally {
+          confImage.close()
+        }
+      }
+
       plugin.fusion.submit(
           ScanFusion.DepthFrame(
               copy, w, h, stride, frame.camera.pose,
               focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy,
               camY, camU, camV, camW, camH,
               camYRow, camURow, camVRow, camYPix, camUPix, camVPix,
-              focal[0], focal[1], center[0], center[1]))
+              focal[0], focal[1], center[0], center[1],
+              conf, confRow))
       depthSeen = true
       status("Depth ✓ — scanning…")
     } finally {
@@ -472,12 +557,12 @@ class ArDepthRenderer(
   }
 
   @Volatile private var depthSeen = false
+  private var lastRawDepthTs = 0L
 
   fun shutdown() {
-    glView.queueEvent {
-      closeSession()
-      plugin.fusion.shutdown()
-    }
+    // Session teardown happens on the GL thread; the fusion HandlerThread is
+    // plugin-lifetime and must NOT be killed here — later captures reuse it.
+    glView.queueEvent { closeSession() }
     glView.onPause()
   }
 

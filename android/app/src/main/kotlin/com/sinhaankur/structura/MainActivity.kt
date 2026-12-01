@@ -33,7 +33,9 @@ class MainActivity : FlutterActivity() {
             }
 
             override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-                // Session teardown happens on the GL thread when the view disposes.
+                // The app engine is going away entirely — now it is safe to
+                // stop the fusion worker thread.
+                plugin.fusion.shutdown()
             }
         })
     }

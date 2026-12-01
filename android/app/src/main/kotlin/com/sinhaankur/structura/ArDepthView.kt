@@ -34,6 +34,10 @@ class ArDepthView(
 
   init {
     glView.setEGLContextClientVersion(2)
+    // Explicit RGBA8 + 16-bit depth: the inset point preview depth-tests, so a
+    // depth attachment is required (the default chooser usually provides one,
+    // but never rely on "usually" for rendering correctness).
+    glView.setEGLConfigChooser(8, 8, 8, 0, 16, 0)
     glView.preserveEGLContextOnPause = true
     renderer = ArDepthRenderer(activity, plugin, glView)
     glView.setRenderer(renderer)

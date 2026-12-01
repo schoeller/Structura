@@ -18,7 +18,7 @@ class MeshOptimizer {
   static MeshData weld(MeshData m, {double epsilon = 0.001}) {
     if (m.isEmpty) return m;
     final inv = 1.0 / epsilon;
-    final map = <int, int>{}; // spatial-hash key → new vertex index
+    final buckets = <int, List<int>>{}; // spatial-hash key → candidate indices
     final remap = Int32List(m.vertexCount); // old index → new index
     final newPos = <double>[];
     final newCol = <int>[];
@@ -28,8 +28,14 @@ class MeshOptimizer {
       final ix = (x * inv).round();
       final iy = (y * inv).round();
       final iz = (z * inv).round();
-      // 3D → 1D hash (large primes; collisions only cost a bucket compare below)
+      // 3D → 1D hash (large primes). XOR collisions between distant cells are
+      // possible — candidates are distance-checked below before merging.
       return (ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791);
+    }
+
+    double d2(int a, double x, double y, double z) {
+      final dx = newPos[a * 3] - x, dy = newPos[a * 3 + 1] - y, dz = newPos[a * 3 + 2] - z;
+      return dx * dx + dy * dy + dz * dz;
     }
 
     for (var v = 0; v < m.vertexCount; v++) {
@@ -37,10 +43,19 @@ class MeshOptimizer {
       final y = m.positions[v * 3 + 1];
       final z = m.positions[v * 3 + 2];
       final key = hash(x, y, z);
-      final existing = map[key];
-      if (existing == null) {
+      final bucket = buckets[key];
+      int? found;
+      if (bucket != null) {
+        // verify the candidate is genuinely within epsilon (hash collisions
+        // between distant cells would otherwise weld unrelated vertices)
+        final eps2 = epsilon * epsilon;
+        for (final cand in bucket) {
+          if (d2(cand, x, y, z) <= eps2) { found = cand; break; }
+        }
+      }
+      if (found == null) {
         final ni = newPos.length ~/ 3;
-        map[key] = ni;
+        buckets.putIfAbsent(key, () => <int>[]).add(ni);
         remap[v] = ni;
         newPos..add(x)..add(y)..add(z);
         if (hasColors) {
@@ -51,7 +66,7 @@ class MeshOptimizer {
             ..add(m.colors[v * 4 + 3]);
         }
       } else {
-        remap[v] = existing;
+        remap[v] = found;
       }
     }
 

@@ -55,7 +55,9 @@ void main() {
       for (final x in [-s, s]) {
         for (final y in [-s, s]) {
           for (final z in [-s, s]) {
-            final clip = mvp.transform(vm.Vector4(x, y, z, 1));
+            // vector_math 2.2.0 returns dynamic from transform — cast once
+            final clip =
+                mvp.transform(vm.Vector4(x, y, z, 1)) as vm.Vector4;
             expect(clip.w, greaterThan(0)); // in front of camera
             final sx = (clip.x / clip.w * 0.5 + 0.5) * w;
             final sy = (1 - (clip.y / clip.w * 0.5 + 0.5)) * h;

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../ar/ar_service.dart';
@@ -27,6 +28,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   final _export = ExportService();
   final _ar = ArService();
   bool _busy = false;
+  bool _measure = false;
   // Cloud-only scans (Android before meshing lands) render in points mode;
   // solid/wire/heatmap need triangles, so they start disabled.
   late ShadeMode _mode = _scan.mesh.isEmpty
@@ -88,6 +90,12 @@ class _ViewerScreenState extends State<ViewerScreen> {
         ),
         actions: [
           IconButton(
+            onPressed: () => setState(() => _measure = !_measure),
+            tooltip: _measure ? 'Exit measure mode' : 'Measure (tap two points)',
+            color: _measure ? const Color(0xFF4CC2FF) : null,
+            icon: const Icon(Icons.square_foot),
+          ),
+          IconButton(
             onPressed: _busy ? null : _showExportSheet,
             icon: const Icon(Icons.ios_share),
             tooltip: 'Export / Share',
@@ -108,7 +116,11 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       borderRadius: BorderRadius.circular(16),
                       border: Border.all(color: Colors.white10),
                     ),
-                    child: MeshView(scan: _scan, mode: _mode),
+                    child: MeshView(
+                      scan: _scan,
+                      mode: _mode,
+                      measureMode: _measure,
+                    ),
                   ),
                 ),
                 Positioned(
@@ -145,11 +157,52 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       label: 'Size',
                       value:
                           '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m'),
+                  if (_scan.planes.isNotEmpty)
+                    _Stat(label: 'Planes', value: '${_scan.planes.length}'),
                 ],
               ],
             ),
           ),
           const SizedBox(height: Insets.m),
+          // Structural recognition layer: ARCore-tracked planes, persisted per
+          // scan — walls/floors/ceilings with metric extents.
+          if (_scan.planes.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+              child: Theme(
+                data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  title: Text('Structural planes (${_scan.planes.length})',
+                      style: const TextStyle(
+                          fontSize: 14, fontWeight: FontWeight.w600)),
+                  subtitle: const Text(
+                      'ARCore-tracked surfaces — the civil-engineering layer',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  children: [
+                    for (final p in _scan.planes)
+                      ListTile(
+                        dense: true,
+                        leading: Icon(
+                          p.type == 'VERTICAL'
+                              ? Icons.rectangle_outlined
+                              : Icons.crop_square,
+                          size: 20,
+                          color: const Color(0xFF4CC2FF),
+                        ),
+                        title: Text(
+                            '${p.surfaceKind} — ${p.extentX.toStringAsFixed(2)}×${p.extentZ.toStringAsFixed(2)} m'),
+                        subtitle: Text(
+                            'at y=${p.cy.toStringAsFixed(2)} m · ${p.polygonVertices}-pt outline',
+                            style: const TextStyle(
+                                color: Colors.white54, fontSize: 11)),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: Insets.m),
+          ],
           // De-drift banner — only when the scan looks duplicated (the "two
           // toilets" case). Honest: says what it found and what a fix would do.
           if (_drift.doubled)
@@ -278,6 +331,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
       await _ar.viewInAR(_scan);
     } on ArException catch (e) {
       _toast(e.message);
+    } on MissingPluginException {
+      _toast('AR viewing isn’t available in this build');
     } finally {
       if (mounted) setState(() => _busy = false);
     }

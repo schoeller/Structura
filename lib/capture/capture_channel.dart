@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -79,9 +80,18 @@ class CaptureChannel {
   /// Start a live capture session. Native begins pushing [CaptureEvent]s on the
   /// event stream (progress, incremental mesh chunks, coverage). In [simulate]
   /// mode there's no native session — the synthetic coverage stream drives the UI.
-  Future<void> start({double voxelSizeMeters = 0.03}) {
+  /// [voxelSizeMeters] and the depth range tune the preset (small object vs room).
+  Future<void> start({
+    double voxelSizeMeters = 0.03,
+    double minDepthMeters = 0.2,
+    double maxDepthMeters = 12.0,
+  }) {
     if (simulate) return Future<void>.value();
-    return _method.invokeMethod('start', {'voxelSize': voxelSizeMeters});
+    return _method.invokeMethod('start', {
+      'voxelSize': voxelSizeMeters,
+      'minDepth': minDepthMeters,
+      'maxDepth': maxDepthMeters,
+    });
   }
 
   /// Pause without discarding accumulated geometry.
@@ -103,6 +113,12 @@ class CaptureChannel {
         await _method.invokeMethod('finish') as Map<Object?, Object?>;
     final meshBlob = r['mesh'] as Uint8List?;
     final cloudBlob = r['pointCloud'] as Uint8List?;
+    final planesRaw = r['planes'] as String?;
+    final planes = planesRaw == null
+        ? const <ScanPlaneInfo>[]
+        : (jsonDecode(planesRaw) as List)
+            .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
+            .toList();
     return Scan(
       id: r['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
@@ -110,6 +126,7 @@ class CaptureChannel {
       mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
       pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
       gravityAligned: r['gravityAligned'] as bool? ?? false,
+      planes: planes,
     );
   }
 

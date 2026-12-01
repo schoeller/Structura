@@ -6,12 +6,16 @@ import android.os.Looper
 import android.util.Log
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
+import com.google.ar.core.Plane
 import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -32,7 +36,8 @@ import java.util.concurrent.TimeUnit
  * Threading contract: ARCore session calls happen ONLY on the GL render thread.
  * Channel calls arrive on the platform thread and communicate through volatile
  * flags ([glStartRequested], [glCancelRequested], [finishRequest]) the renderer
- * consumes each frame; `finish` synchronizes on a latch.
+ * consumes each frame; `finish` replies asynchronously (extraction can take
+ * seconds — the platform thread is never blocked).
  */
 class StructuraCapturePlugin(private val activity: Activity) :
     MethodChannel.MethodCallHandler, EventChannel.StreamHandler, ScanFusion.ProgressListener {
@@ -62,21 +67,26 @@ class StructuraCapturePlugin(private val activity: Activity) :
     when (call.method) {
       "querySupport" -> querySupport(result)
       "start" -> {
-        start((call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f)
+        start(
+            (call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f,
+            (call.argument<Any>("minDepth") as? Number)?.toFloat() ?: 0.2f,
+            (call.argument<Any>("maxDepth") as? Number)?.toFloat() ?: 12f)
         result.success(null)
       }
       "pause" -> { glPauseRequested = true; result.success(null) }
       "resume" -> { glResumeRequested = true; result.success(null) }
-      "finish" -> result.success(finish())
+      "finish" -> finish(result)
       "cancel" -> { cancelRequested = true; result.success(null) }
       "requestInstall" -> requestInstall(result)
       else -> result.notImplemented()
     }
   }
 
-  private fun start(voxelSize: Float) {
+  private fun start(voxelSize: Float, minDepth: Float, maxDepth: Float) {
     pendingVoxelSize = voxelSize
     fusion.voxelSizeMeters = voxelSize
+    fusion.minDepthMeters = minDepth
+    fusion.maxDepthMeters = maxDepth
     fusion.reset()
     frameCount = 0
     glStartRequested = true
@@ -158,23 +168,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── finish: fuse handshake with the GL thread ────────────────────────────
 
-  private fun finish(): Map<String, Any> {
+  // ── finish: fuse handshake with the GL thread ────────────────────────────
+
+  private fun finish(result: MethodChannel.Result) {
+    // Reply ASYNC: Surface-Nets extraction over a dense field can take
+    // seconds — blocking the platform thread here would ANR the app.
     val req = FinishRequest()
     finishRequest = req
-    try {
-      req.latch.await(8, TimeUnit.SECONDS)
-    } catch (_: InterruptedException) {
-      // Fall through with whatever is packed (possibly nothing).
-    }
-    val mesh = req.meshBlob ?: encodeStm1(FloatArray(0))
-    val out = linkedMapOf<String, Any>(
-        "id" to UUID.randomUUID().toString(),
-        "quality" to "depthFromMotion", // refined from depth confidence in a later build
-        "gravityAligned" to true, // ARCore world Y is gravity-aligned
-        "mesh" to mesh,
-    )
-    req.cloudBlob?.let { out["pointCloud"] = it }
-    return out
+    req.onDeliver = { payload -> mainHandler.post { result.success(payload) } }
   }
 
   class FinishRequest {
@@ -183,10 +184,23 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var cloudBlob: ByteArray? = null
       private set
+    @Volatile var planesJson: String? = null
+      private set
+    var onDeliver: ((Map<String, Any>) -> Unit)? = null
 
-    fun complete(mesh: ByteArray, cloud: ByteArray) {
+    fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?) {
       meshBlob = mesh
       cloudBlob = cloud
+      planesJson = planes
+      val out = linkedMapOf<String, Any>(
+          "id" to UUID.randomUUID().toString(),
+          "quality" to "depthFromMotion",
+          "gravityAligned" to true,
+          "mesh" to mesh,
+      )
+      cloudBlob?.let { out["pointCloud"] = it }
+      planesJson?.let { out["planes"] = it }
+      onDeliver?.invoke(out)
       latch.countDown()
     }
   }
@@ -197,6 +211,37 @@ class StructuraCapturePlugin(private val activity: Activity) :
     val r = finishRequest
     if (r != null) finishRequest = null
     return r
+  }
+
+  /**
+   * Structural recognition layer: all fully-tracked ARCore planes as JSON.
+   * ARCore's strongest indoor primitive — walls/floors/ceilings with metric
+   * extents — and the base of the civil-engineering scene model. Collected on
+   * the GL session thread before teardown.
+   */
+  fun collectPlanesJson(session: Session): String {
+    val arr = JSONArray()
+    for (p in session.getAllTrackables(Plane::class.java)) {
+      if (p.trackingState != TrackingState.TRACKING) continue
+      if (p.subsumedBy != null) continue // fully contained in another plane
+      val o = JSONObject()
+      o.put("type", p.type.name)
+      val c = p.centerPose.translation
+      o.put("cx", c[0].toDouble())
+      o.put("cy", c[1].toDouble())
+      o.put("cz", c[2].toDouble())
+      // plane normal = pose Y axis
+      val n = p.centerPose.rotateVector(floatArrayOf(0f, 1f, 0f))
+      o.put("nx", n[0].toDouble())
+      o.put("ny", n[1].toDouble())
+      o.put("nz", n[2].toDouble())
+      o.put("extentX", p.extentX.toDouble())
+      o.put("extentZ", p.extentZ.toDouble())
+      o.put("polygonVertices", p.polygon.remaining() / 2)
+      arr.put(o)
+    }
+    Log.w("ScanFusion", "planes tracked: ${arr.length()}")
+    return arr.toString()
   }
 
   val glCancelRequested: Boolean get() = cancelRequested
@@ -264,11 +309,19 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── wire format ──────────────────────────────────────────────────────────
 
-  /** STM1 mesh blob: magic, vCount, iCount, flags, positions, normals, indices. */
-  fun encodeStm1(positions: FloatArray, normals: FloatArray = FloatArray(0), indices: IntArray = IntArray(0)): ByteArray {
+  /** STM1 mesh blob: magic, vCount, iCount, flags, positions, [normals],
+   *  [colors], indices. */
+  fun encodeStm1(
+    positions: FloatArray,
+    normals: FloatArray = FloatArray(0),
+    indices: IntArray = IntArray(0),
+    colors: ByteArray? = null,
+  ): ByteArray {
     val hasNormals = normals.isNotEmpty()
-    val flags = if (hasNormals) 0x1 else 0x0
-    val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) + indices.size * 4
+    val hasColors = colors != null && colors.isNotEmpty()
+    val flags = (if (hasNormals) 0x1 else 0x0) or (if (hasColors) 0x2 else 0x0)
+    val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) +
+        (if (hasColors) colors.size else 0) + indices.size * 4
     val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
     buf.putInt(0x53544D31) // 'STM1'
     buf.putInt(positions.size / 3)
@@ -276,6 +329,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     buf.putInt(flags)
     for (f in positions) buf.putFloat(f)
     if (hasNormals) for (f in normals) buf.putFloat(f)
+    if (hasColors) buf.put(colors)
     for (i in indices) buf.putInt(i)
     return buf.array()
   }

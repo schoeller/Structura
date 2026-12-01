@@ -2,11 +2,12 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import 'package:vector_math/vector_math_64.dart' as vm;
 
 /// The formats Structura can write. USDZ is produced natively (Apple's tooling)
 /// and lives in the platform plugin; the rest are pure-Dart encoders here so both
 /// platforms export identically.
-enum ExportFormat { obj, gltf, glb, ply, stl, usdz }
+enum ExportFormat { obj, gltf, glb, ply, stl, usdz, dxf }
 
 extension ExportFormatMeta on ExportFormat {
   String get ext => switch (this) {
@@ -16,6 +17,7 @@ extension ExportFormatMeta on ExportFormat {
         ExportFormat.ply => 'ply',
         ExportFormat.stl => 'stl',
         ExportFormat.usdz => 'usdz',
+        ExportFormat.dxf => 'dxf',
       };
 
   String get label => switch (this) {
@@ -25,6 +27,7 @@ extension ExportFormatMeta on ExportFormat {
         ExportFormat.ply => 'PLY (point cloud / MeshLab)',
         ExportFormat.stl => 'STL (3D printing)',
         ExportFormat.usdz => 'USDZ (Apple / AR)',
+        ExportFormat.dxf => 'DXF (CAD planes)',
       };
 
   /// Whether this exporter runs in Dart (vs. requiring the native plugin, USDZ).
@@ -33,6 +36,38 @@ extension ExportFormatMeta on ExportFormat {
 
 /// Pure-Dart mesh/cloud encoders. Each returns bytes ready to write to a file.
 class MeshExporters {
+  /// Minimal DXF (R12 ASCII) with one 3DFACE per structural plane — the extent
+  /// rectangle placed in world space using the plane normal. Imports into
+  /// AutoCAD/FreeCAD/QCAD and most CAD tools.
+  static String encodeDxfPlanes(List<ScanPlaneInfo> planes) {
+    final b = StringBuffer();
+    b.writeln('0\nSECTION\n2\nENTITIES');
+    var n = 0;
+    for (final p in planes) {
+      // build the plane's tangent frame from its normal
+      final nrm = vm.Vector3(p.nx, p.ny, p.nz).normalized();
+      var t = vm.Vector3(0, 1, 0).cross(nrm);
+      if (t.length < 1e-6) t = vm.Vector3(1, 0, 0).cross(nrm);
+      t = t.normalized();
+      final bz = nrm.cross(t).normalized();
+      final c = vm.Vector3(p.cx, p.cy, p.cz);
+      final hx = p.extentX / 2, hz = p.extentZ / 2;
+      final c1 = c - t * hx - bz * hz;
+      final c2 = c + t * hx - bz * hz;
+      final c3 = c + t * hx + bz * hz;
+      final c4 = c - t * hx + bz * hz;
+      String v(int code, double val) => '$code\n${val.toStringAsFixed(4)}\n';
+      b.writeln('0\n3DFACE\n8\nSTRUCTURA');
+      b.write(v(10, c1.x) + v(20, c1.y) + v(30, c1.z));
+      b.write(v(11, c2.x) + v(21, c2.y) + v(31, c2.z));
+      b.write(v(12, c3.x) + v(22, c3.y) + v(32, c3.z));
+      b.write(v(13, c4.x) + v(23, c4.y) + v(33, c4.z));
+      n++;
+    }
+    b.writeln('0\nENDSEC\n0\nEOF');
+    return b.toString();
+  }
+
   /// Wavefront OBJ of a point cloud: vertices only, no faces (a points-only
   /// scan has none to write). Colours use the common "v x y z r g b" extension.
   /// Blender/MeshLab import this as a point cloud; some CAD tools show it only
@@ -105,7 +140,10 @@ class MeshExporters {
     // 80-byte header + u32 count + 50 bytes/triangle
     final bytes = Uint8List(84 + triCount * 50);
     final bd = ByteData.sublistView(bytes);
-    final head = ascii.encode(header.padRight(80).substring(0, 80));
+    // ASCII-only header: renamed scans like "Café" must not crash the encoder
+    final safe = String.fromCharCodes(
+        header.codeUnits.map((c) => (c & 0x7F) < 32 ? 63 : (c & 0x7F)));
+    final head = ascii.encode(safe.padRight(80).substring(0, 80));
     bytes.setRange(0, 80, head);
     bd.setUint32(80, triCount, Endian.little);
     var o = 84;
