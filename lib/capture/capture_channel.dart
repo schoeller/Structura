@@ -247,6 +247,8 @@ class CaptureEvent {
     this.loopClosed = false,
     this.driftMeters,
     this.pathMeters,
+    this.frameMsAvg = 0,
+    this.frameMsMax = 0,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -258,6 +260,13 @@ class CaptureEvent {
   /// more of the final mesh gets real color (vs. neutral grey). Surfaced so the
   /// capture UI can nudge the user to cover the space ("keep moving to colour it").
   final int keyframes;
+
+  /// Per-frame fusion time (ms): the average since capture start (EMA) and the
+  /// worst frame. The measurement behind the compute-acceleration decision —
+  /// if avg approaches the ~33 ms frame budget on slow devices, the next step
+  /// is docs/COMPUTE-ACCELERATION.md's ladder (SoA store → GPU compute).
+  final double frameMsAvg;
+  final double frameMsMax;
 
   /// Optional incremental mesh preview (decimated) for the live overlay.
   final MeshData? incrementalMesh;
@@ -287,6 +296,8 @@ class CaptureEvent {
       loopClosed: m['loopClosed'] as bool? ?? false,
       driftMeters: (m['driftMeters'] as num?)?.toDouble(),
       pathMeters: (m['pathMeters'] as num?)?.toDouble(),
+      frameMsAvg: (m['frameMsAvg'] as num?)?.toDouble() ?? 0,
+      frameMsMax: (m['frameMsMax'] as num?)?.toDouble() ?? 0,
     );
   }
 }

@@ -322,7 +322,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile private var lastVertexCount = 0
 
   /** Progress from the fusion worker (main thread, throttled by the worker). */
-  override fun onProgress(coverage: Double, vertexCount: Int) {
+  override fun onProgress(
+      coverage: Double,
+      vertexCount: Int,
+      frameMsAvg: Float,
+      frameMsMax: Float,
+  ) {
     lastCoverage = coverage
     lastVertexCount = vertexCount
     frameCount++
@@ -331,6 +336,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "coverage" to coverage,
             "frameCount" to frameCount,
             "vertexCount" to vertexCount,
+            "frameMsAvg" to frameMsAvg.toDouble(),
+            "frameMsMax" to frameMsMax.toDouble(),
         )
     )
   }

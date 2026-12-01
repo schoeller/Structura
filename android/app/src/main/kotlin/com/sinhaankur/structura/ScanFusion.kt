@@ -35,8 +35,10 @@ import kotlin.math.sqrt
 class ScanFusion {
 
   interface ProgressListener {
-    /** Called on the MAIN thread, throttled. Coverage is 0..1 against a budget. */
-    fun onProgress(coverage: Double, vertexCount: Int)
+    /** Called on the MAIN thread, throttled. Coverage is 0..1 against a budget.
+     *  frameMsAvg/Max are per-frame fusion times (ms) — the data behind the
+     *  compute-acceleration decision (docs/COMPUTE-ACCELERATION.md). */
+    fun onProgress(coverage: Double, vertexCount: Int, frameMsAvg: Float, frameMsMax: Float)
   }
 
   /** One copied DEPTH16 frame + camera-image copies + everything to fuse. */
@@ -99,6 +101,18 @@ class ScanFusion {
   private var framesSinceProgress = 0
   private var framesSinceSnapshot = 0
 
+  // Per-frame fusion timing (ms) — the measurement behind the compute-
+  // acceleration decision (docs/COMPUTE-ACCELERATION.md). Frame budget is
+  // ~33 ms; act only if avgFrameMs approaches it on slow devices.
+  var lastFrameMs = 0f
+    private set
+  var avgFrameMs = 0f
+    private set
+  var maxFrameMs = 0f
+    private set
+  @Volatile var lastExtractMs = 0f
+    private set
+
   fun setProgressListener(l: ProgressListener?) {
     listener = l
   }
@@ -116,6 +130,7 @@ class ScanFusion {
   // ── integration ──────────────────────────────────────────────────────────
 
   private fun process(f: DepthFrame) {
+    val t0 = System.nanoTime()
     try {
       val vs = voxelSizeMeters
       val trunc = vs * 2f
@@ -217,6 +232,9 @@ class ScanFusion {
       Log.e("ScanFusion", "frame integration failed: ${t.javaClass.simpleName}: ${t.message}")
     } finally {
       pending.decrementAndGet()
+      lastFrameMs = (System.nanoTime() - t0) / 1e6f
+      avgFrameMs = if (avgFrameMs == 0f) lastFrameMs else avgFrameMs + 0.2f * (lastFrameMs - avgFrameMs)
+      if (lastFrameMs > maxFrameMs) maxFrameMs = lastFrameMs
     }
   }
 
@@ -280,7 +298,7 @@ class ScanFusion {
     val l = listener ?: return
     val n = voxels.size
     Handler(android.os.Looper.getMainLooper()).post {
-      l.onProgress((n.toDouble() / coverageBudget).coerceAtMost(1.0), n)
+      l.onProgress((n.toDouble() / coverageBudget).coerceAtMost(1.0), n, avgFrameMs, maxFrameMs)
     }
   }
 
@@ -337,12 +355,14 @@ class ScanFusion {
     handler.post {
       // Extraction runs on this worker; a failure here must degrade (empty
       // result) rather than escape the thread and kill the process.
+      val t0 = System.nanoTime()
       val result = try {
         extract()
       } catch (t: Throwable) {
         Log.e("ScanFusion", "mesh extraction failed: ${t.javaClass.simpleName}: ${t.message}")
         MeshResult(FloatArray(0), FloatArray(0), ByteArray(0), IntArray(0))
       }
+      lastExtractMs = (System.nanoTime() - t0) / 1e6f
       onReady(result)
     }
   }
