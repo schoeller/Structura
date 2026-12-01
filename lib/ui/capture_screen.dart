@@ -122,6 +122,16 @@ class _CaptureScreenState extends State<CaptureScreen> {
         onStage: (stage) {
           if (mounted) setState(() => _processStage = stage);
         },
+        onDrift: (factor, merged) {
+          // De-drift fired during the pipeline — say so honestly, with the
+          // measured duplication factor, not a vague "cleaned" message.
+          if (mounted && merged) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(
+                    'Drift doubling detected (${factor.toStringAsFixed(1)}× overlap) — '
+                    'fused the overlapping copies into one surface.')));
+          }
+        },
       );
       // Auto-save: a finished scan is never lost to a forgotten tap. Assign
       // the geotag (if any), persist, and surface failures without blocking.

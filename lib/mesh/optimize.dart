@@ -117,11 +117,23 @@ class MeshOptimizer {
       final root = find(m.indices[t]);
       triPerComp[root] = (triPerComp[root] ?? 0) + 1;
     }
-    // keep triangles whose component is big enough
+    // keep triangles whose component is big enough. Safety net: a non-empty
+    // mesh must never process to EMPTY — if every component is under the
+    // threshold (heavily fragmented noise), keep the largest component,
+    // which is the scan, not speckle.
+    var largestRoot = -1;
+    var largestSize = 0;
+    for (final e in triPerComp.entries) {
+      if (e.value > largestSize) {
+        largestSize = e.value;
+        largestRoot = e.key;
+      }
+    }
     final keep = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
       final root = find(m.indices[t]);
-      if ((triPerComp[root] ?? 0) >= minTriangles) {
+      final size = triPerComp[root] ?? 0;
+      if (size >= minTriangles || (keep.isEmpty && size > 0 && root == largestRoot && largestSize < minTriangles)) {
         keep..add(m.indices[t])..add(m.indices[t + 1])..add(m.indices[t + 2]);
       }
     }
@@ -204,7 +216,8 @@ class MeshOptimizer {
       c.add(x, y, z,
           m.hasColors ? m.colors[v * 4] : 0,
           m.hasColors ? m.colors[v * 4 + 1] : 0,
-          m.hasColors ? m.colors[v * 4 + 2] : 0);
+          m.hasColors ? m.colors[v * 4 + 2] : 0,
+      );
     }
     // assign each cell a new index + build the reduced vertex buffers
     final cellIndex = <int, int>{};

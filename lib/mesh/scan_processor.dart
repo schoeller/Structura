@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../model/scan.dart';
+import 'dedrift.dart';
 import 'optimize.dart';
 
 /// ScanProcessor — the stage that turns a RAW capture into a usable scan.
@@ -23,10 +24,15 @@ class ScanProcessor {
   /// Process a freshly-finished [scan] in place-returning a new cleaned [Scan].
   ///
   /// Runs off the UI thread. [onStage] reports human-readable progress for the
-  /// capture screen's spinner. Safe on an empty scan (returns it untouched).
+  /// capture screen's spinner. [onDrift] fires after processing with the
+  /// duplication analysis: [onDrift] `(factor, merged)` — factor ~1.0 is a
+  /// clean single surface, ≥1.4 is drift-doubled; when [merged] is true the
+  /// pipeline already fused the overlapping copies. Safe on an empty scan
+  /// (returns it untouched).
   static Future<Scan> process(
     Scan scan, {
     void Function(ProcessStage stage)? onStage,
+    void Function(double factor, bool merged)? onDrift,
   }) async {
     if (scan.mesh.isEmpty) {
       onStage?.call(ProcessStage.done);
@@ -52,6 +58,7 @@ class ScanProcessor {
     // compute() hops to an isolate; the heavy weld/island/decimate/normals run
     // there. The top-level entry point [_runProcess] must be a free function.
     final result = await compute(_runProcess, request);
+    onDrift?.call(result.driftFactor, result.driftMerged);
 
     onStage?.call(ProcessStage.done);
     return Scan(
@@ -171,11 +178,18 @@ class _ProcessResult {
     required this.indices,
     required this.normals,
     required this.colors,
+    this.driftFactor = 1.0,
+    this.driftMerged = false,
   });
   final Float32List positions;
   final Uint32List indices;
   final Float32List normals;
   final Uint8List colors;
+
+  /// Duplication factor of the final mesh (~1 clean, ≥1.4 doubled) and whether
+  /// the pipeline fused overlapping copies.
+  final double driftFactor;
+  final bool driftMerged;
 }
 
 /// Top-level isolate entry — runs the full clean pipeline. Must be a free
@@ -195,6 +209,24 @@ _ProcessResult _runProcess(_ProcessRequest req) {
   if (m.triangleCount > p.triangleBudget) {
     m = MeshOptimizer.decimate(m, targetRatio: p.triangleBudget / m.triangleCount);
   }
+
+  // De-drift, last before normals: the density-normalized analysis (see
+  // DeDrift.analyze) only fires on real drift-doubling — tracking loss laying
+  // a second offset copy — which weld (coincident-only) can't touch. Merging
+  // here means the saved scan never ships the "two toilets" artifact; the
+  // viewer's banner remains as the manual fallback for anything that slips
+  // through. Merge drops normals, so it must precede the normals rebuild.
+  var driftFactor = 1.0;
+  var driftMerged = false;
+  if (m.triangleCount > 0) {
+    final report = DeDrift.analyze(m);
+    driftFactor = report.factor;
+    if (report.doubled) {
+      m = DeDrift.merge(m, cell: report.suggestedCell);
+      driftMerged = true;
+    }
+  }
+
   m = MeshOptimizer.recomputeNormals(m);
 
   return _ProcessResult(
@@ -202,5 +234,7 @@ _ProcessResult _runProcess(_ProcessRequest req) {
     indices: m.indices,
     normals: m.normals,
     colors: m.colors,
+    driftFactor: driftFactor,
+    driftMerged: driftMerged,
   );
 }

@@ -1,8 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:vector_math/vector_math_64.dart';
-
 import '../model/scan.dart';
 
 /// dedrift — detect and fix the "two toilets" problem.
@@ -105,27 +103,87 @@ class DeDrift {
   }
 
   /// The honest report the UI shows: how doubled, and what a merge would do.
+  ///
+  /// Density-normalized: [overlapRatio] alone is verts-per-voxel, which reads
+  /// high on ANY dense mesh (a 5 cm voxel holds dozens of TSDF verts whether
+  /// or not anything is doubled). So the ratio is compared against the
+  /// single-shell expectation for the mesh's own vertex spacing, estimated
+  /// from triangle area: s = sqrt(A / verts). Area and vertex count scale
+  /// TOGETHER when copies are added, so s is drift-invariant — a doubled mesh
+  /// estimates the same spacing as a clean one. factor = ratio / expected;
+  /// >1.4 means 40%+ more verts-per-voxel than one surface at this density
+  /// can produce.
   static DriftReport analyze(MeshData m) {
-    final ratio = overlapRatio(m);
+    if (m.isEmpty || m.triangleCount == 0) {
+      return DriftReport(overlapRatio: 0, expected: 1, factor: 0, vertexCount: m.vertexCount);
+    }
+    final s = _spacing(m);
+    final voxel = (3.0 * s).clamp(0.02, 0.08);
+    final ratio = overlapRatio(m, voxel: voxel);
+    // verts-per-occupied-voxel a SINGLE surface of spacing s produces in a
+    // voxel of side v. For v <= s a lattice surface puts ~1 vert per voxel;
+    // for v > s it fills ~ (v/s)² of the voxel face.
+    final expected = math.max(1.0, math.pow(voxel / s, 2).toDouble());
+    final factor = ratio / expected;
     return DriftReport(
       overlapRatio: ratio,
-      doubled: ratio >= 1.4,
+      expected: expected,
+      factor: factor,
       vertexCount: m.vertexCount,
+      suggestedCell: (2.0 * s).clamp(0.02, 0.05),
     );
+  }
+
+  /// Median surface spacing estimate: s = sqrt(area / verts). Cheap O(tris),
+  /// isolate-safe, and duplication-invariant (both terms scale together).
+  static double _spacing(MeshData m) {
+    var area = 0.0;
+    for (var t = 0; t + 2 < m.indices.length; t += 3) {
+      final ia = m.indices[t] * 3, ib = m.indices[t + 1] * 3, ic = m.indices[t + 2] * 3;
+      final ax = m.positions[ib] - m.positions[ia];
+      final ay = m.positions[ib + 1] - m.positions[ia + 1];
+      final az = m.positions[ib + 2] - m.positions[ia + 2];
+      final bx = m.positions[ic] - m.positions[ia];
+      final by = m.positions[ic + 1] - m.positions[ia + 1];
+      final bz = m.positions[ic + 2] - m.positions[ia + 2];
+      // cross product / 2
+      final cx = ay * bz - az * by;
+      final cy = az * bx - ax * bz;
+      final cz = ax * by - ay * bx;
+      area += math.sqrt(cx * cx + cy * cy + cz * cz) * 0.5;
+    }
+    final verts = math.max(1, m.vertexCount);
+    return math.sqrt(area / verts);
   }
 }
 
 class DriftReport {
-  DriftReport({required this.overlapRatio, required this.doubled, required this.vertexCount});
+  DriftReport({
+    required this.overlapRatio,
+    this.expected = 1.0,
+    required this.factor,
+    required this.vertexCount,
+    this.suggestedCell = 0.04,
+  });
   final double overlapRatio;
-  final bool doubled;
+
+  /// verts-per-voxel a single surface of this mesh's spacing would produce.
+  final double expected;
+
+  /// overlapRatio ÷ expected — the duplication signal. ~1.0 clean, ≥1.4 doubled.
+  final double factor;
   final int vertexCount;
 
+  /// merge cell size matched to this mesh's spacing (for callers that fix it).
+  final double suggestedCell;
+
+  bool get doubled => factor >= 1.4;
+
   String get summary => doubled
-      ? 'This scan looks drift-doubled (${overlapRatio.toStringAsFixed(1)}× overlap) — '
-          'likely duplicate copies from tracking loss on shiny/blank surfaces. '
-          'Merging will fuse them into one surface.'
-      : 'No significant duplication (${overlapRatio.toStringAsFixed(1)}× overlap).';
+      ? 'This scan looks drift-doubled (${factor.toStringAsFixed(1)}× the overlap '
+          'a single surface shows) — likely duplicate copies from tracking loss '
+          'on shiny/blank surfaces. Merging will fuse them into one surface.'
+      : 'No significant duplication (${factor.toStringAsFixed(1)}× expected overlap).';
 }
 
 class _Acc {

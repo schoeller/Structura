@@ -45,6 +45,26 @@ class SyntheticScan {
       // the room's [subdivisions] here instead of in the signature.
       nu ??= subdivisions;
       nv ??= subdivisions;
+      // Sensor jitter is drawn ONCE PER UNIQUE CORNER (keyed by ideal
+      // position) so every cell's copy of a shared corner carries the SAME
+      // perturbation. That models what real seam duplication is — the same
+      // measurement re-emitted with coincident copies, which weld() can
+      // collapse. Independent per-copy jitter would scatter copies ~1.4 cm
+      // apart — far past weld's 1.5 mm epsilon — and the pipeline's island
+      // cull would then shred the room into components and drop ALL of it.
+      final jitter = <String, List<double>>{};
+      List<double> jitterFor(_V c) {
+        // key on the exact bit-pattern of the ideal corner: identical doubles
+        // → identical string, so every copy of a shared corner shares jitter.
+        return jitter.putIfAbsent('${c.x},${c.y},${c.z}', () {
+          return [
+            (rng.nextDouble() * 2 - 1) * noiseMeters,
+            (rng.nextDouble() * 2 - 1) * noiseMeters,
+            (rng.nextDouble() * 2 - 1) * noiseMeters,
+          ];
+        });
+      }
+
       for (var i = 0; i < nu; i++) {
         for (var j = 0; j < nv; j++) {
           final u0 = i / nu, u1 = (i + 1) / nu;
@@ -57,10 +77,10 @@ class SyntheticScan {
           ];
           final base = positions.length ~/ 3;
           for (final c in corners) {
-            // sensor jitter
-            positions.add(c.x + (rng.nextDouble() * 2 - 1) * noiseMeters);
-            positions.add(c.y + (rng.nextDouble() * 2 - 1) * noiseMeters);
-            positions.add(c.z + (rng.nextDouble() * 2 - 1) * noiseMeters);
+            final j3 = jitterFor(c);
+            positions.add(c.x + j3[0]);
+            positions.add(c.y + j3[1]);
+            positions.add(c.z + j3[2]);
           }
           indices.addAll([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -68,7 +88,7 @@ class SyntheticScan {
     }
 
     // Floor, ceiling, and four walls of the box (origin at a corner).
-    final o = _V(0, 0, 0);
+    final o = const _V(0, 0, 0);
     final x = _V(w, 0, 0), y = _V(0, h, 0), z = _V(0, 0, d);
     quad(o, x, z); // floor  (y=0)
     quad(o + y, x, z); // ceiling (y=h)

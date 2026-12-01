@@ -23,6 +23,14 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
   Diagnostics screen (home app bar) shows device capability checks plus
   per-stage error (RMS/max mm), so an unusable scan localizes to a named
   failing stage — or proves the ARCore depth/pose input was the problem
+- ✅ **Pipeline de-drift (the "two toilets" fix)** — `DeDrift` is wired into
+  `ScanProcessor`: density-normalized duplication analysis (area-derived
+  spacing, so dense TSDF meshes don't false-alarm) auto-fuses drift-doubled
+  surfaces during the post-capture pass, reports the factor honestly; the
+  viewer banner remains as the manual fallback. Also fixes the simulated
+  scan path (independent per-copy jitter used to shatter the room into
+  3.4k islands and process to an EMPTY scan) and adds an islands safety
+  net: a non-empty mesh can never process to empty
 
 ## Next
 1. ✅ **3D viewport** (`lib/ui/mesh_view.dart`) — interactive software renderer

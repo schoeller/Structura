@@ -8,20 +8,26 @@ import 'package:structura/model/scan.dart';
 /// ~1× overlap; a doubled shell reads high and merges back down.
 void main() {
   // build a grid of vertices on a plane, optionally DUPLICATED at a small offset
-  // (simulating tracking drift laying a second copy).
-  MeshData plane({bool doubled = false, double offset = 0.02}) {
+  // (simulating tracking drift laying a second copy). [spacing]/[n] let tests
+  // exercise dense (TSDF-like) meshes, not just the legacy sparse grids.
+  MeshData plane({
+    bool doubled = false,
+    double offset = 0.02,
+    double spacing = 0.1,
+    int n = 10,
+  }) {
     final pos = <double>[];
     final idx = <int>[];
     void addGrid(double dx, double dy, double dz) {
       final base = pos.length ~/ 3;
-      for (var i = 0; i < 10; i++) {
-        for (var j = 0; j < 10; j++) {
-          pos..add(i * 0.1 + dx)..add(dy)..add(j * 0.1 + dz);
+      for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+          pos..add(i * spacing + dx)..add(dy)..add(j * spacing + dz);
         }
       }
-      for (var i = 0; i < 9; i++) {
-        for (var j = 0; j < 9; j++) {
-          final a = base + i * 10 + j, b = a + 1, c = a + 10, d = c + 1;
+      for (var i = 0; i < n - 1; i++) {
+        for (var j = 0; j < n - 1; j++) {
+          final a = base + i * n + j, b = a + 1, c = a + n, d = c + 1;
           idx..add(a)..add(b)..add(c)..add(b)..add(d)..add(c);
         }
       }
@@ -75,5 +81,32 @@ void main() {
     expect(rep.summary.toLowerCase().contains('drift'), true);
     final clean = DeDrift.analyze(plane());
     expect(clean.doubled, false);
+  });
+
+  test('analyze is density-normalized: a DENSE clean mesh is not flagged', () {
+    // A TSDF-like surface: 1 cm spacing, ~10k verts. The legacy raw ratio
+    // (verts per 5 cm voxel) reads ~9 on this even though it is a single
+    // shell — the factor must compare against the density expectation.
+    final rep = DeDrift.analyze(plane(spacing: 0.01, n: 100));
+    expect(rep.factor, lessThan(1.4));
+    expect(rep.doubled, false);
+  });
+
+  test('suggestedCell matches the mesh spacing and merges the sparse double', () {
+    final doubled = plane(doubled: true);
+    final rep = DeDrift.analyze(doubled);
+    expect(rep.suggestedCell, closeTo(0.05, 0.001)); // clamp(2 × 0.09)
+    final merged = DeDrift.merge(doubled, cell: rep.suggestedCell);
+    expect(DeDrift.analyze(merged).doubled, false);
+  });
+
+  test('analyze survives a points-less, index-less mesh', () {
+    final rep = DeDrift.analyze(
+      MeshData(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0]),
+        indices: Uint32List.fromList([]),
+      ),
+    );
+    expect(rep.doubled, false);
   });
 }
