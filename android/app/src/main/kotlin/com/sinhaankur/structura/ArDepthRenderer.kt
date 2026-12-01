@@ -200,8 +200,8 @@ class ArDepthRenderer(
       plugin.fusion.extractMesh { mesh ->
         plugin.fusion.pack { positions, colors ->
           finishReq.complete(
-              plugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
-              plugin.encodeStc1(positions, colors),
+              StructuraCapturePlugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
+              StructuraCapturePlugin.encodeStc1(positions, colors),
               planesJson)
         }
       }
