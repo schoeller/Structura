@@ -22,6 +22,13 @@ Structura runs entirely on your device.
   the device unless you explicitly share them.
 - **Files you export** go where you send them via the system share sheet
   (Files, AirDrop, another app). Structura doesn't upload them anywhere.
+- **Review bundles (opt-in, local).** A "review bundle" is a zip of one scan
+  you can hand to an engineer or an AI agent to review scan quality. It
+  contains the mesh, diagnostics, the report, calibration, your notes and
+  app/device info — **never camera frames or frame recordings**. GPS
+  coordinates are included only if you explicitly tick "include location"
+  for that export; by default the bundle carries none. The zip is written
+  where *you* choose to save it and nothing is uploaded by the app.
 
 There is no analytics SDK and no crash-reporting network call in the app.
 

@@ -179,3 +179,23 @@ and the JVM suite run before the APK build on every push/PR/tag).
   `app/build.gradle`'s `ndkVersion`).
 - **GeoJSON sidecar** (`scan.geojson`) travels with geotagged scans; DXF and
   geometry exports are per-scan via the share sheet.
+
+## 9. Review bundles (capture-UX Phase 2)
+
+A review bundle (`lib/review/review_bundle.dart`) packs ONE scan into a
+self-describing zip the user hands to an engineer or an AI agent to review
+and improve the scanning algorithms: `README.txt` (purpose, privacy, agent
+instructions), `manifest.json` (formatVersion 1, creation time, app info,
+per-file byte counts + SHA-256 digests, and an explicit `omitted` list),
+`scan.json` (store-shape metadata, minus the STR1 pointer and geo unless
+opted in), `report.json`, `diagnostics.json`, `mesh.ply` (binary PLY,
+metres), `measurements.json` (scale calibrations), plus `notes.txt` and
+`location.json` when applicable. Privacy rules are fixed: STR1 frame
+recordings are never read or included; GPS coordinates are included only
+when the user ticks "include location" for that export (default off);
+everything else is in. Building the zip is pure Dart (no file I/O, never
+throws for missing data); export is user-initiated and purely local — a
+native folder picker writes the bytes (`structura/review_bundle` channel;
+platforms without an implementation throw `UnsupportedError`). SHA-256 is a
+small pure implementation (`reviewBundleSha256Hex`); `package:crypto` is
+dev-only and cross-checks it in `test/review_bundle_test.dart`.

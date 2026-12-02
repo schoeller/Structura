@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:structura/model/scan.dart';
@@ -39,19 +40,57 @@ void main() {
         name: 'Review test scan',
         mesh: MeshData(
           positions: Float32List.fromList(const [
-            0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0,
-            0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
           ]),
           indices: Uint32List.fromList(const [
-            0, 1, 2, 1, 3, 2, 4, 6, 5, 5, 6, 7,
+            0,
+            1,
+            2,
+            1,
+            3,
+            2,
+            4,
+            6,
+            5,
+            5,
+            6,
+            7,
           ]),
         ),
         planes: [
           const ScanPlaneInfo(
             type: 'VERTICAL',
-            cx: 0, cy: 1, cz: 0,
-            nx: 0, ny: 0, nz: 1,
-            extentX: 4, extentZ: 2.5,
+            cx: 0,
+            cy: 1,
+            cz: 0,
+            nx: 0,
+            ny: 0,
+            nz: 1,
+            extentX: 4,
+            extentZ: 2.5,
             polygonVertices: 4,
           ),
         ],
@@ -127,7 +166,64 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('light theme: both tab labels exist and Report shows the '
+  /// Mocks the review-bundle platform channel: `export` resolves with
+  /// [exportResult] (null = the user dismissed the folder picker), `appInfo`
+  /// with an empty map. [exportThrows] simulates a native write failure.
+  void mockBundleChannel({
+    Object? exportResult = const {
+      'folderName': 'Downloads',
+      'fileName': 'x.zip',
+    },
+    Object Function()? exportThrows,
+  }) {
+    const channel = MethodChannel('structura/review_bundle');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'export':
+          if (exportThrows != null) throw exportThrows();
+          return exportResult;
+        case 'appInfo':
+          return const <String, String>{};
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+  }
+
+  /// Opens the export sheet from the review screen's toolbar action and waits
+  /// for it — the sheet is a modal route, so pump-and-settle is enough.
+  Future<void> openExportSheet(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('Export review bundle'));
+    await tester.pumpAndSettle();
+    expect(find.text('Export review bundle'), findsOneWidget); // sheet title
+    expect(find.text('Choose folder and save'), findsOneWidget);
+  }
+
+  /// Runs the export to its snackbar: taps the primary button, then pumps
+  /// with real-time windows (buildReviewBundle may touch isolates/disk) until
+  /// the result message lands — the same alternate-pump pattern the discard
+  /// test uses for real I/O.
+  Future<void> finishSheetAndAwait(WidgetTester tester, String message) async {
+    await tester.ensureVisible(find.text('Choose folder and save'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Choose folder and save'));
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (find.text(message).evaluate().isEmpty && waited < 60) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'light theme: both tab labels exist and Report shows the '
       'measured numbers with "—" for the missing ones', (tester) async {
     await pumpHost(tester, theme: lightTheme, scan: makeScan());
 
@@ -213,7 +309,8 @@ void main() {
     expect(find.byType(ReviewScreen), findsNothing);
   });
 
-  testWidgets('Discard asks for confirmation first; cancelling keeps the '
+  testWidgets(
+      'Discard asks for confirmation first; cancelling keeps the '
       'scan, confirming deletes it and pops ReviewResult.discarded',
       (tester) async {
     final scan = makeScan();
@@ -261,6 +358,74 @@ void main() {
     await tester.runAsync(() async {
       expect(await ScanStore.list(), isEmpty);
     });
+  });
+
+  testWidgets(
+      'export: toolbar action opens the sheet; completing it builds '
+      'and saves via the channel, showing a Saved snackbar', (tester) async {
+    mockBundleChannel();
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await openExportSheet(tester);
+    await tester.enterText(find.byType(TextField), 'far wall is doubled');
+    await finishSheetAndAwait(tester, 'Saved x.zip to Downloads');
+
+    expect(find.text('Saved x.zip to Downloads'), findsOneWidget);
+    // The busy spinner is gone — the toolbar action is back.
+    expect(find.byTooltip('Export review bundle'), findsOneWidget);
+  });
+
+  testWidgets('export: dismissing the sheet exports nothing', (tester) async {
+    var exportCalls = 0;
+    const channel = MethodChannel('structura/review_bundle');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'export') exportCalls++;
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+    await openExportSheet(tester);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(find.textContaining('Saved'), findsNothing);
+    expect(exportCalls, 0);
+  });
+
+  testWidgets(
+      'export: dismissing the folder picker reports "Export '
+      'cancelled" and leaves the screen usable', (tester) async {
+    mockBundleChannel(exportResult: null);
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await openExportSheet(tester);
+    await finishSheetAndAwait(tester, 'Export cancelled');
+
+    expect(find.text('Export cancelled'), findsOneWidget);
+    expect(find.byType(ReviewScreen), findsOneWidget);
+  });
+
+  testWidgets(
+      'export: a native failure reports "Could not export" instead '
+      'of crashing or hanging', (tester) async {
+    mockBundleChannel(
+      exportThrows: () =>
+          PlatformException(code: 'exportFailed', message: 'cannot write'),
+    );
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await openExportSheet(tester);
+    await finishSheetAndAwait(tester, 'Could not export: cannot write');
+
+    expect(find.text('Could not export: cannot write'), findsOneWidget);
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(find.byTooltip('Export review bundle'), findsOneWidget);
   });
 }
 
