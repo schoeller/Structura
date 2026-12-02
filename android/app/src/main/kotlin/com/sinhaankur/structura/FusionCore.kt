@@ -478,7 +478,12 @@ class CameraYuvPlanes(
     val yPixelStride: Int,
     val uPixelStride: Int,
     val vPixelStride: Int,
-)
+) {
+    /** Accessible bytes through the last sample, excluding unmapped padding. */
+    val yUsedBytes: Int get() = yRowStride * (height - 1) + yPixelStride * (width - 1) + 1
+    val uUsedBytes: Int get() = uRowStride * (height / 2 - 1) + uPixelStride * (width / 2 - 1) + 1
+    val vUsedBytes: Int get() = vRowStride * (height / 2 - 1) + vPixelStride * (width / 2 - 1) + 1
+}
 
 /**
  * One accepted capture frame — DEEPLY IMMUTABLE and session-scoped.
@@ -530,7 +535,7 @@ class RawFramePacket(
             "depth buffer too small: need $depthNeeded, have ${depth.capacityBytes}"
         }
         confidence?.let {
-            val needed = confidenceRowStride * depthHeight
+            val needed = confidenceUsedBytes
             require(confidenceRowStride >= depthWidth) {
                 "confidence rowStride narrower than width"
             }
@@ -540,9 +545,14 @@ class RawFramePacket(
         }
         cameraYuv?.let { yuv ->
             val h2 = yuv.height / 2
-            val yNeeded = yuv.yRowStride * (yuv.height - 1) + yuv.yPixelStride * yuv.width
-            val uNeeded = yuv.uRowStride * (h2 - 1) + yuv.uPixelStride * (yuv.width / 2)
-            val vNeeded = yuv.vRowStride * (h2 - 1) + yuv.vPixelStride * (yuv.width / 2)
+            // Match Image.Plane's contract: data is guaranteed only through
+            // the final sample, not through trailing padding after that row.
+            val yNeeded = yuv.yRowStride * (yuv.height - 1) +
+                yuv.yPixelStride * (yuv.width - 1) + 1
+            val uNeeded = yuv.uRowStride * (h2 - 1) +
+                yuv.uPixelStride * (yuv.width / 2 - 1) + 1
+            val vNeeded = yuv.vRowStride * (h2 - 1) +
+                yuv.vPixelStride * (yuv.width / 2 - 1) + 1
             require(yNeeded <= yuv.y.capacityBytes) {
                 "Y plane too small: need $yNeeded, have ${yuv.y.capacityBytes}"
             }
@@ -558,6 +568,12 @@ class RawFramePacket(
     /** Bytes actually holding valid DEPTH16 data (last row may be unpadded). */
     val depthUsedBytes: Int
         get() = depthRowStride * (depthHeight - 1) + 2 * depthWidth
+
+    /** Confidence is one byte/pixel; no trailing padding is required after the
+     * final pixel. This is also the logical byte count for recording/hashing. */
+    val confidenceUsedBytes: Int
+        get() = if (confidence == null) 0 else
+            confidenceRowStride * (depthHeight - 1) + depthWidth
 
     /**
      * Return ALL owned buffers to the pool. ATOMIC and once-only AT THE
@@ -595,12 +611,12 @@ class RawFramePacket(
     fun contentHash(): Long {
         var crc = depth.contentHash(depthUsedBytes)
         confidence?.let { crc = crc32Byte(crc, 0x5A) }
-        confidence?.let { crc = crc.mix(it.contentHash(confidenceRowStride * depthHeight)) }
+        confidence?.let { crc = crc.mix(it.contentHash(confidenceUsedBytes)) }
         cameraYuv?.let {
             crc = crc32Byte(crc, 0xC3)
-            crc = crc.mix(it.y.contentHash(it.yRowStride * (it.height - 1) + it.yPixelStride * it.width))
-            crc = crc.mix(it.u.contentHash(it.uRowStride * (it.height / 2 - 1) + it.uPixelStride * (it.width / 2)))
-            crc = crc.mix(it.v.contentHash(it.vRowStride * (it.height / 2 - 1) + it.vPixelStride * (it.width / 2)))
+            crc = crc.mix(it.y.contentHash(it.yUsedBytes))
+            crc = crc.mix(it.u.contentHash(it.uUsedBytes))
+            crc = crc.mix(it.v.contentHash(it.vUsedBytes))
         }
         depthToCameraPixels?.let {
             crc = crc32Byte(crc, 0x77)

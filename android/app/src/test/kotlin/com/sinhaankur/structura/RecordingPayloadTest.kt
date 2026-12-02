@@ -29,7 +29,7 @@ class RecordingPayloadTest {
     private fun yuvPlaneBytes(yuv: CameraYuvPlanes, plane: PooledBuffer, rowStride: Int, pixelStride: Int): ByteArray {
         val rows = if (plane === yuv.y) yuv.height else yuv.height / 2
         val width = if (plane === yuv.y) yuv.width else yuv.width / 2
-        return bytes(plane, rowStride * (rows - 1) + pixelStride * width)
+        return bytes(plane, rowStride * (rows - 1) + pixelStride * (width - 1) + 1)
     }
 
     private fun fullPacket(settings: CaptureSettings): RawFramePacket {
@@ -90,8 +90,8 @@ class RecordingPayloadTest {
             assertEquals(original.contentHash(), actual.contentHash())
             // Do not rely on contentHash alone: its UV hash intentionally samples.
             assertArrayEquals(
-                bytes(original.confidence!!, original.confidenceRowStride * original.depthHeight),
-                bytes(actual.confidence!!, actual.confidenceRowStride * actual.depthHeight))
+                bytes(original.confidence!!, original.confidenceUsedBytes),
+                bytes(actual.confidence!!, actual.confidenceUsedBytes))
             val expectedYuv = original.cameraYuv!!
             val actualYuv = actual.cameraYuv!!
             assertEquals(expectedYuv.uRowStride, actualYuv.uRowStride)

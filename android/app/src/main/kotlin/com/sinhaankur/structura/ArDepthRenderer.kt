@@ -26,20 +26,37 @@ import kotlin.math.tan
 
 /** Pure plane I/O kept separate from the Android renderer for JVM contract tests. */
 internal object AcquisitionPlaneIO {
-  fun requiredBytes(rowStride: Int, pixelStride: Int, width: Int, height: Int): Int {
+  /**
+   * Bytes from the first pixel through the last pixel of the last row. Android
+   * Image.Plane does not guarantee that trailing row padding is mapped.
+   * [pixelBytes] is the sample size (DEPTH16=2, luma/chroma=1), independent of
+   * pixelStride, which may include interleaved bytes between samples.
+   */
+  fun requiredBytes(
+      rowStride: Int, pixelStride: Int, pixelBytes: Int,
+      width: Int, height: Int,
+  ): Int {
     require(width > 0 && height > 0) { "plane dimensions must be positive" }
-    require(rowStride > 0 && pixelStride > 0) { "plane strides must be positive" }
+    require(rowStride > 0 && pixelStride >= pixelBytes && pixelBytes > 0) {
+      "invalid plane strides/sample size"
+    }
     return Math.addExact(
         Math.multiplyExact(rowStride, height - 1),
-        Math.multiplyExact(pixelStride, width))
+        Math.addExact(Math.multiplyExact(pixelStride, width - 1), pixelBytes))
   }
 
+  /** Copy exactly the accessible extent, without requiring unmapped padding. */
   fun copyInto(dst: ByteBuffer, src: ByteBuffer, bytes: Int) {
-    require(bytes >= 0 && bytes <= src.capacity() && bytes <= dst.capacity()) {
-      "Plane copy must fit source and owned destination exactly"
-    }
+    require(bytes >= 0 && bytes <= dst.capacity()) { "Plane exceeds owned destination" }
+    // ARCore exposes plane contents from the start of the buffer. Duplicate and
+    // reset the VIEW without changing the caller's position. This also works
+    // when a producer's current position is already at the end of the buffer.
     val dup = src.duplicate()
     dup.position(0)
+    val accessible = minOf(dup.capacity(), dup.limit())
+    require(bytes <= accessible) {
+      "Plane source has $accessible accessible bytes; $bytes required"
+    }
     dup.limit(bytes)
     dst.clear()
     dst.put(dup)
@@ -502,7 +519,8 @@ class ArDepthRenderer(
       val w = depth.width
       val h = depth.height
       val stride = plane.rowStride
-      val depthBytes = stride * (h - 1) + 2 * w
+      val depthBytes = AcquisitionPlaneIO.requiredBytes(
+          stride, plane.pixelStride, 2, w, h)
 
       // Real object colour: acquire the CPU camera image (YUV_420_888). Null
       // for the first frames (NotYetAvailable) → the packet has no YUV planes
@@ -517,6 +535,14 @@ class ArDepthRenderer(
         frame.acquireRawDepthConfidenceImage()
       } catch (_: Exception) {
         null
+      }
+      // Fusion addresses confidence as one byte per depth pixel. An interleaved
+      // confidence plane is not silently reinterpreted; geometry continues with
+      // explicitly missing-confidence diagnostics instead of corrupted gating.
+      if (confImage != null && confImage.planes[0].pixelStride != 1) {
+        FusionLog.w(TAG, "Confidence pixelStride=${confImage.planes[0].pixelStride}; using no-confidence path")
+        confImage.close()
+        confImage = null
       }
 
       val pool = plugin.fusion.pool
@@ -537,9 +563,13 @@ class ArDepthRenderer(
         owned = true
         depthBuf = pool.acquire(depthBytes) ?: return dropNoBuffer(confImage, camImage)
         var confRow = 0
+        var confBytes = 0
         if (confImage != null) {
-          confRow = confImage.planes[0].rowStride
-          confBuf = pool.acquire(confRow * h) ?: return dropNoBuffer(confImage, camImage)
+          val confPlane = confImage.planes[0]
+          confRow = confPlane.rowStride
+          confBytes = AcquisitionPlaneIO.requiredBytes(
+              confRow, confPlane.pixelStride, 1, w, h)
+          confBuf = pool.acquire(confBytes) ?: return dropNoBuffer(confImage, camImage)
         }
         var yRow = 0; var uRow = 0; var vRow = 0
         var yPix = 1; var uPix = 1; var vPix = 1
@@ -550,10 +580,10 @@ class ArDepthRenderer(
           camW = camImage.width; camH = camImage.height
           yRow = yP.rowStride; uRow = uP.rowStride; vRow = vP.rowStride
           yPix = yP.pixelStride; uPix = uP.pixelStride; vPix = vP.pixelStride
-          yBytes = AcquisitionPlaneIO.requiredBytes(yRow, yPix, camW, camH)
+          yBytes = AcquisitionPlaneIO.requiredBytes(yRow, yPix, 1, camW, camH)
           // YUV_420_888 chroma planes have independent layouts on real devices.
-          uBytes = AcquisitionPlaneIO.requiredBytes(uRow, uPix, camW / 2, camH / 2)
-          vBytes = AcquisitionPlaneIO.requiredBytes(vRow, vPix, camW / 2, camH / 2)
+          uBytes = AcquisitionPlaneIO.requiredBytes(uRow, uPix, 1, camW / 2, camH / 2)
+          vBytes = AcquisitionPlaneIO.requiredBytes(vRow, vPix, 1, camW / 2, camH / 2)
           yBuf = pool.acquire(yBytes) ?: return dropNoBuffer(confImage, camImage)
           uBuf = pool.acquire(uBytes) ?: return dropNoBuffer(confImage, camImage)
           vBuf = pool.acquire(vBytes) ?: return dropNoBuffer(confImage, camImage)
@@ -562,7 +592,7 @@ class ArDepthRenderer(
         // ── all buffers owned — copy ─────────────────────────────────────────
         copyInto(depthBuf.buffer, plane.buffer, depthBytes)
         if (confBuf != null && confImage != null) {
-          copyInto(confBuf.buffer, confImage.planes[0].buffer, confRow * h)
+          copyInto(confBuf.buffer, confImage.planes[0].buffer, confBytes)
         }
         if (camImage != null && yBuf != null && uBuf != null && vBuf != null) {
           copyInto(yBuf.buffer, camImage.planes[0].buffer, yBytes)

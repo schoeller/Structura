@@ -307,7 +307,7 @@ class RecordingWriter(
         copyInto(out, p.depth.buffer, p.depthUsedBytes)
         val conf = p.confidence
         if (conf != null) {
-            val confBytes = p.confidenceRowStride * p.depthHeight
+            val confBytes = p.confidenceUsedBytes
             out.write(1)
             i32(p.confidenceRowStride)
             i32(confBytes)
@@ -316,9 +316,11 @@ class RecordingWriter(
         val yuv = p.cameraYuv
         if (yuv != null) {
             val h2 = yuv.height / 2
-            val yBytes = yuv.yRowStride * (yuv.height - 1) + yuv.yPixelStride * yuv.width
-            val uBytes = yuv.uRowStride * (h2 - 1) + yuv.uPixelStride * (yuv.width / 2)
-            val vBytes = yuv.vRowStride * (h2 - 1) + yuv.vPixelStride * (yuv.width / 2)
+            // Image.Plane is guaranteed only through the final sample of the
+            // final row; trailing row padding is not part of the payload.
+            val yBytes = yuv.yUsedBytes
+            val uBytes = yuv.uUsedBytes
+            val vBytes = yuv.vUsedBytes
             out.write(1)
             for (v in intArrayOf(yuv.width, yuv.height, yuv.yRowStride, yuv.uRowStride,
                 yuv.vRowStride, yuv.yPixelStride, yuv.uPixelStride, yuv.vPixelStride,

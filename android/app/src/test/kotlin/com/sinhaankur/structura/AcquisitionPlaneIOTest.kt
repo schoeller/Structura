@@ -14,11 +14,11 @@ class AcquisitionPlaneIOTest {
     fun chromaPlaneByteCountsUseTheirOwnRowAndPixelStrides() {
         // Four chroma columns and three rows, with deliberately different U/V layouts.
         val uBytes = AcquisitionPlaneIO.requiredBytes(
-            rowStride = 9, pixelStride = 2, width = 4, height = 3)
+            rowStride = 9, pixelStride = 2, pixelBytes = 1, width = 4, height = 3)
         val vBytes = AcquisitionPlaneIO.requiredBytes(
-            rowStride = 7, pixelStride = 1, width = 4, height = 3)
+            rowStride = 7, pixelStride = 1, pixelBytes = 1, width = 4, height = 3)
 
-        assertEquals(9 * 2 + 2 * 4, uBytes)
+        assertEquals(9 * 2 + 2 * 3 + 1, uBytes)
         assertEquals(7 * 2 + 4, vBytes)
         assertTrue("the fixture must not allow one shared UV size", uBytes != vBytes)
     }
@@ -36,7 +36,21 @@ class AcquisitionPlaneIOTest {
         assertEquals(4, owned.limit())
         val copied = ByteArray(4)
         owned.get(copied)
+        // Image.Plane data starts at buffer offset zero even if the caller's
+        // current position is nonzero; the copy leaves that position untouched.
         assertArrayEquals(byteArrayOf(1, 2, 3, 4), copied)
+    }
+
+    @Test
+    fun finalPixelOfLastRowDoesNotRequireTrailingPadding() {
+        val required = AcquisitionPlaneIO.requiredBytes(
+            rowStride = 40, pixelStride = 1, pixelBytes = 1, width = 16, height = 12)
+        val source = ByteBuffer.allocateDirect(required)
+        for (i in 0 until required) source.put(i.toByte())
+        val owned = ByteBuffer.allocateDirect(required)
+        AcquisitionPlaneIO.copyInto(owned, source, required)
+        assertEquals(required, owned.remaining())
+        assertEquals(required, source.position())
     }
 
     @Test
