@@ -36,14 +36,28 @@ extension ExportFormatMeta on ExportFormat {
 
 /// Pure-Dart mesh/cloud encoders. Each returns bytes ready to write to a file.
 class MeshExporters {
-  /// Minimal DXF (R12 ASCII) with one 3DFACE per structural plane — the extent
-  /// rectangle placed in world space using the plane normal. Imports into
-  /// AutoCAD/FreeCAD/QCAD and most CAD tools.
+  /// Minimal DXF (R12 ASCII) for the structural planes. Per plane:
+  ///   • the real boundary outline as a closed POLYLINE (world coords), when
+  ///     the capture recorded polygon vertices (§6.4) — layer STRUCTURAOutline;
+  ///   • the extent rectangle as a 3DFACE — layer STRUCTURA (always present,
+  ///     so older scans without outlines still import as solid faces).
+  /// Imports into AutoCAD/FreeCAD/QCAD and most CAD tools.
   static String encodeDxfPlanes(List<ScanPlaneInfo> planes) {
     final b = StringBuffer();
     b.writeln('0\nSECTION\n2\nENTITIES');
-    var n = 0;
     for (final p in planes) {
+      // The measured outline (§6.4): closed polyline through the world-space
+      // boundary vertices. R12-safe POLYLINE/VERTEX/SEQEND; flag 70=1 closes it.
+      if (p.polygon.length >= 9) {
+        b.writeln('0\nPOLYLINE\n8\nSTRUCTURAOutline\n66\n1\n70\n1');
+        for (var i = 0; i + 2 < p.polygon.length; i += 3) {
+          b.writeln('0\nVERTEX\n8\nSTRUCTURAOutline');
+          b.write('10\n${p.polygon[i].toStringAsFixed(4)}\n'
+              '20\n${p.polygon[i + 1].toStringAsFixed(4)}\n'
+              '30\n${p.polygon[i + 2].toStringAsFixed(4)}\n');
+        }
+        b.writeln('0\nSEQEND');
+      }
       // build the plane's tangent frame from its normal
       final nrm = vm.Vector3(p.nx, p.ny, p.nz).normalized();
       var t = vm.Vector3(0, 1, 0).cross(nrm);
@@ -62,7 +76,6 @@ class MeshExporters {
       b.write(v(11, c2.x) + v(21, c2.y) + v(31, c2.z));
       b.write(v(12, c3.x) + v(22, c3.y) + v(32, c3.z));
       b.write(v(13, c4.x) + v(23, c4.y) + v(33, c4.z));
-      n++;
     }
     b.writeln('0\nENDSEC\n0\nEOF');
     return b.toString();
@@ -142,7 +155,8 @@ class MeshExporters {
     final bd = ByteData.sublistView(bytes);
     // ASCII-only header: renamed scans like "Café" must not crash the encoder
     final safe = String.fromCharCodes(
-        header.codeUnits.map((c) => (c & 0x7F) < 32 ? 63 : (c & 0x7F)));
+      header.codeUnits.map((c) => (c & 0x7F) < 32 ? 63 : (c & 0x7F)),
+    );
     final head = ascii.encode(safe.padRight(80).substring(0, 80));
     bytes.setRange(0, 80, head);
     bd.setUint32(80, triCount, Endian.little);
@@ -206,7 +220,7 @@ class MeshExporters {
     final headBytes = ascii.encode(header.toString());
 
     final vStride = hasColors ? 15 : 12; // 3 f32 (+3 u8)
-    final fStride = 1 + 12; // count byte + 3 u32
+    const fStride = 1 + 12; // count byte + 3 u32
     final body = Uint8List(m.vertexCount * vStride + m.triangleCount * fStride);
     final bd = ByteData.sublistView(body);
     var o = 0;

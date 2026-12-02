@@ -293,6 +293,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
       o.put("extentX", p.extentX.toDouble())
       o.put("extentZ", p.extentZ.toDouble())
       o.put("polygonVertices", p.polygon.remaining() / 2)
+      // Real outline geometry (§6.4): the plane's boundary polygon, transformed
+      // to WORLD coords here on the GL thread that owns the session. Plane-local
+      // polygon coords are (x, z) pairs around centerPose; y is 0 in that frame.
+      val poly = p.polygon
+      val nv = poly.remaining() / 2
+      if (nv >= 3) {
+        val world = JSONArray()
+        for (i in 0 until nv) {
+          val wp = p.centerPose.transformPoint(floatArrayOf(poly.get(2 * i), 0f, poly.get(2 * i + 1)))
+          world.put(wp[0].toDouble())
+          world.put(wp[1].toDouble())
+          world.put(wp[2].toDouble())
+        }
+        o.put("polygon", world)
+      }
       arr.put(o)
     }
     Log.w("ScanFusion", "planes tracked: ${arr.length()}")

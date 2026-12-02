@@ -133,6 +133,7 @@ class ScanPlaneInfo {
     required this.extentX,
     required this.extentZ,
     required this.polygonVertices,
+    this.polygon = const [],
   });
 
   /// HORIZONTAL_UPWARD (floor/table), HORIZONTAL_DOWNWARD (ceiling), VERTICAL (wall).
@@ -141,6 +142,12 @@ class ScanPlaneInfo {
   final double nx, ny, nz; // plane normal (unit)
   final double extentX, extentZ; // metric extents along the plane axes
   final int polygonVertices;
+
+  /// The plane's boundary outline in WORLD coordinates (flat xyz triplets,
+  /// CCW when viewed from the normal side) — real outline geometry for CAD
+  /// export (§6.4). Empty on scans captured before this field existed (older
+  /// files record only the vertex count).
+  final List<double> polygon;
 
   String get surfaceKind => switch (type) {
         'HORIZONTAL_UPWARD' => 'Floor / table',
@@ -155,6 +162,7 @@ class ScanPlaneInfo {
         'nx': nx, 'ny': ny, 'nz': nz,
         'extentX': extentX, 'extentZ': extentZ,
         'polygonVertices': polygonVertices,
+        if (polygon.isNotEmpty) 'polygon': polygon,
       };
 
   static ScanPlaneInfo fromJson(Map<String, dynamic> j) => ScanPlaneInfo(
@@ -168,6 +176,9 @@ class ScanPlaneInfo {
         extentX: (j['extentX'] as num).toDouble(),
         extentZ: (j['extentZ'] as num).toDouble(),
         polygonVertices: (j['polygonVertices'] as num?)?.toInt() ?? 0,
+        polygon: [
+          for (final v in (j['polygon'] as List? ?? const [])) (v as num).toDouble(),
+        ],
       );
 }
 

@@ -35,4 +35,63 @@ void main() {
     );
     expect(obj, contains('# 0 verts'));
   });
+
+  group('DXF plane export (§6.4)', () {
+    const wall = ScanPlaneInfo(
+      type: 'VERTICAL',
+      cx: 1, cy: 1.2, cz: 0,
+      nx: 0, ny: 0, nz: 1,
+      extentX: 2.0, extentZ: 0.1,
+      polygonVertices: 4,
+      polygon: [
+        0, 0.2, 0, // world-space outline, flat xyz triplets
+        2, 0.2, 0,
+        2, 2.2, 0,
+        0, 2.2, 0,
+      ],
+    );
+    const legacy = ScanPlaneInfo(
+      type: 'HORIZONTAL_UPWARD',
+      cx: 0, cy: 0, cz: 0,
+      nx: 0, ny: 1, nz: 0,
+      extentX: 1.0, extentZ: 1.0,
+      polygonVertices: 4,
+    );
+
+    test('a plane with a polygon exports its real outline as a closed polyline',
+        () {
+      final dxf = MeshExporters.encodeDxfPlanes([wall]);
+      expect(dxf, contains('POLYLINE'));
+      expect(dxf, contains('STRUCTURAOutline'));
+      expect(dxf, contains('SEQEND'));
+      // world vertices survive the round-trip into the entity records
+      expect(dxf, contains('0.2000'));
+      expect(dxf, contains('2.2000'));
+      // the closed flag (70 = 1) is set on the polyline
+      expect(RegExp(r'70\n1').hasMatch(dxf), true);
+    });
+
+    test('a legacy plane (no polygon) still exports its extent 3DFACE', () {
+      final dxf = MeshExporters.encodeDxfPlanes([legacy]);
+      expect(dxf, contains('3DFACE'));
+      expect(dxf, isNot(contains('POLYLINE')));
+    });
+
+    test('both entity kinds coexist for a mixed scan', () {
+      final dxf = MeshExporters.encodeDxfPlanes([wall, legacy]);
+      expect(dxf, contains('POLYLINE'));
+      expect(dxf, contains('3DFACE'));
+      expect(dxf, endsWith('0\nENDSEC\n0\nEOF\n'));
+    });
+
+    test('plane polygon round-trips through scan metadata json', () {
+      final back = ScanPlaneInfo.fromJson(wall.toJson());
+      expect(back.polygon.length, 12);
+      expect(back.polygon[3], 2.0);
+      expect(back.polygon[11], 0.0);
+      // legacy metadata without a polygon parses to an empty outline
+      final l = ScanPlaneInfo.fromJson(legacy.toJson());
+      expect(l.polygon, isEmpty);
+    });
+  });
 }
