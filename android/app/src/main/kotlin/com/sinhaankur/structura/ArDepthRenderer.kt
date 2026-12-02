@@ -519,6 +519,12 @@ class ArDepthRenderer(
       val w = depth.width
       val h = depth.height
       val stride = plane.rowStride
+      // The packet/fusion/record format is DEPTH16 with two-byte samples.
+      // Do not reinterpret an interleaved or otherwise unsupported layout.
+      if (plane.pixelStride != 2) {
+        status("Depth pixelStride=${plane.pixelStride} is unsupported; no frame was fused.")
+        return
+      }
       val depthBytes = AcquisitionPlaneIO.requiredBytes(
           stride, plane.pixelStride, 2, w, h)
 
