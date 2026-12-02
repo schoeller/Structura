@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
-    show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
+    show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
@@ -12,32 +12,227 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
+import '../capture/capture_preset.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
 
-/// The capture session state machine. Legal transitions:
-///
-///   preparing → choosing → scanning → (finishing flag) → done/navigation
-///   scanning → cancelled → exited (cancel)
-///   scanning → typed failure → choosing  (CLEAN RESTART: the native side
-///       closes ARCore during every finalization, so a failed finish has ended
-///       the session — the UI must never claim it is still live; the user
-///       re-selects and starts a fresh scan generation)
-///
-/// Backgrounding while scanning cancels the session (exactly once, via the
-/// `didChangeAppLifecycleState` observer below).
-enum _CapturePhase { preparing, choosing, scanning }
+/// HUD accent colours. Fixed values, deliberately not theme-derived: they sit
+/// over the live camera feed, which can be any brightness regardless of the
+/// app theme.
+const Color _hudBlue = Color(0xFF4CC2FF);
+const Color _hudGreen = Color(0xFF33CC88);
+const Color _hudAmber = Color(0xFFFFB454);
+const Color _hudRed = Color(0xFFFF5D5D);
 
-/// Live capture. Shows the camera + depth-mesh overlay (rendered by the native
-/// AR view behind this Flutter chrome), a coverage ring, and start/stop.
+/// Opaque-dark panel colour for cards floating over the camera feed.
+const Color _hudPanel = Color(0xF00A0C10);
+
+/// The capture session state machine. Every UI transition goes through
+/// [capturePhaseTransition] — the single legal-transition table — and every
+/// control's enabled/visible state derives from the phase:
 ///
-/// The native side owns the AR camera surface (a platform view); this screen is
-/// the HUD over it plus the session controls.
+///   preparing → choosing → starting → recording ⇄ paused → finishing →
+///        │          │          │          │        │          │   (navigation)
+///        │          │          └──────────┴────────┴──────────┴→ error →
+///        │          │                                          Retry → starting
+///        │          │                                          Close  → exit
+///        └──────────┴→ (no preset: chooser; preset: straight to starting)
+///
+/// A session is only ever live through `starting → recording`, and every path
+/// out of `starting`/`finishing` either advances or lands in [CapturePhase.error]
+/// — the screen cannot get stuck in a transient state. A failed finish lands
+/// in `error` (never back to a live-scan look): the native side closes ARCore
+/// during every finalization, so the session is genuinely gone.
+///
+/// Backgrounding while live (starting/recording/paused) cancels the session
+/// exactly once — see `didChangeAppLifecycleState`.
+enum CapturePhase {
+  /// Camera permission check in flight; nothing else is reachable yet.
+  preparing,
+
+  /// The inline Room/Object chooser — only reachable when no preset was
+  /// supplied; a preset skips straight to [starting].
+  choosing,
+
+  /// `CaptureChannel.start` in flight. Only Close is live.
+  starting,
+
+  /// Live session, integrating depth frames.
+  recording,
+
+  /// Live session paused by the user; geometry and the elapsed clock freeze.
+  paused,
+
+  /// `CaptureChannel.finish` + processing in flight; from here the session
+  /// ends one way or the other — navigation on success, [error] on failure.
+  finishing,
+
+  /// A channel call threw (start, pause, resume or finish). Offers Retry
+  /// (a fresh start generation) and Close.
+  error,
+}
+
+/// Events the capture UI feeds into the phase machine.
+enum CaptureAction {
+  /// Camera permission granted and no preset: show the inline chooser.
+  choose,
+
+  /// The user (or a supplied preset) asked capture to start.
+  startRequested,
+
+  /// The channel start call completed.
+  started,
+
+  /// A channel call threw (start, pause, resume or finish).
+  failed,
+
+  /// Pause requested. Optimistic: the phase moves first, then the channel.
+  pause,
+
+  /// Resume requested. Optimistic like [pause].
+  resume,
+
+  /// Finish requested — only honoured from recording/paused with geometry on
+  /// the field.
+  finishRequested,
+}
+
+/// The pure capture-phase transition table. Unsupported (current, action)
+/// combinations are explicit no-ops that keep [current]: the UI never
+/// dispatches them, and the table says so instead of throwing mid-scan.
+///
+/// [hasGeometry] gates [CaptureAction.finishRequested]: an empty field rejects
+/// finish (the UI asks the user what to do instead of silently archiving an
+/// empty scan).
+CapturePhase capturePhaseTransition(
+  CapturePhase current,
+  CaptureAction action, {
+  bool hasGeometry = true,
+}) {
+  const startable = {
+    CapturePhase.preparing,
+    CapturePhase.choosing,
+    CapturePhase.error,
+  };
+  const failable = {
+    CapturePhase.starting,
+    CapturePhase.recording,
+    CapturePhase.paused,
+    CapturePhase.finishing,
+  };
+  const finishable = {CapturePhase.recording, CapturePhase.paused};
+  return switch (action) {
+    CaptureAction.choose => current == CapturePhase.preparing
+        ? CapturePhase.choosing
+        : current,
+    CaptureAction.startRequested => startable.contains(current)
+        ? CapturePhase.starting
+        : current,
+    CaptureAction.started =>
+      current == CapturePhase.starting ? CapturePhase.recording : current,
+    CaptureAction.failed =>
+      failable.contains(current) ? CapturePhase.error : current,
+    CaptureAction.pause =>
+      current == CapturePhase.recording ? CapturePhase.paused : current,
+    CaptureAction.resume =>
+      current == CapturePhase.paused ? CapturePhase.recording : current,
+    CaptureAction.finishRequested =>
+      finishable.contains(current) && hasGeometry
+          ? CapturePhase.finishing
+          : current,
+  };
+}
+
+/// The HUD status chip states. Icon and text always travel together — the
+/// chip never relies on colour alone.
+enum CaptureStatusKind {
+  starting,
+  recording,
+  limitedTracking,
+  waitingForDepth,
+  paused,
+  finishing,
+  error,
+}
+
+/// Pure mapping from a raw native status line (the `status(...)` strings in
+/// ArDepthRenderer) to a chip state. Case-insensitive; anything unknown falls
+/// back to neutral [CaptureStatusKind.recording] — the raw string is still
+/// shown verbatim in the Details panel.
+CaptureStatusKind captureStatusKindFromNative(String? nativeStatus) {
+  final s = (nativeStatus ?? '').toLowerCase();
+  if (s.contains('failed') || s.contains('unavailable')) {
+    return CaptureStatusKind.error;
+  }
+  if (s.contains('starting')) return CaptureStatusKind.starting;
+  if (s.contains('waiting for depth')) return CaptureStatusKind.waitingForDepth;
+  if (s.contains('waiting for motion tracking')) {
+    return CaptureStatusKind.limitedTracking;
+  }
+  return CaptureStatusKind.recording;
+}
+
+/// The chip state for the whole HUD: UI phases win (paused/finishing/error/
+/// starting are OUR states, not native lines); while recording the native
+/// line decides what to surface.
+CaptureStatusKind captureStatusKind(
+  String? nativeStatus, {
+  required CapturePhase phase,
+}) =>
+    switch (phase) {
+      CapturePhase.starting => CaptureStatusKind.starting,
+      CapturePhase.paused => CaptureStatusKind.paused,
+      CapturePhase.finishing => CaptureStatusKind.finishing,
+      CapturePhase.error => CaptureStatusKind.error,
+      _ => captureStatusKindFromNative(nativeStatus),
+    };
+
+/// One stable, actionable guidance line for a chip state (null: say nothing).
+/// Deliberately coarse — "move slowly sideways" — never directional commands
+/// like "pan left"/"turn around" that flicker as the user moves.
+String? captureGuidance(CaptureStatusKind kind) => switch (kind) {
+      CaptureStatusKind.starting => 'Point at a surface and move slowly',
+      CaptureStatusKind.waitingForDepth =>
+        'Move slowly sideways until depth starts',
+      CaptureStatusKind.limitedTracking =>
+        'Move slowly sideways to keep tracking',
+      CaptureStatusKind.recording =>
+        'Move slowly sideways to cover every surface',
+      CaptureStatusKind.paused ||
+      CaptureStatusKind.finishing ||
+      CaptureStatusKind.error =>
+        null,
+    };
+
+/// Elapsed-session clock formatting as `m:ss` (e.g. `1:23`).
+String formatCaptureElapsed(Duration elapsed) {
+  final minutes = elapsed.inMinutes;
+  final seconds = elapsed.inSeconds % 60;
+  return '$minutes:${seconds.toString().padLeft(2, '0')}';
+}
+
+/// Compact counter formatting kept from the old coverage chip (`1234` →
+/// `1.2k`).
+String _fmt(int n) => n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
+
+/// Live capture. Shows the native AR camera + depth-mesh overlay behind a
+/// fixed-dark HUD: a status chip (icon + text), the primary metric (vertices
+/// + elapsed), one guidance line, and Pause/Finish controls.
+///
+/// The native side owns the AR camera surface (a platform view); this screen
+/// is the HUD over it plus the session controls. An optional [preset] (from
+/// the setup sheet) skips the inline Room/Object chooser and starts capture
+/// with it directly; without a preset the chooser is shown, as before.
 class CaptureScreen extends StatefulWidget {
-  const CaptureScreen({super.key});
+  const CaptureScreen({super.key, this.preset});
+
+  /// Chosen BEFORE this screen opened (the setup sheet). Non-null: capture
+  /// starts with it right after the camera permission. Null: the inline
+  /// chooser runs first.
+  final CapturePreset? preset;
 
   @override
   State<CaptureScreen> createState() => _CaptureScreenState();
@@ -47,27 +242,63 @@ class _CaptureScreenState extends State<CaptureScreen>
     with WidgetsBindingObserver {
   final _channel = CaptureChannel.instance;
   StreamSubscription<CaptureEvent>? _sub;
-  double _coverage = 0;
+
+  /// Elapsed session seconds, driven by the one-second [_elapsedTicker]:
+  /// starts at 0 when recording begins, freezes on pause, stops at finish.
+  /// A plain counter (not a Stopwatch) matches the one-second granularity the
+  /// label displays and is driven by the same timer that repaints it.
+  int _elapsedSeconds = 0;
+  Timer? _elapsedTicker;
+
   int _vertexCount = 0;
+
+  /// Frames actually INTEGRATED into the fused field, from the event counters.
+  /// Together with [_vertexCount] this decides whether geometry exists (the
+  /// Close / Finish confirmation threshold).
+  int _integratedCount = 0;
   String? _status;
   String? _appliedConfig;
   String? _counters;
 
-  /// The phases BEFORE any depth frame is captured. Room vs Object is an
-  /// explicit choice the user makes on a panel — capture never starts on a
-  /// default preset — and frame recording is opt-in right there.
-  _CapturePhase _phase = _CapturePhase.preparing;
+  /// Loop-closure seam offset (metres) once the walk returned to its start —
+  /// shown in the Details panel and shipped with the scan metadata.
+  double? _loopDrift;
+
+  /// Human explanation shown by the error panel (typed or raw failure text).
+  String? _errorDetail;
+
+  /// The technical collapsible is hidden by default; the primary metric and
+  /// guidance stay unburied.
+  bool _detailsOpen = false;
+
+  CapturePhase _phase = CapturePhase.preparing;
   CaptureMode _mode = CaptureMode.room;
   bool _record = false;
-
-  /// Loop-closure seam offset (metres) once the walk returned to its start —
-  /// shown in the HUD and shipped with the scan metadata.
-  double? _loopDrift;
-  bool _scanning = false;
-  bool _finishing = false;
   ProcessStage? _processStage;
   ProcessMetrics? _processMetrics;
   ScanGeo? _scanGeo;
+
+  /// Geometry exists when the live field has vertices OR any frame was
+  /// integrated.
+  bool get _geometryExists => _vertexCount > 0 || _integratedCount > 0;
+
+  bool get _live => switch (_phase) {
+        CapturePhase.preparing || CapturePhase.choosing => false,
+        _ => true,
+      };
+
+  /// The single mutation point for a pure phase move (see the transition
+  /// table on [CapturePhase]). Moves that also touch the clock re-run
+  /// [capturePhaseTransition] inside their own setState.
+  void _dispatch(CaptureAction action) {
+    setState(() {
+      _phase = capturePhaseTransition(
+        _phase,
+        action,
+        hasGeometry: _geometryExists,
+      );
+    });
+  }
 
   @override
   void initState() {
@@ -76,39 +307,61 @@ class _CaptureScreenState extends State<CaptureScreen>
     _prepare();
   }
 
-  /// Backgrounding during a scan terminates the session exactly once — an
+  /// Backgrounding during a live session terminates it exactly once — an
   /// ARCore session that survives the activity losing visibility produces
   /// pose-discontinuous frames that would silently corrupt the fused field.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      if (_phase == _CapturePhase.scanning && !_finishing) {
+      if (const {
+        CapturePhase.starting,
+        CapturePhase.recording,
+        CapturePhase.paused,
+      }.contains(_phase)) {
         _cancel();
       }
     }
   }
 
-  /// Camera permission only — capture STARTS on the user's explicit tap.
+  /// Camera permission only — capture STARTS on the user's explicit tap, or
+  /// immediately when a preset was supplied from the setup sheet.
   Future<void> _prepare() async {
     final status = await Permission.camera.request();
+    if (!mounted) return;
     if (!status.isGranted) {
-      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Camera permission is required to scan.')),
       );
       Navigator.of(context).pop();
       return;
     }
-    if (mounted) setState(() => _phase = _CapturePhase.choosing);
+    final preset = widget.preset;
+    if (preset != null) {
+      // An explicit preset skips the inline chooser entirely: Room/Object and
+      // frame recording were decided on the setup sheet, before this screen
+      // opened. Same start path, just without the second question.
+      _mode = preset.mode;
+      _record = preset.record;
+      await _startCapture();
+    } else {
+      _dispatch(CaptureAction.choose);
+    }
   }
 
+  /// Start a FRESH scan generation: reset per-session state, then open the
+  /// channel. A thrown start lands in the error state (Retry re-runs this).
   Future<void> _startCapture() async {
-    setState(() => _phase = _CapturePhase.preparing);
-    // Opt-in geotag: position + compass at session start give the full
-    // ARCore-world → East-North-Up alignment (see ScanGeo). Never blocks,
-    // never fails a scan.
-    _scanGeo = await _fetchGeo();
+    _vertexCount = 0;
+    _integratedCount = 0;
+    _status = null;
+    _appliedConfig = null;
+    _counters = null;
+    _loopDrift = null;
+    _processStage = null;
+    _errorDetail = null;
+    _dispatch(CaptureAction.startRequested); // → starting
+
     String? recordDir;
     if (_record) {
       try {
@@ -121,59 +374,43 @@ class _CaptureScreenState extends State<CaptureScreen>
       } catch (_) {
         recordDir = null; // recording silently unavailable — capture unaffected
       }
+      if (!mounted) return;
     }
-    await _channel.start(
-      mode: _mode,
-      record: _record && recordDir != null,
-      recordDir: recordDir,
-    );
-    _sub = _channel.events().listen((e) {
+    // Opt-in geotag: one position + heading fix taken BEFORE the camera
+    // starts, while the phone is still held still — the heading is treated as
+    // the device's initial facing for the ARCore-world → East-North-Up
+    // alignment (see ScanGeo), so sampling it mid-movement would skew the yaw.
+    // Bounded: a slow GPS may delay the start by at most this long, and any
+    // failure (permission, GPS off, timeout) degrades to an untagged scan.
+    try {
+      _scanGeo = await _fetchGeo()
+          .timeout(const Duration(seconds: 15), onTimeout: () => null);
+    } catch (_) {
+      _scanGeo = null;
+    }
+    if (!mounted) return;
+    try {
+      await _channel.start(
+        mode: _mode,
+        record: _record && recordDir != null,
+        recordDir: recordDir,
+      );
+    } catch (e) {
       if (!mounted) return;
       setState(() {
-        _coverage = e.coverage;
-        _vertexCount = e.vertexCount;
-        if (e.status != null) _status = e.status;
-        if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
-        if (e.loopClosed) _loopDrift = e.driftMeters;
-        // live acquisition counters — drops and failures are visible, not hidden
-        if (e.acquired != null) {
-          // Throughput line: where the frame budget goes. Depth arriving
-          // slowly (interval) is the device/ARCore; acquire/copy/integrate/
-          // record approaching the interval is our processing bound.
-          final interval = e.depthIntervalMs ?? 0;
-          final timing = <String>[
-            if (interval > 0) 'depth every ${interval.toStringAsFixed(0)}ms',
-            if ((e.acquireMs ?? 0) > 0) 'acquire ${(e.acquireMs!).toStringAsFixed(1)}',
-            if ((e.copyMs ?? 0) > 0) 'copy ${(e.copyMs!).toStringAsFixed(1)}',
-            if (e.frameMsAvg > 0) 'fuse ${e.frameMsAvg.toStringAsFixed(1)}',
-            if ((e.recordMs ?? 0) > 0) 'record ${(e.recordMs!).toStringAsFixed(1)}',
-          ];
-          _counters = 'acquired ${e.acquired} · integrated ${e.integrated ?? 0}'
-              '${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0) > 0 ? ' · dropped ${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0)}' : ''}'
-              '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}'
-              '${timing.isEmpty ? '' : '\n${timing.join(' · ')} ms'}';
-        }
+        _errorDetail = 'Could not start capture: $e';
+        _phase = capturePhaseTransition(_phase, CaptureAction.failed);
       });
-      // Loop closure is a one-shot, worth saying out loud: the seam offset is
-      // MEASURED and recorded with the scan metadata. Automatic de-drift is
-      // OFF by default (no measured registration improvement yet), so the
-      // honest claim is: you can review and fuse it from the viewer.
-      if (e.loopClosed && e.driftMeters != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Loop closed — the start seam is off by '
-              '${(e.driftMeters! * 100).toStringAsFixed(0)} cm '
-              '(recorded with the scan; you can fuse it from the viewer).',
-            ),
-          ),
-        );
-      }
-    });
+      return;
+    }
+    // (Geotag fix is already in _scanGeo — see above, before start.)
+    _sub = _channel.events().listen(_onEvent);
+    if (!mounted) return;
     setState(() {
-      _scanning = true;
-      _phase = _CapturePhase.scanning;
+      _phase = capturePhaseTransition(_phase, CaptureAction.started);
+      _elapsedSeconds = 0;
     });
+    _startElapsedTicker();
   }
 
   /// Position + heading for the geotag, only when the user opted in. Any
@@ -208,17 +445,128 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
   }
 
+  /// One live event: HUD metrics (never the coverage percentage — that
+  /// estimate is deliberately not shown), plus the one-shot loop-closure
+  /// snackbar.
+  void _onEvent(CaptureEvent e) {
+    if (!mounted) return;
+    setState(() {
+      _vertexCount = e.vertexCount;
+      if (e.integrated != null) _integratedCount = e.integrated!;
+      if (e.status != null) _status = e.status;
+      if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
+      if (e.loopClosed) _loopDrift = e.driftMeters;
+      // live acquisition counters — drops and failures are visible, not hidden
+      if (e.acquired != null) {
+        // Throughput line: where the frame budget goes. Depth arriving
+        // slowly (interval) is the device/ARCore; acquire/copy/integrate/
+        // record approaching the interval is our processing bound.
+        final interval = e.depthIntervalMs ?? 0;
+        final timing = <String>[
+          if (interval > 0) 'depth every ${interval.toStringAsFixed(0)}ms',
+          if ((e.acquireMs ?? 0) > 0)
+            'acquire ${(e.acquireMs!).toStringAsFixed(1)}',
+          if ((e.copyMs ?? 0) > 0) 'copy ${(e.copyMs!).toStringAsFixed(1)}',
+          if (e.frameMsAvg > 0) 'fuse ${e.frameMsAvg.toStringAsFixed(1)}',
+          if ((e.recordMs ?? 0) > 0)
+            'record ${(e.recordMs!).toStringAsFixed(1)}',
+        ];
+        _counters = 'acquired ${e.acquired} · integrated ${e.integrated ?? 0}'
+            '${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0) > 0 ? ' · dropped ${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0)}' : ''}'
+            '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}'
+            '${timing.isEmpty ? '' : '\n${timing.join(' · ')} ms'}';
+      }
+    });
+    // Loop closure is a one-shot, worth saying out loud: the seam offset is
+    // MEASURED and recorded with the scan metadata. Automatic de-drift is
+    // OFF by default (no measured registration improvement yet), so the
+    // honest claim is: you can review and fuse it from the viewer.
+    if (e.loopClosed && e.driftMeters != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Loop closed — the start seam is off by '
+            '${(e.driftMeters! * 100).toStringAsFixed(0)} cm '
+            '(recorded with the scan; you can fuse it from the viewer).',
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Rebuild once per second so the elapsed label ticks while recording. A
+  /// dropped tick (dialog up, jank) only delays the label by a second.
+  void _startElapsedTicker() {
+    _elapsedTicker?.cancel();
+    _elapsedTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _phase == CapturePhase.recording) {
+        setState(() => _elapsedSeconds++);
+      }
+    });
+  }
+
+  /// Pause keeps the accumulated geometry; the elapsed clock freezes so the
+  /// recorded time stays honest. Optimistic: the phase moves first, then the
+  /// channel is told (a no-op in simulate mode). A thrown call → error state.
+  Future<void> _pause() async {
+    if (_phase != CapturePhase.recording) return;
+    setState(() {
+      _phase = capturePhaseTransition(_phase, CaptureAction.pause);
+    });
+    _elapsedTicker?.cancel();
+    try {
+      await _channel.pause();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorDetail = 'Could not pause the scan: $e';
+        _phase = capturePhaseTransition(_phase, CaptureAction.failed);
+      });
+    }
+  }
+
+  /// Resume a paused session (a channel no-op in simulate mode — the state
+  /// still transitions). A thrown call → error state.
+  Future<void> _resume() async {
+    if (_phase != CapturePhase.paused) return;
+    setState(() {
+      _phase = capturePhaseTransition(_phase, CaptureAction.resume);
+    });
+    _startElapsedTicker();
+    try {
+      await _channel.resume();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorDetail = 'Could not resume the scan: $e';
+        _phase = capturePhaseTransition(_phase, CaptureAction.failed);
+      });
+    }
+  }
+
+  /// Finish + process + save + navigate. An empty field never reaches the
+  /// channel: the user is asked whether to keep scanning or discard (a silent
+  /// empty archive is the worst outcome). Typed native failures land in the
+  /// error state with Retry/Close — the native side has already torn the
+  /// session down, so the honest UI never claims a live scan afterwards.
   Future<void> _finish() async {
-    setState(() => _finishing = true);
+    if (!_geometryExists) {
+      await _confirmEmptyFinish();
+      return;
+    }
+    setState(() {
+      _phase = capturePhaseTransition(_phase, CaptureAction.finishRequested);
+    });
+    _elapsedTicker?.cancel();
     await _sub?.cancel();
     try {
       // 1. Native fuses + returns the RAW scan (and its exact wire blobs).
       final raw = await _channel.finish();
-      // 2. Process it — the step that was missing. Raw depth fusion is dense and
-      //    noisy; ScanProcessor welds, de-speckles, decimates, and rebuilds
-      //    normals on a background isolate before the viewer sees it. Quality-tuned.
-      //    Automatic de-drift merging stays OFF (measured, reported — the viewer
-      //    banner is the explicit path until a merge is proven to help).
+      // 2. Process it — raw depth fusion is dense and noisy; ScanProcessor
+      //    welds, de-speckles, decimates, and rebuilds normals on a background
+      //    isolate before the viewer sees it. Automatic de-drift merging stays
+      //    OFF (measured, reported — the viewer banner is the explicit path
+      //    until a merge is proven to help).
       final scan = await ScanProcessor.process(
         raw.scan,
         onStage: (stage) {
@@ -234,8 +582,8 @@ class _CaptureScreenState extends State<CaptureScreen>
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  'Drift doubling detected (${factor.toStringAsFixed(1)}× overlap) — '
-                  'you can fuse the copies from the viewer.',
+                  'Drift doubling detected (${factor.toStringAsFixed(1)}× '
+                  'overlap) — you can fuse the copies from the viewer.',
                 ),
               ),
             );
@@ -282,15 +630,13 @@ class _CaptureScreenState extends State<CaptureScreen>
     } on CaptureFailure catch (f) {
       // Typed native outcome: the native side has ALREADY closed ARCore
       // (every finalization tears the session down), so the honest response
-      // is a CLEAN RESTART — back to the pre-capture chooser with the
-      // specific explanation, never a "still scanning" lie over a dead
-      // session. The next start is a fresh scan generation.
+      // is the error state with the specific explanation — never a "still
+      // scanning" lie over a dead session. Retry starts a fresh generation.
       if (!mounted) return;
       setState(() {
-        _finishing = false;
+        _errorDetail = f.explanation;
         _processStage = null;
-        _scanning = false;
-        _phase = _CapturePhase.choosing;
+        _phase = capturePhaseTransition(_phase, CaptureAction.failed);
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -300,21 +646,79 @@ class _CaptureScreenState extends State<CaptureScreen>
       );
     } catch (e) {
       // Native finalization has already torn down ARCore. A Dart timeout or a
-      // decode/process error must not leave a scanning UI over that dead session.
+      // decode/process error must not leave a scanning UI over that dead
+      // session either.
       if (!mounted) return;
       setState(() {
-        _finishing = false;
+        _errorDetail = 'Could not finish the scan: $e';
         _processStage = null;
-        _scanning = false;
-        _phase = _CapturePhase.choosing;
+        _phase = capturePhaseTransition(_phase, CaptureAction.failed);
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not finish the scan: $e')),
-      );
     }
   }
 
+  /// Nothing has been integrated — finishing would archive an empty scan.
+  /// Ask: keep scanning, or discard the session entirely.
+  Future<void> _confirmEmptyFinish() async {
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Nothing has been captured yet'),
+        content: const Text(
+          'No geometry has been integrated so far — finishing now would '
+          'produce an empty scan. Keep moving to capture, or discard the '
+          'session.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Keep scanning'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (discard ?? false) await _cancel();
+  }
+
+  /// Top-left Close. On a live session with geometry, confirm the discard
+  /// first; otherwise close immediately as today. (An errored session closes
+  /// immediately too: the field is already gone, so "discard?" would be a
+  /// lie about something that can still be kept.)
+  Future<void> _onCloseTapped() async {
+    final liveScan =
+        _phase == CapturePhase.recording || _phase == CapturePhase.paused;
+    if (liveScan && _geometryExists) {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Discard scanned geometry?'),
+          content: const Text(
+            'Closing now discards everything captured in this session.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Keep scanning'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Discard'),
+            ),
+          ],
+        ),
+      );
+      if (!(discard ?? false)) return;
+    }
+    await _cancel();
+  }
+
+  /// Tear the session down and leave the screen.
   Future<void> _cancel() async {
+    _elapsedTicker?.cancel();
     await _sub?.cancel();
     await _channel.cancel();
     if (mounted) Navigator.of(context).pop();
@@ -323,12 +727,14 @@ class _CaptureScreenState extends State<CaptureScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _elapsedTicker?.cancel();
     _sub?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final chip = captureStatusKind(_status, phase: _phase);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -336,39 +742,80 @@ class _CaptureScreenState extends State<CaptureScreen>
           // The native AR camera + live depth overlay renders here (Android).
           // Elsewhere (simulator / desktop) the honest placeholder stays, since
           // capture needs a real ARCore device anyway.
-          Positioned.fill(child: _ArSurface()),
+          const Positioned.fill(child: _ArSurface()),
 
-          // top bar
+          // Fixed dark scrims — theme-independent — keep the HUD readable
+          // over any camera feed.
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: _Scrim(height: 160, fromTop: true),
+          ),
+          const Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: _Scrim(height: 260, fromTop: false),
+          ),
+
+          // top chrome: Close, status chip, Details toggle
           SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(Insets.m),
-              child: Row(
-                children: [
-                  IconButton.filledTonal(
-                    onPressed: _finishing ? null : _cancel,
-                    icon: const Icon(Icons.close),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(Insets.m),
+                  child: Row(
+                    children: [
+                      _HudIconButton(
+                        icon: Icons.close,
+                        tooltip: 'Close',
+                        onPressed: _phase == CapturePhase.finishing
+                            ? null
+                            : _onCloseTapped,
+                      ),
+                      Expanded(
+                        child: Center(
+                          child: _live ? _StatusChip(kind: chip) : null,
+                        ),
+                      ),
+                      if (_live)
+                        _HudIconButton(
+                          icon:
+                              _detailsOpen ? Icons.info : Icons.info_outline,
+                          tooltip:
+                              _detailsOpen ? 'Hide details' : 'Show details',
+                          onPressed: () =>
+                              setState(() => _detailsOpen = !_detailsOpen),
+                        ),
+                    ],
                   ),
-                  const Spacer(),
-                  // Capture mode label — the choice itself happens BEFORE
-                  // capture starts, on the pre-capture panel.
-                  Text(
-                    _mode == CaptureMode.object ? 'OBJECT' : 'ROOM',
-                    style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
-                        letterSpacing: 1.2,
-                        fontWeight: FontWeight.w600),
+                ),
+                if (_live && _detailsOpen)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: _DetailsPanel(
+                        mode: _mode,
+                        record: _record,
+                        appliedConfig: _appliedConfig,
+                        rawStatus: _status,
+                        counters: _counters,
+                        loopDrift: _loopDrift,
+                      ),
+                    ),
                   ),
-                  const SizedBox(width: Insets.s),
-                  _CoverageChip(coverage: _coverage, verts: _vertexCount),
-                ],
-              ),
+              ],
             ),
           ),
 
           // pre-capture chooser: Room vs Object is EXPLICIT, frame recording
-          // is opt-in, and capture starts only on the user's tap.
-          if (_phase == _CapturePhase.choosing)
+          // is opt-in, and capture starts only on the user's tap. Skipped
+          // entirely when a preset was supplied from the setup sheet.
+          if (_phase == CapturePhase.choosing)
             SafeArea(
               child: Align(
                 alignment: Alignment.bottomCenter,
@@ -385,27 +832,489 @@ class _CaptureScreenState extends State<CaptureScreen>
               ),
             ),
 
-          // bottom controls (only once the session is live)
-          if (_phase == _CapturePhase.scanning)
+          // bottom HUD: primary metric, guidance, session controls
+          if (_live)
             SafeArea(
               child: Align(
                 alignment: Alignment.bottomCenter,
                 child: Padding(
-                  padding: const EdgeInsets.only(bottom: Insets.l),
-                  child: _finishing
-                      ? _FinishingIndicator(stage: _processStage)
-                      : _CaptureButton(
-                          scanning: _scanning,
-                          status: _status,
-                          appliedConfig: _appliedConfig,
-                          counters: _counters,
-                          loopDrift: _loopDrift,
-                          onFinish: _finish,
-                        ),
+                  padding: const EdgeInsets.only(
+                    left: Insets.m,
+                    right: Insets.m,
+                    bottom: Insets.l,
+                  ),
+                  child: _BottomHud(
+                    phase: _phase,
+                    kind: chip,
+                    vertexCount: _vertexCount,
+                    elapsedSeconds: _elapsedSeconds,
+                    processStage: _processStage,
+                    errorDetail: _errorDetail,
+                    onPause: _pause,
+                    onResume: _resume,
+                    onFinish: _finish,
+                    onRetry: _startCapture,
+                    onClose: _cancel,
+                  ),
                 ),
               ),
             ),
+
+          if (_phase == CapturePhase.preparing)
+            const Center(child: CircularProgressIndicator()),
         ],
+      ),
+    );
+  }
+}
+
+/// The bottom HUD column. Every visible/enable decision derives from [phase]:
+/// recording → Pause + Finish; paused → Resume + Finish (clock frozen);
+/// starting → both visible but disabled; finishing → the processing indicator
+/// only; error → the recovery panel.
+class _BottomHud extends StatelessWidget {
+  const _BottomHud({
+    required this.phase,
+    required this.kind,
+    required this.vertexCount,
+    required this.elapsedSeconds,
+    this.processStage,
+    this.errorDetail,
+    required this.onPause,
+    required this.onResume,
+    required this.onFinish,
+    required this.onRetry,
+    required this.onClose,
+  });
+
+  final CapturePhase phase;
+  final CaptureStatusKind kind;
+  final int vertexCount;
+  final int elapsedSeconds;
+  final ProcessStage? processStage;
+  final String? errorDetail;
+  final VoidCallback onPause;
+  final VoidCallback onResume;
+  final VoidCallback onFinish;
+  final VoidCallback onRetry;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final guidance = captureGuidance(kind);
+    final sessionActive =
+        phase == CapturePhase.recording || phase == CapturePhase.paused;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Primary metric: actual vertex count + elapsed time. Never a
+        // coverage percentage — that estimate is not shown anywhere.
+        if (phase != CapturePhase.error)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Text(
+                '${_fmt(vertexCount)} pts',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 24,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: Insets.s),
+              Text(
+                formatCaptureElapsed(Duration(seconds: elapsedSeconds)),
+                key: const ValueKey('capture_elapsed'),
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 20,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        if (guidance != null && phase != CapturePhase.finishing) ...[
+          const SizedBox(height: Insets.s),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.l),
+            child: Text(
+              guidance,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ),
+        ],
+        const SizedBox(height: Insets.s),
+        if (phase == CapturePhase.finishing)
+          _FinishingIndicator(stage: processStage)
+        else if (phase == CapturePhase.error)
+          _ErrorPanel(detail: errorDetail, onRetry: onRetry, onClose: onClose)
+        else
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // Exactly one pause/resume control, labelled by phase.
+              if (phase == CapturePhase.paused)
+                _HudButton(
+                  label: 'Resume',
+                  icon: Icons.play_arrow,
+                  onPressed: onResume,
+                )
+              else
+                _HudButton(
+                  label: 'Pause',
+                  icon: Icons.pause,
+                  onPressed:
+                      phase == CapturePhase.recording ? onPause : null,
+                ),
+              const SizedBox(width: Insets.m),
+              _HudButton(
+                label: 'Finish',
+                icon: Icons.check,
+                prominent: true,
+                onPressed: sessionActive ? onFinish : null,
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// A fixed-dark HUD button. [prominent] is the Finish control: solid accent
+/// green with dark content so it reads as THE way out of a scan.
+class _HudButton extends StatelessWidget {
+  const _HudButton({
+    required this.label,
+    required this.icon,
+    required this.onPressed,
+    this.prominent = false,
+  });
+
+  final String label;
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final bool prominent;
+
+  @override
+  Widget build(BuildContext context) {
+    return FilledButton.icon(
+      onPressed: onPressed,
+      icon: Icon(icon, size: 20),
+      label: Text(label),
+      style: FilledButton.styleFrom(
+        backgroundColor:
+            prominent ? _hudGreen : Colors.white.withValues(alpha: 0.16),
+        foregroundColor: prominent ? Colors.black : Colors.white,
+        disabledBackgroundColor: Colors.white.withValues(alpha: 0.10),
+        disabledForegroundColor:
+            prominent ? Colors.black38 : Colors.white38,
+        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+        textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+}
+
+/// A circular fixed-dark icon button for the top chrome — theme-independent
+/// so it stays readable over the camera whether the app theme is light or
+/// dark.
+class _HudIconButton extends StatelessWidget {
+  const _HudIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        backgroundColor: Colors.black.withValues(alpha: 0.55),
+        foregroundColor: Colors.white,
+        disabledForegroundColor: Colors.white38,
+      ),
+      icon: Icon(icon),
+    );
+  }
+}
+
+/// The top status chip: icon + text on a fixed dark pill, with a coloured
+/// outline as a SECONDARY cue only — never the sole signal.
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.kind});
+
+  final CaptureStatusKind kind;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, icon, color) = _visuals(kind);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color.withValues(alpha: 0.9)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: color, size: 16),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  static (String, IconData, Color) _visuals(CaptureStatusKind kind) =>
+      switch (kind) {
+        CaptureStatusKind.starting => ('Starting', Icons.radar, _hudAmber),
+        CaptureStatusKind.recording => (
+            'Recording',
+            Icons.radio_button_checked,
+            _hudGreen,
+          ),
+        CaptureStatusKind.limitedTracking => (
+            'Limited tracking',
+            Icons.location_searching,
+            _hudAmber,
+          ),
+        CaptureStatusKind.waitingForDepth => (
+            'Waiting for depth',
+            Icons.layers,
+            _hudAmber,
+          ),
+        CaptureStatusKind.paused => (
+            'Paused',
+            Icons.pause_circle_outline,
+            Colors.white,
+          ),
+        CaptureStatusKind.finishing => (
+            'Finishing',
+            Icons.hourglass_top,
+            _hudAmber,
+          ),
+        CaptureStatusKind.error => ('Error', Icons.error_outline, _hudRed),
+      };
+}
+
+/// The collapsible technical section: applied config, the RAW native status
+/// line, acquisition counters + the throughput line, loop-closure seam. Off
+/// by default behind the info toggle — honest diagnostics without stacking
+/// them on screen all the time.
+class _DetailsPanel extends StatelessWidget {
+  const _DetailsPanel({
+    required this.mode,
+    required this.record,
+    this.appliedConfig,
+    this.rawStatus,
+    this.counters,
+    this.loopDrift,
+  });
+
+  final CaptureMode mode;
+  final bool record;
+
+  /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
+  final String? appliedConfig;
+
+  /// The raw native status string, verbatim.
+  final String? rawStatus;
+
+  /// Live acquisition counters (acquired · integrated · dropped · failed)
+  /// plus the throughput line.
+  final String? counters;
+
+  /// Loop-closure seam offset (metres) once the walk returned to start.
+  final double? loopDrift;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: Container(
+        padding: const EdgeInsets.all(Insets.s),
+        decoration: BoxDecoration(
+          color: _hudPanel,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _detailLine('Mode', mode == CaptureMode.object ? 'Object' : 'Room'),
+            if (record) _detailLine('Frames', 'recording for diagnostics'),
+            if (appliedConfig != null)
+              _detailLine('Config', appliedConfig!, color: _hudBlue),
+            if (rawStatus != null)
+              _detailLine('Native', rawStatus!, color: _hudAmber),
+            if (counters != null) _detailLine('Counters', counters!),
+            if (loopDrift != null)
+              _detailLine(
+                'Loop closed',
+                'seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
+                color: _hudGreen,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static Widget _detailLine(String label, String value, {Color? color}) {
+    final valueStyle = TextStyle(
+      color: color ?? Colors.white38,
+      fontSize: 11,
+      height: 1.35,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: '$label  ',
+              style: valueStyle.copyWith(
+                color: Colors.white60,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.3,
+              ),
+            ),
+            TextSpan(text: value, style: valueStyle),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Error recovery: what failed, then Retry (a fresh start generation) or
+/// Close. Fixed-dark so it stays readable over the camera in any theme.
+class _ErrorPanel extends StatelessWidget {
+  const _ErrorPanel({
+    required this.onRetry,
+    required this.onClose,
+    this.detail,
+  });
+
+  final String? detail;
+  final VoidCallback onRetry;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Insets.m),
+      decoration: BoxDecoration(
+        color: _hudPanel,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, color: _hudRed),
+              SizedBox(width: Insets.s),
+              Text(
+                'Capture failed',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Insets.s),
+          Text(
+            detail ?? 'The capture session ended unexpectedly.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 13,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: Insets.m),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Retry'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: _hudGreen,
+                    foregroundColor: Colors.black,
+                  ),
+                ),
+              ),
+              const SizedBox(width: Insets.s),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: onClose,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: Colors.white38),
+                  ),
+                  child: const Text('Close'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A fixed dark translucent gradient over the camera. Deliberately NOT
+/// theme-derived: the camera feed can be any brightness, and the HUD text
+/// must stay readable whether the app is light- or dark-themed.
+class _Scrim extends StatelessWidget {
+  const _Scrim({required this.fromTop, required this.height});
+
+  /// True: dark at the top edge fading down. False: dark at the bottom edge
+  /// fading up.
+  final bool fromTop;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: SizedBox(
+        width: double.infinity,
+        height: height,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: fromTop ? Alignment.topCenter : Alignment.bottomCenter,
+              end: fromTop ? Alignment.bottomCenter : Alignment.topCenter,
+              colors: [
+                Colors.black.withValues(alpha: fromTop ? 0.60 : 0.00),
+                Colors.black.withValues(alpha: fromTop ? 0.00 : 0.72),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -429,7 +1338,7 @@ class _ModeChooser extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Card(
-      color: const Color(0xF00A0C10),
+      color: _hudPanel,
       child: Padding(
         padding: const EdgeInsets.all(Insets.l),
         child: Column(
@@ -476,12 +1385,15 @@ class _ModeChooser extends StatelessWidget {
               onChanged: onRecord,
               dense: true,
               contentPadding: EdgeInsets.zero,
-              title: const Text('Record frames for diagnostics',
-                  style: TextStyle(color: Colors.white70, fontSize: 13)),
+              title: const Text(
+                'Record frames for diagnostics',
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
               subtitle: const Text(
-                  'Opt-in. Saves the exact frames the fusion integrates, so a '
-                  'bad scan can be replayed and analyzed offline.',
-                  style: TextStyle(color: Colors.white38, fontSize: 11)),
+                'Opt-in. Saves the exact frames the fusion integrates, so a '
+                'bad scan can be replayed and analyzed offline.',
+                style: TextStyle(color: Colors.white38, fontSize: 11),
+              ),
             ),
             const SizedBox(height: Insets.m),
             FilledButton.icon(
@@ -492,123 +1404,6 @@ class _ModeChooser extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-class _CoverageChip extends StatelessWidget {
-  const _CoverageChip({required this.coverage, required this.verts});
-  final double coverage;
-  final int verts;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.55),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 18,
-            height: 18,
-            child: CircularProgressIndicator(
-              value: coverage.clamp(0, 1),
-              strokeWidth: 2.5,
-              backgroundColor: Colors.white24,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Text('${(coverage * 100).round()}%  ·  ${_fmt(verts)} pts',
-              style: const TextStyle(fontSize: 13, color: Colors.white)),
-        ],
-      ),
-    );
-  }
-
-  static String _fmt(int n) =>
-      n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
-}
-
-class _CaptureButton extends StatelessWidget {
-  const _CaptureButton({
-    required this.scanning,
-    required this.onFinish,
-    this.status,
-    this.appliedConfig,
-    this.counters,
-    this.loopDrift,
-  });
-  final bool scanning;
-  final VoidCallback onFinish;
-
-  /// Native capture state (AR session / tracking / depth), from the plugin.
-  /// Shown so the camera area is never a black box — if depth or tracking
-  /// stalls, this says why.
-  final String? status;
-
-  /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
-  final String? appliedConfig;
-
-  /// Live acquisition counters (acquired · integrated · dropped · failed).
-  final String? counters;
-
-  /// Loop-closure seam offset (metres) once the walk returned to start.
-  final double? loopDrift;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (appliedConfig != null) ...[
-          Text(appliedConfig!,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Color(0xFF4CC2FF), fontSize: 12)),
-          const SizedBox(height: Insets.xs),
-        ],
-        if (status != null) ...[
-          Text(status!,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Color(0xFFFFB454), fontSize: 12)),
-          const SizedBox(height: Insets.xs),
-        ],
-        if (counters != null) ...[
-          Text(counters!,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white38, fontSize: 11)),
-          const SizedBox(height: Insets.xs),
-        ],
-        if (loopDrift != null) ...[
-          Text(
-            'Loop closed · seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: Color(0xFF33CC88), fontSize: 12),
-          ),
-          const SizedBox(height: Insets.xs),
-        ],
-        Text(
-          scanning ? 'Move slowly to cover every surface' : 'Starting…',
-          style: const TextStyle(color: Colors.white70, fontSize: 13),
-        ),
-        const SizedBox(height: Insets.s),
-        GestureDetector(
-          onTap: scanning ? onFinish : null,
-          child: Container(
-            width: 74,
-            height: 74,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.white,
-              border: Border.all(color: const Color(0xFF4CC2FF), width: 4),
-            ),
-            child: const Icon(Icons.check, size: 34, color: Colors.black),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -693,12 +1488,15 @@ class _ArSurfaceState extends State<_ArSurface> {
     final controller = _controller;
     if (controller == null || !_created) {
       return Container(
-          color: const Color(0xFF0A0C10),
-          child: const Center(
-              child: SizedBox(
-                  width: 26,
-                  height: 26,
-                  child: CircularProgressIndicator(strokeWidth: 2))));
+        color: const Color(0xFF0A0C10),
+        child: const Center(
+          child: SizedBox(
+            width: 26,
+            height: 26,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
     }
     return AndroidViewSurface(
       controller: controller,
@@ -720,9 +1518,11 @@ class _ArSurfacePlaceholder extends StatelessWidget {
           children: [
             Icon(Icons.camera_rear, color: Colors.white24, size: 48),
             SizedBox(height: 12),
-            Text('AR depth view\n(native plugin surface)',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white24, height: 1.4)),
+            Text(
+              'AR depth view\n(native plugin surface)',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white24, height: 1.4),
+            ),
           ],
         ),
       ),

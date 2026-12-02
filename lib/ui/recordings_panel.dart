@@ -62,6 +62,16 @@ class _RecordingEntry {
 
 typedef _BaselineKey = ({String recordingPath, String appliedRecipe});
 
+/// Success hue readable on both themes: the vivid green the dark look was
+/// designed with on dark surfaces, and a darkened same-hue shade (≈4:1 on
+/// light surfaces) for daylight. Warnings and errors use the theme's
+/// [ColorScheme.secondary] / [ColorScheme.error], which each theme already
+/// picks for contrast on its own surfaces.
+Color _successColor(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.light
+        ? const Color(0xFF1E8A5A)
+        : const Color(0xFF33CC88);
+
 class _RecordingsPanelState extends State<RecordingsPanel> {
   List<_RecordingEntry>? _entries;
   String? _error;
@@ -170,26 +180,35 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: Insets.xs),
-        const Text(
+        Text(
           'PRIVACY: an opt-in recording persistently stores full-colour camera '
           'frames, depth, confidence, device poses, and session metadata in '
           'this app\'s private storage. It never leaves the device unless you '
           'share it. Deleting a scan deletes its linked recording.',
-          style: TextStyle(color: Colors.white38, fontSize: 12),
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 12,
+          ),
         ),
         const SizedBox(height: Insets.m),
         if (_error != null)
           Text(
             'Could not list recordings: $_error',
-            style: const TextStyle(color: Color(0xFFFF6B6B), fontSize: 13),
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.error,
+              fontSize: 13,
+            ),
           )
         else if (entries == null)
           const Center(child: CircularProgressIndicator())
         else if (entries.isEmpty)
-          const Text(
+          Text(
             'No recordings yet — enable "Record frames" on the '
             'capture start panel.',
-            style: TextStyle(color: Colors.white38, fontSize: 13),
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontSize: 13,
+            ),
           )
         else
           for (final e in entries) _recordingCard(e),
@@ -214,8 +233,8 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
                       : Icons.warning_amber_outlined,
                   size: 18,
                   color: e.healthy
-                      ? const Color(0xFF33CC88)
-                      : const Color(0xFFFFB454),
+                      ? _successColor(context)
+                      : Theme.of(context).colorScheme.secondary,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -230,7 +249,10 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
                 Text(
                   '${(e.bytes / (1024 * 1024)).toStringAsFixed(1)} MB · '
                   '${e.frames} frames${e.healthy ? '' : ' · INCOMPLETE'}',
-                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
                 ),
               ],
             ),
@@ -287,7 +309,10 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
                     : 'Exact replay unavailable: the .meta.json sidecar is '
                         'missing, unreadable, or does not mark this recording '
                         'complete.',
-                style: const TextStyle(color: Colors.white54, fontSize: 12),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 12,
+                ),
               ),
             ],
           ],
@@ -347,13 +372,19 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
                 Text(text, style: const TextStyle(fontSize: 13)),
                 if (previous != null) ...[
                   const SizedBox(height: Insets.m),
-                  const Text(
+                  Text(
                     'Baseline was:',
-                    style: TextStyle(fontSize: 12, color: Colors.white38),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                   Text(
                     previous,
-                    style: const TextStyle(fontSize: 12, color: Colors.white54),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ],
               ],

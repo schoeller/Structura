@@ -15,7 +15,11 @@ class StructuraApp extends StatelessWidget {
     return MaterialApp(
       title: 'Structura',
       debugShowCheckedModeBanner: false,
-      theme: structuraTheme,
+      // Follow the OS setting; the light theme is the default, the original
+      // dark theme takes over when the system asks for dark.
+      theme: lightTheme,
+      darkTheme: structuraTheme,
+      themeMode: ThemeMode.system,
       home: const HomeScreen(),
     );
   }

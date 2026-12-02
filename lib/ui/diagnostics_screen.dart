@@ -50,15 +50,18 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                   ?.copyWith(fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: Insets.xs),
-            const Text(
+            Text(
               'The self-test fuses a synthetic ASYMMETRIC box (0.42 × 0.17 × '
               '0.29 m, off-centre) through the real TSDF pipeline — no camera '
               'involved — from poses with yaw, pitch and roll, and reports each '
               'stage’s error against ground truth. It runs for a few seconds.',
-              style: TextStyle(color: Colors.white60, fontSize: 13),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontSize: 13,
+              ),
             ),
             const SizedBox(height: Insets.s),
-            const Text(
+            Text(
               'What a PASS means — and what it does not: a pass proves the '
               'pipeline maths is correct on IDEAL synthetic input. It does NOT '
               'prove that real ARCore depth or tracking is good on your scene, '
@@ -66,7 +69,10 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
               'is at fault. Evaluate real input with a frame recording '
               '(opt-in on the capture screen) replayed through the production '
               'pipeline, and a known-size target.',
-              style: TextStyle(color: Color(0xFFFFB454), fontSize: 13),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.secondary,
+                fontSize: 13,
+              ),
             ),
             const SizedBox(height: Insets.l),
             if (o?.device case final DeviceDiagnostics d) ...[
@@ -89,17 +95,25 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             ),
             const SizedBox(height: Insets.l),
             if (_running)
-              const Text(
+              Text(
                 'Integrating 8 synthetic orbit frames at 5 mm voxels…',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white38, fontSize: 13),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 13,
+                ),
               ),
             if (o != null && !o.ran)
               _ErrorCard(error: o.error ?? 'Unknown error'),
             if (o?.ran ?? false)
               _ReportView(report: o!.report!, durationMs: o.durationMs),
             const SizedBox(height: Insets.l),
-            const Divider(color: Colors.white12),
+            Divider(
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: 0.12),
+            ),
             const SizedBox(height: Insets.s),
             const RecordingsPanel(),
           ],
@@ -108,6 +122,16 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     );
   }
 }
+
+/// Success hue readable on both themes: the vivid green the dark look was
+/// designed with on dark surfaces, and a darkened same-hue shade (≈4:1 on
+/// light surfaces) for daylight. Warnings and errors use the theme's
+/// [ColorScheme.secondary] / [ColorScheme.error], which each theme already
+/// picks for contrast on its own surfaces.
+Color _successColor(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.light
+        ? const Color(0xFF1E8A5A)
+        : const Color(0xFF33CC88);
 
 /// Capability checks from the platform — read these first. A red stage below
 /// means the fusion code; a red capability row means the device.
@@ -128,14 +152,16 @@ class _DeviceChecksCard extends StatelessWidget {
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: Insets.s),
-            _checkRow('Model', d.model, null),
-            _checkRow('OS', d.android, null),
+            _checkRow(context, 'Model', d.model, null),
+            _checkRow(context, 'OS', d.android, null),
             _checkRow(
+              context,
               'ARCore',
               d.arcoreSupported ? 'supported' : 'not supported',
               d.arcoreSupported,
             ),
             _checkRow(
+              context,
               'Depth API',
               d.depthModeSupported
                   ? 'available'
@@ -148,7 +174,12 @@ class _DeviceChecksCard extends StatelessWidget {
     );
   }
 
-  Widget _checkRow(String label, String value, bool? ok) {
+  Widget _checkRow(
+    BuildContext context,
+    String label,
+    String value,
+    bool? ok,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
@@ -157,7 +188,10 @@ class _DeviceChecksCard extends StatelessWidget {
             width: 92,
             child: Text(
               label,
-              style: const TextStyle(color: Colors.white60, fontSize: 13),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontSize: 13,
+              ),
             ),
           ),
           Expanded(
@@ -166,7 +200,7 @@ class _DeviceChecksCard extends StatelessWidget {
           if (ok != null)
             Icon(
               ok ? Icons.check_circle : Icons.error_outline,
-              color: ok ? const Color(0xFF33CC88) : const Color(0xFFFFB454),
+              color: ok ? _successColor(context) : Theme.of(context).colorScheme.secondary,
               size: 18,
             ),
         ],
@@ -186,12 +220,18 @@ class _ErrorCard extends StatelessWidget {
         padding: const EdgeInsets.all(Insets.m),
         child: Row(
           children: [
-            const Icon(Icons.report_outlined, color: Color(0xFFFFB454)),
+            Icon(
+              Icons.report_outlined,
+              color: Theme.of(context).colorScheme.secondary,
+            ),
             const SizedBox(width: Insets.m),
             Expanded(
               child: Text(
                 'Self-test could not run: $error',
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 13,
+                ),
               ),
             ),
           ],
@@ -210,6 +250,8 @@ class _ReportView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final success = _successColor(context);
+    final warning = Theme.of(context).colorScheme.secondary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -222,9 +264,7 @@ class _ReportView extends StatelessWidget {
                   report.passed
                       ? Icons.verified_outlined
                       : Icons.warning_amber_outlined,
-                  color: report.passed
-                      ? const Color(0xFF33CC88)
-                      : const Color(0xFFFFB454),
+                  color: report.passed ? success : warning,
                   size: 34,
                 ),
                 const SizedBox(width: Insets.m),
@@ -237,9 +277,7 @@ class _ReportView extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,
-                          color: report.passed
-                              ? const Color(0xFF33CC88)
-                              : const Color(0xFFFFB454),
+                          color: report.passed ? success : warning,
                         ),
                       ),
                       const SizedBox(height: 2),
@@ -247,8 +285,8 @@ class _ReportView extends StatelessWidget {
                         '${report.vertices} verts / ${report.triangles} tris · '
                         '${report.voxelMm.toStringAsFixed(0)} mm voxels · '
                         '${(durationMs / 1000).toStringAsFixed(1)} s',
-                        style: const TextStyle(
-                          color: Colors.white60,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
                           fontSize: 13,
                         ),
                       ),
@@ -260,18 +298,20 @@ class _ReportView extends StatelessWidget {
           ),
         ),
         const SizedBox(height: Insets.s),
-        ...report.stages.map(_stageCard),
+        ...report.stages.map((s) => _stageCard(context, s)),
       ],
     );
   }
 
-  Widget _stageCard(SelfTestStage s) {
+  Widget _stageCard(BuildContext context, SelfTestStage s) {
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4),
       child: ListTile(
         leading: Icon(
           s.pass ? Icons.check_circle_outline : Icons.cancel_outlined,
-          color: s.pass ? const Color(0xFF33CC88) : const Color(0xFFFF6B6B),
+          color: s.pass
+              ? _successColor(context)
+              : Theme.of(context).colorScheme.error,
         ),
         title: Text(
           s.name,
@@ -279,13 +319,18 @@ class _ReportView extends StatelessWidget {
         ),
         subtitle: Text(
           s.detail,
-          style: const TextStyle(color: Colors.white54, fontSize: 12),
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 12,
+          ),
         ),
         trailing: Text(
           'rms ${_fmtMm(s.rmsMm)} mm\nmax ${_fmtMm(s.maxMm)} mm',
           textAlign: TextAlign.right,
           style: TextStyle(
-            color: s.pass ? Colors.white60 : const Color(0xFFFF6B6B),
+            color: s.pass
+                ? Theme.of(context).colorScheme.onSurfaceVariant
+                : Theme.of(context).colorScheme.error,
             fontSize: 12,
           ),
         ),

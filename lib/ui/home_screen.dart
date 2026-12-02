@@ -1,12 +1,13 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
+import '../capture/capture_preset.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'capture_screen.dart';
+import 'capture_setup_sheet.dart';
 import 'diagnostics_screen.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
@@ -49,29 +50,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (mounted) setState(() => _geotag = on);
   }
 
-  /// Toggle geotagging. Enabling asks for location permission right away —
-  /// a scan-time prompt would be too late to be useful.
+  /// Toggle geotagging through the shared permission-aware flip (also used by
+  /// the capture setup sheet) — two entry points, one behaviour. Enabling
+  /// asks for location permission right away: a scan-time prompt would be too
+  /// late to be useful.
   Future<void> _toggleGeotag() async {
-    final enabled = !(await ScanStore.geotagEnabled());
-    if (enabled) {
-      final loc = await Permission.locationWhenInUse.request();
-      if (!loc.isGranted) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-              content:
-                  Text('Location permission denied — geotagging stays off.')));
-        }
-        return;
+    final result = await toggleGeotagSetting();
+    if (!mounted) return;
+    setState(() {
+      switch (result) {
+        case GeotagToggleResult.enabled:
+          _geotag = true;
+        case GeotagToggleResult.disabled:
+          _geotag = false;
+        case GeotagToggleResult.permissionDenied:
+          break; // stays off, honestly
       }
-    }
-    await ScanStore.setGeotagEnabled(enabled);
-    if (mounted) {
-      setState(() => _geotag = enabled);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(enabled
-              ? 'Geotagging on — new scans store GPS position.'
-              : 'Geotagging off.')));
-    }
+    });
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(geotagToggleMessage(result))));
   }
 
   @override
@@ -117,13 +114,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               const SizedBox(height: Insets.l),
               Row(
                 children: [
-                  Text('Structura',
-                      style: Theme.of(context)
-                          .textTheme
-                          .headlineMedium
-                          ?.copyWith(
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.5)),
+                  Text(
+                    'Structura',
+                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.5,
+                        ),
+                  ),
                   const Spacer(),
                   // Opt-in GPS geotagging for outdoor scans.
                   IconButton(
@@ -132,10 +129,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ? 'Geotagging on — tap to turn off'
                         : 'Geotagging off — tap to turn on',
                     icon: Icon(
-                      _geotag
-                          ? Icons.location_on
-                          : Icons.location_off_outlined,
-                      color: _geotag ? const Color(0xFF4CC2FF) : Colors.white38,
+                      _geotag ? Icons.location_on : Icons.location_off_outlined,
+                      color: _geotag
+                          ? Theme.of(context).colorScheme.primary
+                          : Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                   // Diagnostics: device checks + staged fusion self-test.
@@ -146,9 +143,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ),
                     ),
                     tooltip: 'Diagnostics & self-test',
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.monitor_heart_outlined,
-                      color: Colors.white38,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -156,10 +153,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               const SizedBox(height: Insets.xs),
               Text(
                 'Scan structures with your phone. View in 3D, clean, and export.',
-                style: Theme.of(context)
-                    .textTheme
-                    .bodyLarge
-                    ?.copyWith(color: Colors.white70),
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
               ),
               const SizedBox(height: Insets.l),
               Expanded(
@@ -170,7 +166,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             _DeviceCard(
-                                support: s, onInstallArCore: _installArCore),
+                              support: s,
+                              onInstallArCore: _installArCore,
+                            ),
                             ..._buildRecentScans(),
                           ],
                         ),
@@ -188,7 +186,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 const SizedBox(height: Insets.s),
                 Text(
                   s?.reason ?? 'This device can’t do depth capture.',
-                  style: const TextStyle(color: Colors.white54, fontSize: 13),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 13,
+                  ),
                 ),
                 const SizedBox(height: Insets.s),
                 // With no depth sensor (simulator / non-Pro / desktop), you can
@@ -218,11 +219,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (recent == null || recent.isEmpty) return const [];
     return [
       const SizedBox(height: Insets.m),
-      Text('Recent scans',
-          style: Theme.of(context)
-              .textTheme
-              .titleMedium
-              ?.copyWith(fontWeight: FontWeight.w600)),
+      Text(
+        'Recent scans',
+        style: Theme.of(context)
+            .textTheme
+            .titleMedium
+            ?.copyWith(fontWeight: FontWeight.w600),
+      ),
       const SizedBox(height: Insets.s),
       GridView.builder(
         shrinkWrap: true,
@@ -255,7 +258,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not open scan: $e')));
+          SnackBar(content: Text('Could not open scan: $e')),
+        );
       }
     }
   }
@@ -274,11 +278,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.of(context).pop(controller.text),
-              child: const Text('Rename')),
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: const Text('Rename'),
+          ),
         ],
       ),
     );
@@ -298,13 +304,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             'this device. This cannot be undone.'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFFB3564C)),
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Delete')),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFB3564C),
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Delete'),
+          ),
         ],
       ),
     );
@@ -313,19 +322,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _loadRecent();
   }
 
-  void _startCapture() {
+  /// Opens the pre-capture setup sheet (mode, capability, geotag, recording),
+  /// then starts a real capture with the chosen preset. A dismissed sheet pops
+  /// null — no capture starts at all.
+  Future<void> _startCapture() async {
     CaptureChannel.instance.simulate = false;
-    Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => const CaptureScreen()))
-        .then((_) => _loadRecent()); // new auto-saved scan appears
+    final CapturePreset? preset = await CaptureSetupSheet.show(context);
+    if (!mounted || preset == null) return;
+    await Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => CaptureScreen(preset: preset)));
+    _loadRecent(); // new auto-saved scan appears
   }
 
-  void _startSimulatedCapture() {
+  /// Same setup sheet, then the simulated (sensorless) capture path — honestly
+  /// labelled, demonstrable on devices without a depth sensor.
+  Future<void> _startSimulatedCapture() async {
     CaptureChannel.instance.simulate = true;
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const CaptureScreen()),
-    );
+    final CapturePreset? preset = await CaptureSetupSheet.show(context);
+    if (!mounted || preset == null) return;
+    await Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => CaptureScreen(preset: preset)));
   }
+}
+
+/// One action on a scan card. ONE list ([_ScanTile._cardActions]) feeds BOTH
+/// the long-press sheet and the visible overflow menu, so the two entry
+/// points can never drift apart.
+class _ScanCardAction {
+  const _ScanCardAction(this.label, this.icon, this.onTap);
+
+  final String label;
+  final IconData icon;
+  final VoidCallback onTap;
 }
 
 /// One recent scan in the home grid: thumbnail, name, date + counts, geo mark.
@@ -342,17 +370,27 @@ class _ScanTile extends StatelessWidget {
   final VoidCallback onRename;
   final VoidCallback onDelete;
 
+  /// The single source of truth for card actions.
+  List<_ScanCardAction> get _cardActions => [
+        _ScanCardAction('Open', Icons.open_in_new, onOpen),
+        _ScanCardAction('Rename', Icons.edit, onRename),
+        _ScanCardAction('Delete', Icons.delete_outline, onDelete),
+      ];
+
   @override
   Widget build(BuildContext context) {
     final thumb = summary.thumbPath != null
-        ? Image.file(File(summary.thumbPath!),
-            fit: BoxFit.cover, errorBuilder: (_, __, ___) => _placeholder())
-        : _placeholder();
+        ? Image.file(
+            File(summary.thumbPath!),
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => _placeholder(context),
+          )
+        : _placeholder(context);
     return Card(
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onOpen,
-        onLongPress: () => _actions(context),
+        onLongPress: () => _showActionSheet(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -362,11 +400,24 @@ class _ScanTile extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(summary.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 14, fontWeight: FontWeight.w600)),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          summary.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      // Visible affordance for the same actions long-press
+                      // offers — discoverable without knowing the gesture.
+                      _overflowMenu(context),
+                    ],
+                  ),
                   const SizedBox(height: 2),
                   Text(
                     '${summary.pointCount == 0 ? '${summary.triangleCount} tris' : '${_k(summary.pointCount)} pts'}'
@@ -374,8 +425,10 @@ class _ScanTile extends StatelessWidget {
                     '${summary.hasGeo ? ' · 📍' : ''}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style:
-                        const TextStyle(color: Colors.white54, fontSize: 11),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 11,
+                    ),
                   ),
                 ],
               ),
@@ -386,47 +439,68 @@ class _ScanTile extends StatelessWidget {
     );
   }
 
+  /// The overflow menu, built from the SAME action list as the long-press
+  /// sheet. Themed via the color scheme so it is visible on light and dark.
+  Widget _overflowMenu(BuildContext context) {
+    final actions = _cardActions;
+    return PopupMenuButton<_ScanCardAction>(
+      tooltip: 'Scan actions',
+      icon: Icon(
+        Icons.more_vert,
+        size: 20,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+      itemBuilder: (context) => [
+        for (final action in actions)
+          PopupMenuItem(
+            value: action,
+            child: Row(
+              children: [
+                Icon(action.icon, size: 20),
+                const SizedBox(width: 12),
+                Text(action.label),
+              ],
+            ),
+          ),
+      ],
+      onSelected: (action) => action.onTap(),
+    );
+  }
+
   static String _k(int n) =>
       n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
 
-  Widget _placeholder() => Container(
-        color: const Color(0xFF14171F),
-        child: const Center(
-            child: Icon(Icons.view_in_ar_outlined,
-                color: Colors.white24, size: 34)),
+  Widget _placeholder(BuildContext context) => Container(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        child: Center(
+          child: Icon(
+            Icons.view_in_ar_outlined,
+            color: Theme.of(context)
+                .colorScheme
+                .onSurfaceVariant
+                .withValues(alpha: 0.4),
+            size: 34,
+          ),
+        ),
       );
 
-  Future<void> _actions(BuildContext context) async {
-    showModalBottomSheet(
+  /// Long-press actions sheet, built from the SAME list as the overflow menu.
+  Future<void> _showActionSheet(BuildContext context) async {
+    await showModalBottomSheet(
       context: context,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: const Icon(Icons.open_in_new),
-              title: const Text('Open'),
-              onTap: () {
-                Navigator.of(context).pop();
-                onOpen();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.edit),
-              title: const Text('Rename'),
-              onTap: () {
-                Navigator.of(context).pop();
-                onRename();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('Delete'),
-              onTap: () {
-                Navigator.of(context).pop();
-                onDelete();
-              },
-            ),
+            for (final action in _cardActions)
+              ListTile(
+                leading: Icon(action.icon),
+                title: Text(action.label),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  action.onTap();
+                },
+              ),
           ],
         ),
       ),
@@ -445,25 +519,28 @@ class _DeviceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final q = support?.quality ?? CaptureQuality.unknown;
     final ok = support?.supported ?? false;
+    final colors = Theme.of(context).colorScheme;
     final (icon, tint, title, sub) = switch (q) {
       CaptureQuality.lidar => (
           Icons.sensors,
-          const Color(0xFF4CC2FF),
+          colors.primary,
           'LiDAR ready',
           'Dedicated depth sensor — cleanest scans.'
         ),
       CaptureQuality.depthFromMotion => (
           Icons.motion_photos_on,
-          const Color(0xFFFFB454),
+          colors.secondary,
           'Depth (motion)',
           'No ToF sensor — works, but noisier. Move slowly for best results.'
         ),
       CaptureQuality.unknown => (
           Icons.help_outline,
-          Colors.white38,
+          colors.onSurfaceVariant,
           ok ? 'Depth capture' : 'No depth capture',
           // The real diagnosis from the platform plugin, not a generic guess.
-          ok ? 'Ready to scan.' : support?.reason ?? 'This device lacks a supported depth API.'
+          ok
+              ? 'Ready to scan.'
+              : support?.reason ?? 'This device lacks a supported depth API.'
         ),
     };
     return Card(
@@ -477,13 +554,21 @@ class _DeviceCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title,
-                      style: const TextStyle(
-                          fontSize: 16, fontWeight: FontWeight.w600)),
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   const SizedBox(height: 2),
-                  Text(sub,
-                      style:
-                          const TextStyle(color: Colors.white60, fontSize: 13)),
+                  Text(
+                    sub,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 13,
+                    ),
+                  ),
                   // A blocker the user can fix right here: missing/outdated ARCore.
                   if (!ok &&
                       (support?.canInstall ?? false) &&
