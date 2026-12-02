@@ -91,7 +91,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
       "replayRecording" -> replayRecording(
-          call.argument<String>("path") ?: "", result)
+          call.argument<String>("path") ?: "", call, result)
       else -> result.notImplemented()
     }
   }
@@ -193,46 +193,83 @@ class StructuraCapturePlugin(private val activity: Activity) :
   }
 
   /**
-   * Deterministic replay of an opt-in STR1 recording through the PRODUCTION
-   * fusion, extractors, packers and encoders. Reply shape matches `finish`
-   * (mesh/pointCloud blobs + diagnostics), plus a `replay` report.
+   * Deterministic replay of an opt-in STR1 recording through the SHARED
+   * production fusion ([FusionReplay] → the same integration + finalization
+   * as live capture). Optional ablation overrides are applied to the grid AND
+   * every packet; the reply carries the recording settings (provenance), the
+   * applied recipe (overrides), per-frame outcomes, and mesh/cloud SHA-256
+   * digests.
    */
-  private fun replayRecording(path: String, result: MethodChannel.Result) {
+  private fun replayRecording(path: String, call: MethodCall, result: MethodChannel.Result) {
     if (path.isBlank()) {
       result.error("replay-failed", "No recording path given.", null)
       return
     }
+    val overrides = ReplayOverrides(
+        integrationMode = (call.argument<String>("integrationMode"))?.let { mode ->
+          try {
+            IntegrationMode.valueOf(mode)
+          } catch (e: IllegalArgumentException) {
+            result.error("replay-failed", "unknown integrationMode: $mode", null)
+            return
+          }
+        },
+        voxelSizeMeters = (call.argument<Any>("voxelSize") as? Number)?.toFloat(),
+        minDepthMeters = (call.argument<Any>("minDepth") as? Number)?.toFloat(),
+        maxDepthMeters = (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
+        maxWeight = (call.argument<Any>("maxWeight") as? Number)?.toFloat(),
+        minConfidence = (call.argument<Any>("minConfidence") as? Number)?.toInt(),
+        incidenceEnabled = (call.argument<Any>("incidenceEnabled") as? Boolean),
+        minIncidenceCos = (call.argument<Any>("minIncidenceCos") as? Number)?.toFloat(),
+        edgePolicy = (call.argument<String>("edgePolicy"))?.let { policy ->
+          try {
+            DepthEdgePolicy.valueOf(policy)
+          } catch (e: IllegalArgumentException) {
+            result.error("replay-failed", "unknown edgePolicy: $policy", null)
+            return
+          }
+        },
+        edgeWeight = (call.argument<Any>("edgeWeight") as? Number)?.toFloat(),
+        depthStepPixels = (call.argument<Any>("depthStep") as? Number)?.toInt(),
+    )
     Thread {
       val reply: Map<String, Any> = try {
-        val data = RecordingReader.read(path)
-        val grid = TsdfGrid(data.settings)
-        var integrated = 0
-        var failed = 0
-        for (p in data.packets) {
-          try {
-            grid.integrate(p)
-            integrated++
-          } catch (_: Throwable) {
-            failed++
+        val source = RecordingReader.open(path, RecordingReader.ReadMode.STRICT)
+        val report: String
+        val mesh: ByteArray
+        val cloud: ByteArray
+        source.use { src ->
+          val outcome = FusionReplay.replaySequential(
+              generateSequence { src.next() }.takeWhile { it != null }.map { it!! },
+              src.settings,
+              overrides,
+              src.truncated,
+          ) { /* streamed packets own their buffers; nothing to return */ }
+          report = outcome.reportJson()
+          val fr = outcome.result
+          if (fr == null || outcome.failureCode != null) {
+            // The replay ran but produced no surface — a legitimate, reportable
+            // outcome for an ablation; return it as success with the report.
+            mainHandler.post { result.success(linkedMapOf(
+                "id" to ("replay-" + UUID.randomUUID().toString()),
+                "quality" to "depthFromMotion",
+                "gravityAligned" to true,
+                "mesh" to StmCodec.encodeStm1(FloatArray(0)),
+                "pointCloud" to StmCodec.encodeStc1(FloatArray(0)),
+                "replay" to report,
+            )) }
+            return@Thread
           }
+          mesh = StmCodec.encodeStm1(fr.mesh.positions, fr.mesh.normals, fr.mesh.indices, fr.mesh.colors)
+          cloud = StmCodec.encodeStc1(fr.cloudPositions, fr.cloudColors)
         }
-        val mesh = SurfaceExtractor.extract(grid)
-        val (positions, colors) = SurfaceExtractor.packSurfaceCloud(grid)
-        val report = JSONObject()
-            .put("frames", data.packets.size)
-            .put("integrated", integrated)
-            .put("failed", failed)
-            .put("voxels", grid.voxels.size)
-            .put("vertices", mesh.vertexCount)
-            .put("triangles", mesh.triangleCount)
-            .put("settings", JSONObject(data.settings.toJson()))
         mapOf(
             "id" to ("replay-" + UUID.randomUUID().toString()),
             "quality" to "depthFromMotion",
             "gravityAligned" to true,
-            "mesh" to StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
-            "pointCloud" to StmCodec.encodeStc1(positions, colors),
-            "replay" to report.toString(),
+            "mesh" to mesh,
+            "pointCloud" to cloud,
+            "replay" to report,
         )
       } catch (t: Throwable) {
         mainHandler.post {

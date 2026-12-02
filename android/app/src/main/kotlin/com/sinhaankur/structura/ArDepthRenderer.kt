@@ -197,21 +197,21 @@ class ArDepthRenderer(
           """{"closed":true,"driftMeters":${loopTracker.driftMeters},""" +
               """"pathMeters":${loopTracker.pathMeters}}"""
       } else null
-      // Real mesh from the TSDF field (Surface Nets) + the SURFACE-ONLY cloud.
-      // Extraction/packing failures are TYPED — the plugin turns them into a
+      // Real mesh + coherent surface cloud from ONE production finalization.
+      // Extraction failures are TYPED — the plugin turns them into a
       // PlatformException with a code the Dart side maps to a CaptureFailure.
-      plugin.fusion.extractMesh(object : ScanFusion.ExtractCallback {
-        override fun onReady(result: MeshResult) {
-          plugin.fusion.pack({ positions, colors ->
-            plugin.fusion.diagnostics { diag ->
-              finishReq.complete(
-                  StmCodec.encodeStm1(result.positions, result.normals, result.indices, result.colors),
-                  StmCodec.encodeStc1(positions, colors),
-                  planesJson,
-                  loopJson,
-                  diag)
-            }
-          }, { code, msg -> finishReq.fail(code, msg) })
+      plugin.fusion.finalize(object : ScanFusion.ExtractCallback {
+        override fun onReady(result: FusionResult) {
+          plugin.fusion.diagnostics { diag ->
+            finishReq.complete(
+                StmCodec.encodeStm1(
+                    result.mesh.positions, result.mesh.normals,
+                    result.mesh.indices, result.mesh.colors),
+                StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
+                planesJson,
+                loopJson,
+                diag)
+          }
         }
 
         override fun onFailed(code: String, message: String) {

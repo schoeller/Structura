@@ -449,18 +449,24 @@ object ScanFusionSelfTest {
                         "manifold=${manifoldOk}, χ=$euler, normals unit=$normalsOk"))
         }
 
-        // ── stage 6: pack() is SURFACE-ONLY + codec round-trip ───────────────
+        // ── stage 6: ONE coherent result + codec round-trip ──────────────────
         run {
-            val (positions, colors) = SurfaceExtractor.packSurfaceCloud(g)
+            // The production finalization: mesh AND cloud in one result — the
+            // cloud IS the mesh's vertices, never a second voxel-centre layer.
+            val coherent = SurfaceExtractor.extractAll(g)
+            val total = coherent.cloudCount
             var nearSurface = 0
-            var total = positions.size / 3
             for (i in 0 until total) {
                 val d = abs(
-                    boxDistance(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]))
+                    boxDistance(
+                        coherent.cloudPositions[i * 3],
+                        coherent.cloudPositions[i * 3 + 1],
+                        coherent.cloudPositions[i * 3 + 2]))
                 if (d <= vs * 1.5f) nearSurface++
             }
-            val surfaceOnlyOk = total > 0 && nearSurface == total && total < g.voxels.size
-            val blob = StmCodec.encodeStc1(positions, colors)
+            val coherentOk = coherent.cloudCount == mesh.vertexCount &&
+                total > 0 && nearSurface == total
+            val blob = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors)
             val bd = java.nio.ByteBuffer.wrap(blob).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             val magic = bd.int; val pCount = bd.int; val flags = bd.int
             // And the mesh blob parses losslessly.
@@ -476,19 +482,20 @@ object ScanFusionSelfTest {
             }
             meshOk = meshOk && maxE == 0.0 && (mflags and 0x1) != 0 && (mflags and 0x2) != 0
             stages.add(
-                Stage("pack-surface", if (surfaceOnlyOk) 0.0 else 1.0, maxE * 1000.0,
-                    surfaceOnlyOk && magic == 0x53544331 && pCount == total && (flags and 0x1) != 0 && meshOk,
-                    "$total surface points of ${g.voxels.size} voxels; " +
+                Stage("pack-surface", if (coherentOk) 0.0 else 1.0, maxE * 1000.0,
+                    coherentOk && magic == 0x53544331 && pCount == total && (flags and 0x1) != 0 && meshOk,
+                    "$total cloud points == ${mesh.vertexCount} mesh verts (one surface); " +
                         "STC1 ${blob.size} B; STM1 ${meshBlob.size} B lossless=$meshOk"))
         }
 
-        // ── stage 7: record → replay → byte-identical mesh blob ──────────────
+        // ── stage 7: record → replay through the SHARED path → same digests ──
         run {
             // Free the fusion grid BEFORE building the replay grid: two live
             // grids doubled the heap peak and OutOfMemoryError'd on-device.
-            // Everything stage 7 needs from the grid is captured here first.
             val replaySettings = g.settings
-            val direct = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
+            val coherent = SurfaceExtractor.extractAll(g)
+            val directMesh = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
+            val directCloud = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors)
             grid = null
             val tmp = java.io.File.createTempFile("structura-selftest", ".str1")
             try {
@@ -496,18 +503,21 @@ object ScanFusionSelfTest {
                     w.writeSettings(replaySettings)
                     for (f in frames) w.append(packetFrom(f, replaySettings))
                 }
-                val data = RecordingReader.read(tmp.absolutePath)
-                val g2 = TsdfGrid(data.settings)
-                for (p in data.packets) g2.integrate(p)
-                val mesh2 = SurfaceExtractor.extract(g2)
-                val replayed = StmCodec.encodeStm1(mesh2.positions, mesh2.normals, mesh2.indices, mesh2.colors)
-                val identical = replayed.contentEquals(direct) &&
-                    data.packets.size == frames.size
+                val outcome = RecordingReader.open(tmp.absolutePath).use { src ->
+                    FusionReplay.replaySequential(
+                        generateSequence { src.next() }.takeWhile { it != null }.map { it!! },
+                        src.settings,
+                        truncatedRecording = src.truncated)
+                }
+                val identical = outcome.result != null &&
+                    outcome.result.meshSha256() == sha256Hex(directMesh) &&
+                    outcome.result.cloudSha256() == sha256Hex(directCloud) &&
+                    outcome.frames == frames.size
                 stages.add(
                     Stage("replay-determinism",
                         if (identical) 0.0 else 1.0, if (identical) 0.0 else 1.0, identical,
-                        "${data.packets.size} frames → ${replayed.size} B, " +
-                            "byte-identical=${identical}"))
+                        "${outcome.frames} frames → mesh ${outcome.meshSha256?.take(12)}…, " +
+                            "cloud ${outcome.cloudSha256?.take(12)}…, byte-identical=$identical"))
             } finally {
                 tmp.delete()
             }

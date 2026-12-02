@@ -180,14 +180,17 @@ class SurfaceNetsTest {
     }
 
     @Test
-    fun packEmitsSurfaceVoxelsOnly() {
+    fun coherentCloudIsTheMeshSurfaceItself() {
+        // ONE coherent result: the cloud IS the mesh's vertex set (interpolated
+        // zero crossings) — never a second voxel-centre layer.
         val vs = 0.01f
         val half = 0.06f
         val grid = boxGrid(half, vs)
-        val (positions, colors) = SurfaceExtractor.packSurfaceCloud(grid)
-        val count = positions.size / 3
+        val fr = SurfaceExtractor.extractAll(grid)
+        val count = fr.cloudCount
         assertTrue("cloud non-empty", count > 0)
-        assertEquals("colours per point", count * 4, colors.size)
+        assertEquals("cloud == mesh vertices", fr.mesh.vertexCount, count)
+        assertEquals("colours per point", count * 4, fr.cloudColors.size)
 
         fun analyticSdf(x: Float, y: Float, z: Float): Float {
             val qx = abs(x) - half; val qy = abs(y) - half; val qz = abs(z) - half
@@ -196,32 +199,57 @@ class SurfaceNetsTest {
         }
         var nearSurface = 0
         for (i in 0 until count) {
-            val d = abs(analyticSdf(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]))
-            // A surface voxel shares a face with a sign-changing voxel, so its
-            // centre is within 0.5 (to the face) + 1.0 (crossing anywhere in
-            // the neighbour) = 1.5 voxels ALONG that axis — but near box
-            // edges/corners the EUCLIDEAN distance to the surface grows past
-            // that, so the honest bound is 2 voxels.
-            if (d <= vs * 2.0f) nearSurface++
+            val d = abs(analyticSdf(
+                fr.cloudPositions[i * 3], fr.cloudPositions[i * 3 + 1], fr.cloudPositions[i * 3 + 2]))
+            // dual vertices are interpolated zero crossings — on the surface
+            // to within the lattice resolution
+            if (d <= vs * 1.5f) nearSurface++
         }
-        assertEquals("every packed point is surface-adjacent", count, nearSurface)
-        assertTrue(
-            "surface-only cloud (${count}) is far smaller than the band (${grid.voxels.size})",
-            count < grid.voxels.size / 2,
-        )
+        assertEquals("every cloud point is a surface point", count, nearSurface)
     }
 
     @Test
-    fun packOutputIsByteDeterministicAcrossRuns() {
+    fun extractionIsSparseInThePresenceOfFarOutliers() {
+        // Work and memory must scale with OCCUPIED geometry, not the distance
+        // between outliers: a stray voxel 300 cells away must not make the
+        // extractor visit a range³ volume.
+        val vs = 0.01f
+        val half = 0.06f
+        val grid = boxGrid(half, vs)
+        val clean = SurfaceExtractor.extractAll(grid)
+        val occupied = grid.voxels.size
+
+        // one stray observed voxel far away
+        val stray = TsdfGrid.Voxel()
+        stray.sdf = -vs // free-space sample; alone it creates no sign change
+        stray.weight = 1f
+        grid.voxels[grid.keyFromIndices(300, -260, 210)] = stray
+
+        val withStray = SurfaceExtractor.extractAll(grid)
+        assertTrue(
+            "visited cells ${withStray.mesh.visitedCells} must scale with occupied " +
+                "geometry (~$occupied voxels), not the outlier distance",
+            withStray.mesh.visitedCells < occupied * 8 + 64,
+        )
+        // and the stray voxel alone produces NO geometry: byte-identical output
+        assertTrue(
+            clean.meshSha256() == withStray.meshSha256(),
+        )
+        assertTrue(clean.cloudSha256() == withStray.cloudSha256())
+    }
+
+    @Test
+    fun outputIsByteDeterministicAcrossRuns() {
         val grid1 = boxGrid()
         val grid2 = boxGrid()
-        val (p1, c1) = SurfaceExtractor.packSurfaceCloud(grid1)
-        val (p2, c2) = SurfaceExtractor.packSurfaceCloud(grid2)
-        assertTrue(p1.contentEquals(p2))
-        assertTrue(c1.contentEquals(c2))
+        val a = SurfaceExtractor.extractAll(grid1)
+        val b = SurfaceExtractor.extractAll(grid2)
+        assertTrue(a.meshSha256() == b.meshSha256())
+        assertTrue(a.cloudSha256() == b.cloudSha256())
         // and identical blobs through the production encoder
         assertTrue(
-            StmCodec.encodeStc1(p1, c1).contentEquals(StmCodec.encodeStc1(p2, c2)),
+            StmCodec.encodeStc1(a.cloudPositions, a.cloudColors)
+                .contentEquals(StmCodec.encodeStc1(b.cloudPositions, b.cloudColors)),
         )
     }
 }

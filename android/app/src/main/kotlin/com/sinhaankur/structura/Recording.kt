@@ -10,6 +10,8 @@ import java.io.IOException
 import java.io.PushbackInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * STM1/STC1 blob encoders — moved out of the Flutter plugin so the fusion
@@ -59,6 +61,26 @@ object StmCodec {
     }
 }
 
+/** CRC-32 (IEEE) stepped per byte — identical on JVM/ART, no provider variance. */
+fun crc32Byte(crc: Long, byte: Int): Long =
+    (crc ushr 8) xor CRC32_TABLE[((crc xor byte.toLong()) and 0xFF).toInt()]
+
+private val CRC32_TABLE: LongArray = run {
+    val t = LongArray(256)
+    for (n in 0 until 256) {
+        var c = n.toLong()
+        for (k in 0 until 8) c = if (c and 1L != 0L) 0xEDB88320L xor (c ushr 1) else c ushr 1
+        t[n] = c
+    }
+    t
+}
+
+fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
+    var crc = 0L
+    for (i in from until to) crc = crc32Byte(crc, bytes[i].toInt() and 0xFF)
+    return crc
+}
+
 // ── STR1 frame recording (opt-in, deterministic replay) ─────────────────────
 
 /**
@@ -68,43 +90,73 @@ object StmCodec {
  * packets the fusion worker integrates, captured at the same decision point),
  * so a session can be replayed through the production ScanFusion bit-for-bit.
  *
+ * PRIVACY: an STR1 recording persistently stores FULL-COLOR camera frames
+ * (YUV), depth, confidence, device poses, and session metadata. It is opt-in,
+ * lives in the app's private storage, is listed/deletable from Diagnostics,
+ * and is deleted with its linked scan.
+ *
  * Layout (little-endian):
  *   magic u32 'STR1' | version u32 = 1
- *   settings block: length u32, bytes (fixed binary fields + JSON for humans)
- *   frames… each: blockLen u32, block bytes, crc32 u64 over the block bytes
+ *   settings block: length u32, bytes (fixed binary fields)
+ *   frames… each: blockLen u32, reserved u32, block bytes, crc32 u64 over the block bytes
  *   footer magic u32 'STR1E'
  *
- * Per-frame block:
- *   packetId u64 | frameTs i64 | depthTs i64 | cameraTs i64 | tracking i32
- *   pose 7 f32 | depthIntrinsics 6 f32
- *   hasCpuIntrinsics u8 [6 f32]
- *   depthW i32 depthH i32 depthRowStride i32 depthLen u32 depthBytes
- *   hasConfidence u8 [confRowStride i32 confLen u32 confBytes]
- *   hasYuv u8 [w i32 h i32 yRow uRow vRow yPix uPix vPix i32 ×7,
- *              yLen uLen vLen u32 ×3, bytes ×3]
- *   hasUvGrid u8 [len u32, f32 × len]
- *
- * ARCore MP4 recording/playback is a different tool (acquisition debugging);
- * it is intentionally NOT this format — STR1 is the deterministic geometry
- * input, the MP4 is not.
+ * HEALTH: the writer streams to `<final>.partial` and atomically renames to
+ * the final `.str1` only after all frames, the footer, flush and close
+ * succeed — a bare `.str1` file is therefore always a COMPLETE recording, and
+ * a `.partial` file is explicitly salvage-incomplete (readable only through
+ * [RecordingReader.ReadMode.RECOVER_INCOMPLETE], never presented as an exact
+ * replay oracle).
  */
 object Recording {
     const val MAGIC = 0x53545231       // 'STR1'
     const val FOOTER = MAGIC xor 0x45  // 'STR1' ^ 'E'
     const val VERSION = 1
     const val FILE_EXTENSION = ".str1"
+    const val PARTIAL_EXTENSION = ".str1.partial"
 }
 
-class RecordingWriter(path: String) : Closeable {
-    private val out = FileOutputStream(File(path))
+class RecordingStats(
+    val framesWritten: AtomicLong = AtomicLong(),
+    val bytesWritten: AtomicLong = AtomicLong(),
+    val appendFailures: AtomicLong = AtomicLong(),
+    val closeFailures: AtomicLong = AtomicLong(),
+) {
+    val complete: Boolean get() = appendFailures.get() == 0L && closeFailures.get() == 0L
+
+    fun toJson(): String =
+        "{\"framesWritten\":${framesWritten.get()},\"bytesWritten\":${bytesWritten.get()}," +
+            "\"appendFailures\":${appendFailures.get()},\"closeFailures\":${closeFailures.get()}," +
+            "\"complete\":$complete}"
+}
+
+class RecordingException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+class RecordingWriter(
+    finalPath: String,
+    /** Extra provenance (session/scan linkage, applied recipe) for the sidecar. */
+    private val linkJson: String? = null,
+) : Closeable {
+    private val finalFile = File(finalPath)
+    private val partialFile = File(finalPath + Recording.PARTIAL_EXTENSION)
+    private val out: FileOutputStream
     private var frames = 0
+    private var bytes = 8L // header
     private var closed = false
+    val stats = RecordingStats()
 
     init {
+        // Clean stale partial BEFORE opening the stream (a leftover .partial
+        // from a dead session is salvage evidence, but THIS writer owns the
+        // path now) — and note: property initializers run before init, so the
+        // delete MUST precede FileOutputStream, not follow it.
+        if (partialFile.exists()) partialFile.delete()
+        out = FileOutputStream(partialFile)
         val head = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
         head.putInt(Recording.MAGIC)
         head.putInt(Recording.VERSION)
         out.write(head.array())
+        out.flush()
     }
 
     fun writeSettings(settings: CaptureSettings) {
@@ -123,29 +175,36 @@ class RecordingWriter(path: String) : Closeable {
         b.putFloat(settings.minIncidenceCos)
         b.put((if (settings.edgePolicy == DepthEdgePolicy.DROP) 1 else 0).toByte())
         b.put((if (settings.integrationMode == IntegrationMode.VOXEL_CENTER) 1 else 0).toByte())
-        // Slice to the USED prefix — writing the whole backing array would pad
-        // the file with zeros (and shift every later offset).
         val arr = b.array().copyOf(b.position())
         val len = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(arr.size).array()
         out.write(len)
         out.write(arr)
+        bytes += 4 + arr.size
+        out.flush()
     }
 
     /** Append one accepted packet. Returns the frame CRC (diagnostics). */
     fun append(p: RawFramePacket): Long {
         check(!closed) { "RecordingWriter already closed" }
-        val block = serialize(p)
-        val crc = crc32(block)
-        val head = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-        head.putInt(block.size)
-        head.putInt(0) // reserved, keeps 8-byte alignment in the file header math
-        out.write(head.array())
-        out.write(block)
-        val crcBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(crc).array()
-        out.write(crcBuf)
-        frames++
-        out.flush()
-        return crc
+        try {
+            val block = serialize(p)
+            val crc = crc32(block)
+            val head = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            head.putInt(block.size)
+            head.putInt(0) // reserved
+            out.write(head.array())
+            out.write(block)
+            val crcBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(crc).array()
+            out.write(crcBuf)
+            frames++
+            bytes += 8 + block.size + 8
+            stats.framesWritten.set(frames.toLong())
+            stats.bytesWritten.set(bytes)
+            return crc
+        } catch (t: Throwable) {
+            stats.appendFailures.incrementAndGet()
+            throw t
+        }
     }
 
     fun frameCount(): Int = frames
@@ -153,11 +212,54 @@ class RecordingWriter(path: String) : Closeable {
     override fun close() {
         if (closed) return
         closed = true
-        val foot = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-        foot.putInt(Recording.FOOTER)
-        out.write(foot.array())
-        out.close()
-        FusionLog.i(TAG, "recording closed: $frames frames")
+        try {
+            val foot = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            foot.putInt(Recording.FOOTER)
+            out.write(foot.array())
+            bytes += 4
+            out.flush()
+            out.fd.sync()
+            out.close()
+            // The rename IS the health boundary: the final path exists only
+            // when every frame, the footer, flush and close succeeded. The
+            // target may already exist (re-generated test files, re-used
+            // session names) — replace it atomically.
+            try {
+                java.nio.file.Files.move(
+                    partialFile.toPath(),
+                    finalFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(
+                    partialFile.toPath(),
+                    finalFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            writeMeta()
+        } catch (t: Throwable) {
+            stats.closeFailures.incrementAndGet()
+            try { out.close() } catch (_: Throwable) {}
+            // the .partial stays on disk as explicitly-salvageable evidence
+            throw t
+        }
+    }
+
+    /** Sidecar: health + provenance + linkage for management and disclosure. */
+    private fun writeMeta() {
+        try {
+            val meta = StringBuilder("{")
+            meta.append("\"complete\":true")
+            meta.append(",\"frames\":$frames")
+            meta.append(",\"bytes\":$bytes")
+            meta.append(",\"file\":\"${finalFile.name}\"")
+            linkJson?.let { meta.append(",$it") }
+            meta.append("}")
+            File(finalFile.parent, finalFile.name + ".meta.json")
+                .writeText(meta.toString())
+        } catch (t: Throwable) {
+            FusionLog.e("Recording", "meta write failed: ${t.message}")
+        }
     }
 
     private fun serialize(p: RawFramePacket): ByteArray {
@@ -228,34 +330,77 @@ class RecordingWriter(path: String) : Closeable {
         v.position(0); v.limit(count)
         for (i in 0 until count) dst.put(v.get())
     }
-
-    companion object {
-        private const val TAG = "Recording"
-    }
 }
 
-class RecordingException(message: String, cause: Throwable? = null) : IOException(message, cause)
-
-/** A replay session's decoded contents: settings + packets with OWNED buffers. */
+/** A replay session's fully-materialized contents (tests + self-test). */
 class RecordingData(
     val settings: CaptureSettings,
     val packets: List<RawFramePacket>,
-) {
-    fun release() {
-        // Replay packets own fresh buffers (not pooled) — nothing to return.
-    }
+    val truncated: Boolean = false,
+)
+
+/** Streaming packet source — one packet alive at a time. */
+interface RecordingSource : Closeable {
+    /** Immutable provenance: the settings recorded in the file. */
+    val settings: CaptureSettings
+    val framesRead: Int
+
+    /** True when the stream ended without a clean footer (salvaged). */
+    val truncated: Boolean
+
+    /** Next packet, or null at end of stream. */
+    fun next(): RawFramePacket?
+
+    override fun close()
 }
 
 object RecordingReader {
+
+    enum class ReadMode {
+        /** Requires a complete recording: clean footer; any truncation is a
+         *  typed error. This is the mode an exact replay oracle must use. */
+        STRICT,
+
+        /** Explicit salvage of an interrupted recording: returns every
+         *  complete frame and flags [RecordingSource.truncated]. Never claim
+         *  byte-exactness for a salvaged read. */
+        RECOVER_INCOMPLETE,
+    }
+
     /** Sanity bound on one frame block: depth + confidence + full 1080p YUV
-     *  stays well under this; anything larger is corruption, and allocating
+     *  stays far below this; anything larger is corruption, and allocating
      *  for it would OOM before we can raise the typed exception. */
     private const val MAX_BLOCK_BYTES = 64_000_000
+    private const val MAX_NAME_BYTES = 256
+
+    /** Open a streaming session: integrate and release one packet before the
+     *  next is read — replay memory is bounded by grid + current frame. The
+     *  header (and provenance settings) is read EAGERLY so callers can
+     *  inspect [RecordingSource.settings] before iterating. */
+    fun open(path: String, mode: ReadMode = ReadMode.STRICT): RecordingSource =
+        RecordingSession(path, mode)
+
+    /** Fully materialize a STRICT recording (tests, self-test). */
+    fun read(path: String): RecordingData = collect(open(path, ReadMode.STRICT))
+
+    /** Explicitly salvage an interrupted recording (incomplete frames OK). */
+    fun readRecovering(path: String): RecordingData =
+        collect(open(path, ReadMode.RECOVER_INCOMPLETE))
+
+    private fun collect(source: RecordingSource): RecordingData {
+        source.use { s ->
+            val packets = ArrayList<RawFramePacket>()
+            while (true) {
+                val p = s.next() ?: break
+                packets.add(p)
+            }
+            return RecordingData(s.settings, packets, s.truncated)
+        }
+    }
 
     /** Little-endian reader over a (pushback) stream — the format is LE, and
      *  java's DataInputStream is BE. Reads are bounded: the whole file is
-     *  NEVER materialized (a real-session recording is tens of MB per few
-     *  seconds; reading it whole OutOfMemoryError'd on-device). */
+     *  NEVER materialized. */
     private class LeReader(val input: PushbackInputStream) {
         private val buf4 = ByteArray(4)
         private val buf8 = ByteArray(8)
@@ -295,102 +440,148 @@ object RecordingReader {
 
         fun tryBytes(n: Int): ByteArray? = try {
             bytes(n)
-        } catch (e: java.io.EOFException) {
+        } catch (e: EOFException) {
             null
         }
     }
 
-    /** Read + verify a recording. Frames are materialized one at a time —
-     *  memory is bounded by the largest frame, not the file. Throws
-     *  [RecordingException] on any mismatch. */
-    fun read(path: String): RecordingData {
-        val f = File(path)
-        if (!f.exists()) throw RecordingException("recording not found: $path")
-        val packets = ArrayList<RawFramePacket>()
-        var settings: CaptureSettings? = null
-        var cleanFooter = false
-        BufferedInputStream(FileInputStream(f), 1 shl 16).use { raw ->
-            val input = PushbackInputStream(raw, 8)
-            val r = LeReader(input)
-            try {
-                val magic = r.i32()
-                if (magic != Recording.MAGIC) throw RecordingException("bad magic: 0x${magic.toString(16)}")
-                val version = r.i32()
-                if (version != Recording.VERSION) throw RecordingException("unsupported version: $version")
+    private class RecordingSession(
+        path: String,
+        private val mode: ReadMode,
+    ) : RecordingSource {
+        private val file = File(path)
+        private val input: PushbackInputStream
+        private val r: LeReader
+        override var settings: CaptureSettings = CaptureSettings()
+            private set
+        override var framesRead: Int = 0
+            private set
+        override var truncated: Boolean = false
+            private set
+        private var cleanFooter = false
+        private val closed = AtomicBoolean(false)
 
-                // settings block
-                val sArr = r.bytes(r.i32())
-                val s = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(sArr), 8))
-                val mode = String(s.bytes(s.i32()), Charsets.UTF_8)
-                val voxel = s.f32(); val minD = s.f32(); val maxD = s.f32(); val maxW = s.f32()
-                val cap = s.i32(); val step = s.i32(); val minConf = s.i32()
-                val incidence = s.bytes(1)[0] == 1.toByte(); val minCos = s.f32()
-                val edgeDrop = s.bytes(1)[0] == 1.toByte(); val voxelCenter = s.bytes(1)[0] == 1.toByte()
-                settings = CaptureSettings(
-                    modeLabel = mode,
-                    voxelSizeMeters = voxel,
-                    minDepthMeters = minD,
-                    maxDepthMeters = maxD,
-                    maxWeight = maxW,
-                    hardVoxelCap = cap,
-                    depthStepPixels = step,
-                    minConfidence = minConf,
-                    incidenceEnabled = incidence,
-                    minIncidenceCos = minCos,
-                    edgePolicy = if (edgeDrop) DepthEdgePolicy.DROP else DepthEdgePolicy.KEEP,
-                    integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
-                )
-                val settledSettings = settings!!
+        init {
+            val stream = try {
+                FileInputStream(file)
+            } catch (e: java.io.FileNotFoundException) {
+                throw RecordingException("recording not found: $path", e)
+            }
+            input = PushbackInputStream(BufferedInputStream(stream, 1 shl 16), 8)
+            r = LeReader(input)
+            readHeader() // eager: provenance settings are valid before iterating
+        }
 
-                var nextId = 1L
-                while (true) {
-                    val blockLen = try {
-                        r.i32()
-                    } catch (e: java.io.EOFException) {
-                        break
-                    }
-                    r.i32() // reserved
-                    if (blockLen <= 0 || blockLen > MAX_BLOCK_BYTES) {
-                        throw RecordingException("corrupt frame block length $blockLen")
-                    }
-                    val block = try {
-                        r.bytes(blockLen)
-                    } catch (e: java.io.EOFException) {
-                        throw RecordingException("truncated frame block (${packets.size} complete frames read)")
-                    }
-                    if (r.i64() != crc32(block)) {
-                        throw RecordingException("frame ${packets.size} CRC mismatch")
-                    }
-                    packets.add(deserialize(block, nextId++, settledSettings))
-                    // footer? exactly 4 bytes may follow the final frame
-                    val foot = r.tryBytes(4)
-                    if (foot == null) break // file ended right after this frame
-                    val footVal = (foot[0].toInt() and 0xFF) or
-                        ((foot[1].toInt() and 0xFF) shl 8) or
-                        ((foot[2].toInt() and 0xFF) shl 16) or
-                        (foot[3].toInt() shl 24)
-                    if (footVal == Recording.FOOTER) {
-                        cleanFooter = true
-                    } else {
-                        input.unread(foot) // part of the next frame — push back
-                    }
+        private fun readHeader() {
+            val magic = r.i32()
+            if (magic != Recording.MAGIC) throw RecordingException("bad magic: 0x${magic.toString(16)}")
+            val version = r.i32()
+            if (version != Recording.VERSION) throw RecordingException("unsupported version: $version")
+            val sLen = r.i32()
+            if (sLen <= 0 || sLen > MAX_BLOCK_BYTES) throw RecordingException("corrupt settings block length $sLen")
+            val s = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(r.bytes(sLen)), 8))
+            val modeLen = s.i32()
+            if (modeLen <= 0 || modeLen > MAX_NAME_BYTES) throw RecordingException("corrupt mode name length $modeLen")
+            val mode = String(s.bytes(modeLen), Charsets.UTF_8)
+            val voxel = s.f32(); val minD = s.f32(); val maxD = s.f32(); val maxW = s.f32()
+            val cap = s.i32(); val step = s.i32(); val minConf = s.i32()
+            val incidence = s.bytes(1)[0] == 1.toByte(); val minCos = s.f32()
+            val edgeDrop = s.bytes(1)[0] == 1.toByte(); val voxelCenter = s.bytes(1)[0] == 1.toByte()
+            settings = CaptureSettings(
+                modeLabel = mode,
+                voxelSizeMeters = voxel,
+                minDepthMeters = minD,
+                maxDepthMeters = maxD,
+                maxWeight = maxW,
+                hardVoxelCap = cap,
+                depthStepPixels = step,
+                minConfidence = minConf,
+                incidenceEnabled = incidence,
+                minIncidenceCos = minCos,
+                edgePolicy = if (edgeDrop) DepthEdgePolicy.DROP else DepthEdgePolicy.KEEP,
+                integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
+            )
+        }
+
+        override fun next(): RawFramePacket? {
+            if (closed.get()) throw RecordingException("recording session closed")
+            if (cleanFooter || truncated) return null
+
+            val blockLen = try {
+                r.i32()
+            } catch (e: EOFException) {
+                return endOfStream()
+            }
+            r.i32() // reserved
+            if (blockLen <= 0 || blockLen > MAX_BLOCK_BYTES) {
+                throw RecordingException("corrupt frame block length $blockLen")
+            }
+            val block = try {
+                r.bytes(blockLen)
+            } catch (e: EOFException) {
+                return endOfStreamMidFrame(blockLen)
+            }
+            val storedCrc = try {
+                r.i64()
+            } catch (e: EOFException) {
+                return endOfStreamMidFrame(blockLen)
+            }
+            if (storedCrc != crc32(block)) {
+                throw RecordingException("frame $framesRead CRC mismatch")
+            }
+            val packet = deserialize(block, framesRead + 1L, settings)
+            framesRead++
+
+            // Footer? Exactly 4 bytes may follow the final frame. When the
+            // peek hits EOF the CURRENT frame is still complete (block + valid
+            // CRC) — return it flagged; never discard the last frame.
+            val foot = r.tryBytes(4)
+            if (foot == null) {
+                truncated = true
+                if (mode == ReadMode.STRICT) {
+                    throw RecordingException(
+                        "recording ends without a clean footer after $framesRead frames — truncated?")
                 }
-            } catch (e: RecordingException) {
-                throw e
-            } catch (e: java.io.EOFException) {
-                throw RecordingException("truncated recording: ${e.message}", e)
-            } catch (e: Exception) {
-                throw RecordingException("malformed recording: ${e.javaClass.simpleName}: ${e.message}", e)
+                return packet
+            }
+            val footVal = (foot[0].toInt() and 0xFF) or
+                ((foot[1].toInt() and 0xFF) shl 8) or
+                ((foot[2].toInt() and 0xFF) shl 16) or
+                (foot[3].toInt() shl 24)
+            if (footVal == Recording.FOOTER) {
+                cleanFooter = true
+            } else {
+                input.unread(foot) // part of the next frame header — push back
+            }
+            return packet
+        }
+
+        private fun endOfStream(): RawFramePacket? {
+            truncated = !cleanFooter
+            if (truncated && mode == ReadMode.STRICT) {
+                throw RecordingException(
+                    "recording ends without a clean footer after $framesRead frames — truncated?")
+            }
+            return null
+        }
+
+        private fun endOfStreamMidFrame(expected: Int): RawFramePacket? {
+            truncated = true
+            if (mode == ReadMode.STRICT) {
+                throw RecordingException(
+                    "truncated mid-frame after $framesRead complete frames (expected $expected bytes)")
+            }
+            return null
+        }
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            try {
+                input.close()
+            } catch (_: Throwable) {
             }
         }
-        if (packets.isEmpty()) throw RecordingException("recording contains no frames")
-        if (!cleanFooter) {
-            FusionLog.w(TAG, "recording missing clean footer (truncated?): $path")
-        }
-        return RecordingData(settings!!, packets)
     }
-
-    private const val TAG = "Recording"
 
     private fun deserialize(block: ByteArray, fallbackId: Long, settings: CaptureSettings): RawFramePacket {
         val b = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(block), 8))

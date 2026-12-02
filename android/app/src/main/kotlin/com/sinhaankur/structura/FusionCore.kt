@@ -272,25 +272,7 @@ class PooledBuffer internal constructor(
     }
 }
 
-/** CRC-32 (IEEE) stepped per byte — identical on JVM/ART, no provider variance. */
-fun crc32Byte(crc: Long, byte: Int): Long =
-    (crc ushr 8) xor CRC32_TABLE[((crc xor byte.toLong()) and 0xFF).toInt()]
-
-private val CRC32_TABLE: LongArray = run {
-    val t = LongArray(256)
-    for (n in 0 until 256) {
-        var c = n.toLong()
-        for (k in 0 until 8) c = if (c and 1L != 0L) 0xEDB88320L xor (c ushr 1) else c ushr 1
-        t[n] = c
-    }
-    t
-}
-
-fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
-    var crc = 0L
-    for (i in from until to) crc = crc32Byte(crc, bytes[i].toInt() and 0xFF)
-    return crc
-}
+/** CRC-32 (IEEE) helpers live in Recording.kt (shared by writer/reader/tests). */
 
 /**
  * Fixed-size pool of direct byte buffers owned by the capture pipeline.
@@ -657,6 +639,11 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
     /**
      * Fuse one packet. Runs on the fusion worker thread ONLY.
      *
+     * [settings] is the EFFECTIVE settings for this integration — live capture
+     * passes the packet's own settings; replay passes the recording's settings
+     * with ablation overrides applied. The packet's own settings field stays
+     * untouched as immutable provenance.
+     *
      * Two integration models:
      *  - [IntegrationMode.RAY_BAND] (baseline): march each pixel ray through
      *    the ±trunc band; sdf = t − z at each marching point.
@@ -678,13 +665,13 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
      *
      * with intrinsics = camera.textureIntrinsics scaled to the depth image.
      */
-    fun integrate(packet: RawFramePacket) {
+    fun integrate(packet: RawFramePacket, settings: CaptureSettings = packet.settings) {
         val t0 = System.nanoTime()
         try {
-            if (packet.settings.integrationMode == IntegrationMode.VOXEL_CENTER) {
-                integrateProjective(packet)
+            if (settings.integrationMode == IntegrationMode.VOXEL_CENTER) {
+                integrateProjective(packet, settings)
             } else {
-                integrateRayBand(packet)
+                integrateRayBand(packet, settings)
             }
             counters.integrated.incrementAndGet()
         } finally {
@@ -708,12 +695,12 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
 
     private fun observePixel(
         f: RawFramePacket,
+        s: CaptureSettings,
         u: Int, v: Int,
         fx: Float, fy: Float, cx: Float, cy: Float,
         frameGated: LongArray, frameIncGated: LongArray, frameEdgeDropped: LongArray,
         frameNoConf: LongArray,
     ): PixelObservation? {
-        val s = f.settings
         val w = f.depthWidth; val h = f.depthHeight
         val i = v * f.depthRowStride + u * 2
         val buf = f.depth.buffer
@@ -751,11 +738,11 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         // the ACTUAL coordinates of whichever neighbour provided the depth
         // (the shipped code always computed with the forward pixel's coords).
         var ur = u + 1
-        var zr = depthAt(f, ur, v)
-        if (zr == null) { ur = u - 1; zr = depthAt(f, ur, v) }
+        var zr = depthAt(f, s, ur, v)
+        if (zr == null) { ur = u - 1; zr = depthAt(f, s, ur, v) }
         var vr = v + 1
-        var zd = depthAt(f, u, vr)
-        if (zd == null) { vr = v - 1; zd = depthAt(f, u, vr) }
+        var zd = depthAt(f, s, u, vr)
+        if (zd == null) { vr = v - 1; zd = depthAt(f, s, u, vr) }
         if (zr == null || zd == null ||
             abs(zr - z) > 0.06f || abs(zd - z) > 0.06f) {
             // Depth edge — gradient unreliable.
@@ -824,8 +811,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
      *  (no 0.5 floor, cap after existence, counters) apply; the traversal and
      *  sdf model are the shipped baseline, kept until real ablations say
      *  otherwise. */
-    private fun integrateRayBand(packet: RawFramePacket) {
-        val s = packet.settings
+    private fun integrateRayBand(packet: RawFramePacket, s: CaptureSettings) {
         val vs = s.voxelSizeMeters
         val trunc = vs * 2f
         val step = vs * 0.5f
@@ -847,7 +833,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             var u = 0
             while (u < w) {
                 val obs = observePixel(
-                    packet, u, v, intr.fx, intr.fy, intr.cx, intr.cy,
+                    packet, s, u, v, intr.fx, intr.fy, intr.cx, intr.cy,
                     frameGated, frameIncGated, frameEdgeDropped, frameNoConf)
                 if (obs != null) {
                     frameValid++
@@ -890,8 +876,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
      * there is NO t−z fallback in this mode. Each voxel is integrated at most
      * once per input packet.
      */
-    private fun integrateProjective(packet: RawFramePacket) {
-        val s = packet.settings
+    private fun integrateProjective(packet: RawFramePacket, s: CaptureSettings) {
         val vs = s.voxelSizeMeters
         val trunc = vs * 2f
         val intr = packet.depthIntrinsics
@@ -915,7 +900,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             var u = 0
             while (u < w) {
                 val obs = observePixel(
-                    packet, u, v, intr.fx, intr.fy, intr.cx, intr.cy,
+                    packet, s, u, v, intr.fx, intr.fy, intr.cx, intr.cy,
                     frameGated, frameIncGated, frameEdgeDropped, frameNoConf)
                 if (obs != null) {
                     frameValid++
@@ -1047,10 +1032,10 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         return (buf.get(i).toInt() and 0xFF) or ((buf.get(i + 1).toInt() and 0xFF) shl 8)
     }
 
-    private fun depthAt(f: RawFramePacket, u: Int, v: Int): Float? {
+    private fun depthAt(f: RawFramePacket, s: CaptureSettings, u: Int, v: Int): Float? {
         if (u < 0 || v < 0 || u >= f.depthWidth || v >= f.depthHeight) return null
         val mm = depthAtMm(f, u, v) ?: return null
-        return if (mm >= f.settings.minDepthMeters * 1000 && mm <= f.settings.maxDepthMeters * 1000) mm / 1000f else null
+        return if (mm >= s.minDepthMeters * 1000 && mm <= s.maxDepthMeters * 1000) mm / 1000f else null
     }
 
     /**

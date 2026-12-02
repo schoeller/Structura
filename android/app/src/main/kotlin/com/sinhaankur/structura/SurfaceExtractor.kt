@@ -1,23 +1,45 @@
 package com.sinhaankur.structura
 
+import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
- * Surface-Nets extraction over a [TsdfGrid] + surface-only cloud packing.
+ * SHA-256 hex digest — the evidence identity for mesh/cloud artifacts in
+ * replay reports, evaluation bundles, and cross-process comparisons.
+ */
+fun sha256Hex(bytes: ByteArray): String {
+    val d = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val sb = StringBuilder(d.size * 2)
+    for (b in d) {
+        val v = b.toInt() and 0xFF
+        sb.append("0123456789abcdef"[v ushr 4])
+        sb.append("0123456789abcdef"[v and 0xF])
+    }
+    return sb.toString()
+}
+
+/**
+ * Surface-Nets extraction over a [TsdfGrid], plus the ONE coherent
+ * reconstruction result: mesh AND surface cloud from a single pass.
  *
  * Correctness contract (each point is pinned by a JVM test):
  *
- *  1. Quads are emitted ONLY for sign-changing SHARED PRIMAL EDGES. The shipped
- *     code emitted a quad whenever four neighbouring cells happened to have
- *     vertices — which stitches interior sheets through solid regions.
- *  2. Normals/winding are OUTWARD for the engine's SDF convention
- *     (sdf = t − z: negative = free space, positive = inside the solid). The
- *     outward direction is −∇sdf. Faces are wound CCW seen from outside, so a
- *     closed surface has POSITIVE signed volume.
- *  3. Missing gradients never produce zero/NaN normals: every dual vertex
- *     falls back to the deterministic average direction of its cell's
- *     sign-crossing edges.
+ *  1. Quads are emitted ONLY for sign-changing SHARED PRIMAL EDGES. The
+ *     shipped code emitted a quad whenever four neighbouring cells happened to
+ *     have vertices — which stitches interior sheets through solid regions.
+ *  2. Normals are OUTWARD for the engine's SDF convention (sdf = t − z:
+ *     negative = free space, positive = inside the solid): outward = −∇sdf,
+ *     central differences with a deterministic crossing-edge fallback —
+ *     normals are always finite and unit-length.
+ *  3. Quad winding is derived deterministically from each primal edge's AXIS
+ *     and ENDPOINT SIGNS (the outward reference direction along the edge), not
+ *     from an average vertex normal that may be unavailable or inconsistent.
+ *  4. SPARSE: cells and edges are enumerated from OCCUPIED voxels — work and
+ *     memory scale with occupied geometry, never with the bounding volume
+ *     between outliers ([MeshResult.visitedCells] instruments this).
+ *  5. Deterministic: candidate cells/edges are processed in sorted-key order,
+ *     so output bytes are identical across runs and devices.
  */
 class MeshResult(
     val positions: FloatArray,
@@ -26,6 +48,8 @@ class MeshResult(
     val indices: IntArray,
     val quadCount: Int = 0,
     val skippedCells: Int = 0,
+    val visitedCells: Int = 0,
+    val visitedEdges: Int = 0,
 ) {
     val vertexCount get() = positions.size / 3
     val triangleCount get() = indices.size / 3
@@ -35,12 +59,33 @@ class MeshResult(
     }
 }
 
+/**
+ * ONE production finalization result: the mesh and its surface cloud come
+ * from the same extraction — the cloud IS the mesh's vertices (interpolated
+ * zero crossings with their fused colours), not a second, coarser
+ * voxel-centre layer. Consumers must never receive two disagreeing
+ * "surfaces" for the same scan.
+ */
+class FusionResult(
+    val mesh: MeshResult,
+    val cloudPositions: FloatArray,
+    val cloudColors: ByteArray,
+) {
+    val vertexCount get() = mesh.vertexCount
+    val triangleCount get() = mesh.triangleCount
+    val cloudCount get() = cloudPositions.size / 3
+
+    fun meshSha256(): String = sha256Hex(
+        StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors))
+
+    fun cloudSha256(): String = sha256Hex(StmCodec.encodeStc1(cloudPositions, cloudColors))
+}
+
 /** A dual vertex built during pass 1: position + fallback outward normal. */
 private class DualVertex(
     @JvmField var x: Float, @JvmField var y: Float, @JvmField var z: Float,
     @JvmField var nx: Float, @JvmField var ny: Float, @JvmField var nz: Float,
     @JvmField var r: Float, @JvmField var g: Float, @JvmField var b: Float,
-    @JvmField val cellKey: Long,
 )
 
 object SurfaceExtractor {
@@ -49,89 +94,106 @@ object SurfaceExtractor {
      * Extract the quad mesh. Cells with any absent/zero-weight corner are
      * skipped, so unobserved space stays open — the honest scan boundary.
      */
-    fun extract(grid: TsdfGrid): MeshResult {
+    fun extract(grid: TsdfGrid): MeshResult = extractAll(grid).mesh
+
+    /**
+     * The single production finalization: mesh + coherent surface cloud.
+     * Sparse — iterates candidate cells and sign-changing primal edges derived
+     * from OCCUPIED voxels, never the XYZ bounding volume.
+     */
+    fun extractAll(grid: TsdfGrid): FusionResult {
         val vs = grid.settings.voxelSizeMeters
-        if (grid.voxels.isEmpty) return MeshResult.EMPTY
-        val bounds = grid.boundsIndices() ?: return MeshResult.EMPTY
-        val minX = bounds[0]; val minY = bounds[1]; val minZ = bounds[2]
-        val maxX = bounds[3]; val maxY = bounds[4]; val maxZ = bounds[5]
+        if (grid.voxels.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0))
+
+        // ── candidate cells from OCCUPIED voxels (sparse) ────────────────────
+        // Each occupied voxel is a corner of up to 8 cells; the union of those
+        // cells is exactly the set that can contain a dual vertex. Sorted for
+        // byte-deterministic output regardless of hash-map order.
+        val voxelsSorted = grid.voxels.keys.toLongArray()
+        voxelsSorted.sort()
+        val cellKeys = HashSet<Long>(voxelsSorted.size * 4)
+        for (key in voxelsSorted) {
+            val xi = grid.signed21((key ushr 42).toInt())
+            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
+            val zi = grid.signed21((key and 0x1FFFFF).toInt())
+            for (c in 0 until 8) {
+                cellKeys.add(
+                    grid.keyFromIndices(
+                        xi - (c and 1), yi - (c shr 1 and 1), zi - (c shr 2 and 1)))
+            }
+        }
+        val cells = cellKeys.toLongArray()
+        cells.sort()
+        val visitedCells = cells.size
 
         val cellVert = HashMap<Long, Int>()
-        val duals = ArrayList<DualVertex>(grid.voxels.size / 4)
+        val duals = ArrayList<DualVertex>(1024)
         var skippedCells = 0
         val corners = arrayOfNulls<TsdfGrid.Voxel>(8)
 
         // ── PASS 1 — one dual vertex per sign-changing cell ──────────────────
-        var xi = minX
-        while (xi < maxX) {
-            var yi = minY
-            while (yi < maxY) {
-                var zi = minZ
-                while (zi < maxZ) {
-                    var valid = true
-                    var neg = 0
-                    for (c in 0 until 8) {
-                        val v = grid.voxelAt(xi + (c and 1), yi + (c shr 1 and 1), zi + (c shr 2 and 1))
-                        corners[c] = v
-                        if (v == null || v.weight <= 0f) { valid = false; break }
-                        if (v.sdf < 0f) neg++
-                    }
-                    if (!valid) { skippedCells++; zi++; continue }
-                    if (neg !in 1..7) { zi++; continue }
-
-                    // Vertex = average of zero crossings along the 12 edges.
-                    var px = 0f; var py = 0f; var pz = 0f; var n = 0
-                    // Deterministic fallback outward normal = −(average crossing-
-                    // edge direction): sdf increases INTO the solid, so the
-                    // outward direction opposes the edge's sdf increase.
-                    var fnx = 0f; var fny = 0f; var fnz = 0f
-                    var rS = 0f; var gS = 0f; var bS = 0f; var colN = 0
-                    for (c in 0 until 8) {
-                        val cv = corners[c]!!
-                        if (cv.hasColor) { rS += cv.r; gS += cv.g; bS += cv.b; colN++ }
-                    }
-                    var e = 0
-                    while (e < CORNER_EDGES.size) {
-                        val a = CORNER_EDGES[e]; val b = CORNER_EDGES[e + 1]
-                        val va = corners[a]!!; val vb = corners[b]!!
-                        if ((va.sdf < 0f) != (vb.sdf < 0f)) {
-                            val t = (va.sdf / (va.sdf - vb.sdf)).coerceIn(0f, 1f)
-                            val ax = (xi + (a and 1)) * vs
-                            val ay = (yi + (a shr 1 and 1)) * vs
-                            val az = (zi + (a shr 2 and 1)) * vs
-                            val bx = (xi + (b and 1)) * vs
-                            val by = (yi + (b shr 1 and 1)) * vs
-                            val bz = (zi + (b shr 2 and 1)) * vs
-                            px += ax + t * (bx - ax)
-                            py += ay + t * (by - ay)
-                            pz += az + t * (bz - az)
-                            n++
-                            // outward = away from the negative (free-space) end
-                            var dx = bx - ax; var dy = by - ay; var dz = bz - az
-                            if (va.sdf < 0f) { dx = -dx; dy = -dy; dz = -dz }
-                            val dl = sqrt(dx * dx + dy * dy + dz * dz)
-                            if (dl > 1e-9f) { fnx += dx / dl; fny += dy / dl; fnz += dz / dl }
-                        }
-                        e += 2
-                    }
-                    if (n > 0) {
-                        var nl = sqrt(fnx * fnx + fny * fny + fnz * fnz)
-                        if (nl < 1e-9f) { fnx = 0f; fny = 1f; fnz = 0f; nl = 1f }
-                        val cr = if (colN > 0) rS / colN else TsdfGrid.NEUTRAL_R
-                        val cg = if (colN > 0) gS / colN else TsdfGrid.NEUTRAL_G
-                        val cb = if (colN > 0) bS / colN else TsdfGrid.NEUTRAL_B
-                        val key = grid.keyFromIndices(xi, yi, zi)
-                        cellVert[key] = duals.size
-                        duals.add(DualVertex(px / n, py / n, pz / n, fnx / nl, fny / nl, fnz / nl, cr, cg, cb, key))
-                    }
-                    zi++
-                }
-                yi++
+        for (cellKey in cells) {
+            val xi = grid.signed21((cellKey ushr 42).toInt())
+            val yi = grid.signed21(((cellKey ushr 21) and 0x1FFFFF).toInt())
+            val zi = grid.signed21((cellKey and 0x1FFFFF).toInt())
+            var valid = true
+            var neg = 0
+            for (c in 0 until 8) {
+                val v = grid.voxelAt(xi + (c and 1), yi + (c shr 1 and 1), zi + (c shr 2 and 1))
+                corners[c] = v
+                if (v == null || v.weight <= 0f) { valid = false; break }
+                if (v.sdf < 0f) neg++
             }
-            xi++
+            if (!valid) { skippedCells++; continue }
+            if (neg !in 1..7) continue
+
+            // Vertex = average of zero crossings along the 12 edges.
+            var px = 0f; var py = 0f; var pz = 0f; var n = 0
+            // Deterministic fallback outward normal = −(average crossing-edge
+            // direction): sdf increases INTO the solid, so the outward
+            // direction opposes the edge's sdf increase.
+            var fnx = 0f; var fny = 0f; var fnz = 0f
+            var rS = 0f; var gS = 0f; var bS = 0f; var colN = 0
+            for (c in 0 until 8) {
+                val cv = corners[c]!!
+                if (cv.hasColor) { rS += cv.r; gS += cv.g; bS += cv.b; colN++ }
+            }
+            var e = 0
+            while (e < CORNER_EDGES.size) {
+                val a = CORNER_EDGES[e]; val b = CORNER_EDGES[e + 1]
+                val va = corners[a]!!; val vb = corners[b]!!
+                if ((va.sdf < 0f) != (vb.sdf < 0f)) {
+                    val t = (va.sdf / (va.sdf - vb.sdf)).coerceIn(0f, 1f)
+                    val ax = (xi + (a and 1)) * vs
+                    val ay = (yi + (a shr 1 and 1)) * vs
+                    val az = (zi + (a shr 2 and 1)) * vs
+                    val bx = (xi + (b and 1)) * vs
+                    val by = (yi + (b shr 1 and 1)) * vs
+                    val bz = (zi + (b shr 2 and 1)) * vs
+                    px += ax + t * (bx - ax)
+                    py += ay + t * (by - ay)
+                    pz += az + t * (bz - az)
+                    n++
+                    // outward = away from the negative (free-space) end
+                    var dx = bx - ax; var dy = by - ay; var dz = bz - az
+                    if (va.sdf < 0f) { dx = -dx; dy = -dy; dz = -dz }
+                    val dl = sqrt(dx * dx + dy * dy + dz * dz)
+                    if (dl > 1e-9f) { fnx += dx / dl; fny += dy / dl; fnz += dz / dl }
+                }
+                e += 2
+            }
+            if (n > 0) {
+                var nl = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                if (nl < 1e-9f) { fnx = 0f; fny = 1f; fnz = 0f; nl = 1f }
+                val cr = if (colN > 0) rS / colN else TsdfGrid.NEUTRAL_R
+                val cg = if (colN > 0) gS / colN else TsdfGrid.NEUTRAL_G
+                val cb = if (colN > 0) bS / colN else TsdfGrid.NEUTRAL_B
+                cellVert[cellKey] = duals.size
+                duals.add(DualVertex(px / n, py / n, pz / n, fnx / nl, fny / nl, fnz / nl, cr, cg, cb))
+            }
         }
 
-        if (duals.isEmpty()) return MeshResult.EMPTY
+        if (duals.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0))
 
         // ── PASS 2 — outward normals: −∇sdf (central differences), fallback to
         // the pass-1 edge-direction average when any of the 6 samples is absent.
@@ -142,21 +204,19 @@ object SurfaceExtractor {
             val d = duals[i]
             positions[i * 3] = d.x; positions[i * 3 + 1] = d.y; positions[i * 3 + 2] = d.z
             var nx = 0f; var ny = 0f; var nz = 0f; var got = true
-            // +∇sdf sampled at the 6 face neighbours of the nearest lattice point
             val bx = Math.round(d.x / vs)
             val by = Math.round(d.y / vs)
             val bz = Math.round(d.z / vs)
-            var gx = 0f; var gy = 0f; var gz = 0f
             val sPos = grid.voxelAt(bx + 1, by, bz)?.sdf
             val sNeg = grid.voxelAt(bx - 1, by, bz)?.sdf
-            val sPosy = grid.voxelAt(bx, by + 1, bz)?.sdf
-            val sNegy = grid.voxelAt(bx, by - 1, bz)?.sdf
-            val sPosz = grid.voxelAt(bx, by, bz + 1)?.sdf
-            val sNegz = grid.voxelAt(bx, by, bz - 1)?.sdf
-            if (sPos == null || sNeg == null || sPosy == null || sNegy == null || sPosz == null || sNegz == null) {
+            val sPosY = grid.voxelAt(bx, by + 1, bz)?.sdf
+            val sNegY = grid.voxelAt(bx, by - 1, bz)?.sdf
+            val sPosZ = grid.voxelAt(bx, by, bz + 1)?.sdf
+            val sNegZ = grid.voxelAt(bx, by, bz - 1)?.sdf
+            if (sPos == null || sNeg == null || sPosY == null || sNegY == null || sPosZ == null || sNegZ == null) {
                 got = false
             } else {
-                gx = sPos - sNeg; gy = sPosy - sNegy; gz = sPosz - sNegz
+                val gx = sPos - sNeg; val gy = sPosY - sNegY; val gz = sPosZ - sNegZ
                 val len = sqrt(gx * gx + gy * gy + gz * gz)
                 if (len < 1e-9f) got = false
                 else { nx = -gx / len; ny = -gy / len; nz = -gz / len } // OUTWARD = −∇sdf
@@ -169,13 +229,12 @@ object SurfaceExtractor {
             colors[i * 4 + 3] = 255.toByte()
         }
 
-        // ── PASS 3 — one quad per sign-changing SHARED PRIMAL EDGE ───────────
-        // Growable PRIMITIVE index array — a boxed ArrayList<Int> here cost
-        // ~16 bytes per index plus the Object[] backing array, which was
-        // enough to OOM low-end heaps on dense extractions.
+        // ── PASS 3 — one quad per sign-changing SHARED PRIMAL EDGE, enumerated
+        // from OCCUPIED voxels (each occupied voxel owns its 3 forward edges).
         var idxArr = IntArray(4096)
         var idxLen = 0
         var quadCount = 0
+        var visitedEdges = 0
 
         fun pushIndex(i: Int) {
             if (idxLen == idxArr.size) {
@@ -186,11 +245,19 @@ object SurfaceExtractor {
             idxArr[idxLen++] = i
         }
 
-        fun v(x: Int, y: Int, z: Int): Int? = cellVert[grid.keyFromIndices(x, y, z)]
+        fun cellVertexAt(x: Int, y: Int, z: Int): Int? = cellVert[grid.keyFromIndices(x, y, z)]
 
-        fun emitQuad(q0: Int, q1: Int, q2: Int, q3: Int) {
-            // Orient CCW-seen-from-outside: compare the geometric normal of
-            // (q0,q1,q2) with the average outward normal of the quad.
+        /**
+         * Emit the quad for one sign-changing primal edge. Winding is decided
+         * by [refDir] — the OUTWARD direction along the edge's axis, derived
+         * from the edge endpoint sdf signs (outward = decreasing sdf) — never
+         * from an averaged vertex normal.
+         */
+        fun emitQuadForEdge(
+            axis: Int, // 0 = x, 1 = y, 2 = z
+            refDirPositive: Boolean,
+            q0: Int, q1: Int, q2: Int, q3: Int,
+        ) {
             val ax = positions[q1 * 3] - positions[q0 * 3]
             val ay = positions[q1 * 3 + 1] - positions[q0 * 3 + 1]
             val az = positions[q1 * 3 + 2] - positions[q0 * 3 + 2]
@@ -198,11 +265,15 @@ object SurfaceExtractor {
             val by = positions[q2 * 3 + 1] - positions[q0 * 3 + 1]
             val bz = positions[q2 * 3 + 2] - positions[q0 * 3 + 2]
             val gx = ay * bz - az * by; val gy = az * bx - ax * bz; val gz = ax * by - ay * bx
-            val nx = normals[q0 * 3] + normals[q1 * 3] + normals[q2 * 3] + normals[q3 * 3]
-            val ny = normals[q0 * 3 + 1] + normals[q1 * 3 + 1] + normals[q2 * 3 + 1] + normals[q3 * 3 + 1]
-            val nz = normals[q0 * 3 + 2] + normals[q1 * 3 + 2] + normals[q2 * 3 + 2] + normals[q3 * 3 + 2]
-            val dot = gx * nx + gy * ny + gz * nz
-            if (dot < 0f) {
+            val ref = if (refDirPositive) 1f else -1f
+            // the geometric normal must point along refDir's OWN axis: dot the
+            // edge-axis component of the normal with the reference sign (the
+            // shipped draft dotted the x component for every edge, which
+            // flipped y/z quads essentially at random and broke the volume).
+            val axisComponent = when (axis) {
+                0 -> gx; 1 -> gy; else -> gz
+            }
+            if (axisComponent * ref < 0f) {
                 pushIndex(q0); pushIndex(q2); pushIndex(q1)
                 pushIndex(q0); pushIndex(q3); pushIndex(q2)
             } else {
@@ -212,115 +283,79 @@ object SurfaceExtractor {
             quadCount++
         }
 
-        /** The four cells sharing a primal edge must ALL have dual vertices. */
-        fun quadForEdge(
-            e0: TsdfGrid.Voxel?, e1: TsdfGrid.Voxel?,
-            c0: Int?, c1: Int?, c2: Int?, c3: Int?,
-        ): Boolean {
-            if (e0 == null || e1 == null || e0.weight <= 0f || e1.weight <= 0f) return false
-            if ((e0.sdf < 0f) == (e1.sdf < 0f)) return false // THE gate the old code lacked
-            if (c0 == null || c1 == null || c2 == null || c3 == null) return false
-            emitQuad(c0, c1, c2, c3)
-            return true
-        }
+        for (key in voxelsSorted) {
+            val xi = grid.signed21((key ushr 42).toInt())
+            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
+            val zi = grid.signed21((key and 0x1FFFFF).toInt())
+            val v0 = grid.voxelAt(xi, yi, zi) ?: continue
 
-        xi = minX + 1
-        while (xi < maxX) {
-            var yi = minY + 1
-            while (yi < maxY) {
-                var zi = minZ + 1
-                while (zi < maxZ) {
-                    // X-edge at lattice corner (xi,yi,zi): (xi..xi+1, yi, zi)
-                    quadForEdge(
-                        grid.voxelAt(xi, yi, zi), grid.voxelAt(xi + 1, yi, zi),
-                        v(xi, yi - 1, zi - 1), v(xi, yi, zi - 1), v(xi, yi, zi), v(xi, yi - 1, zi),
-                    )
-                    // Y-edge: (xi, yi..yi+1, zi)
-                    quadForEdge(
-                        grid.voxelAt(xi, yi, zi), grid.voxelAt(xi, yi + 1, zi),
-                        v(xi - 1, yi, zi - 1), v(xi, yi, zi - 1), v(xi, yi, zi), v(xi - 1, yi, zi),
-                    )
-                    // Z-edge: (xi, yi, zi..zi+1)
-                    quadForEdge(
-                        grid.voxelAt(xi, yi, zi), grid.voxelAt(xi, yi, zi + 1),
-                        v(xi - 1, yi - 1, zi), v(xi, yi - 1, zi), v(xi, yi, zi), v(xi - 1, yi, zi),
-                    )
-                    zi++
+            // X-edge: (xi,yi,zi) → (xi+1,yi,zi); 4 cells at (xi, yi−1..yi, zi−1..zi)
+            run {
+                val v1 = grid.voxelAt(xi + 1, yi, zi)
+                if (v1 != null && v0.weight > 0f && v1.weight > 0f &&
+                    (v0.sdf < 0f) != (v1.sdf < 0f)
+                ) {
+                    val a = cellVertexAt(xi, yi - 1, zi - 1)
+                    val b = cellVertexAt(xi, yi, zi - 1)
+                    val c = cellVertexAt(xi, yi, zi)
+                    val d = cellVertexAt(xi, yi - 1, zi)
+                    if (a != null && b != null && c != null && d != null) {
+                        visitedEdges++
+                        // ring (y−1,z−1)→(y,z−1)→(y,z)→(y−1,z) is CCW around +x
+                        emitQuadForEdge(axis = 0, refDirPositive = v0.sdf > v1.sdf, a, b, c, d)
+                    }
                 }
-                yi++
             }
-            xi++
+            // Y-edge: (xi,yi,zi) → (xi,yi+1,zi); cells at (xi−1..xi, yi, zi−1..zi)
+            run {
+                val v1 = grid.voxelAt(xi, yi + 1, zi)
+                if (v1 != null && v0.weight > 0f && v1.weight > 0f &&
+                    (v0.sdf < 0f) != (v1.sdf < 0f)
+                ) {
+                    val a = cellVertexAt(xi - 1, yi, zi - 1)
+                    val b = cellVertexAt(xi, yi, zi - 1)
+                    val c = cellVertexAt(xi, yi, zi)
+                    val d = cellVertexAt(xi - 1, yi, zi)
+                    if (a != null && b != null && c != null && d != null) {
+                        visitedEdges++
+                        emitQuadForEdge(axis = 1, refDirPositive = v0.sdf > v1.sdf, a, b, c, d)
+                    }
+                }
+            }
+            // Z-edge: (xi,yi,zi) → (xi,yi,zi+1); cells at (xi−1..xi, yi−1..yi, zi)
+            run {
+                val v1 = grid.voxelAt(xi, yi, zi + 1)
+                if (v1 != null && v0.weight > 0f && v1.weight > 0f &&
+                    (v0.sdf < 0f) != (v1.sdf < 0f)
+                ) {
+                    val a = cellVertexAt(xi - 1, yi - 1, zi)
+                    val b = cellVertexAt(xi, yi - 1, zi)
+                    val c = cellVertexAt(xi, yi, zi)
+                    val d = cellVertexAt(xi - 1, yi, zi)
+                    if (a != null && b != null && c != null && d != null) {
+                        visitedEdges++
+                        emitQuadForEdge(axis = 2, refDirPositive = v0.sdf > v1.sdf, a, b, c, d)
+                    }
+                }
+            }
         }
 
-        return MeshResult(positions, normals, colors, idxArr.copyOf(idxLen), quadCount, skippedCells)
+        val mesh = MeshResult(
+            positions, normals, colors, idxArr.copyOf(idxLen),
+            quadCount, skippedCells, visitedCells, visitedEdges)
+
+        // ONE coherent surface: the cloud IS the mesh's vertices (interpolated
+        // zero crossings with fused colours). No second voxel-centre layer.
+        return FusionResult(mesh, positions.copyOf(), colors.copyOf())
     }
 
     /**
-     * Surface-only cloud: voxel centres whose 6-neighbourhood contains a sign
-     * change (both voxels observed, positive weight). This replaces packing the
-     * ENTIRE TSDF band — a thick slab of hollow shell — with the actual surface.
+     * Live preview snapshot (interleaved xyzrgb) for the capture inset: a
+     * LIGHTWEIGHT surface sample pass — this runs every 30 frames during live
+     * capture and must never be confused with the coherent [extractAll]
+     * finalization (which is the single production result). Two passes over
+     * primitive arrays; no boxed collections.
      */
-    fun packSurfaceCloud(grid: TsdfGrid): Pair<FloatArray, ByteArray> {
-        val vs = grid.settings.voxelSizeMeters
-        // Sorted by voxel key: pack() output is byte-identical across runs and
-        // devices regardless of hash-map iteration order — the determinism the
-        // replay tests pin. LongArray (8 B/voxel) — no boxed keys.
-        val sorted = grid.voxels.keys.toLongArray()
-        sorted.sort()
-
-        // Two passes with EXACT primitive outputs. The shipped-first-draft
-        // boxed ArrayList<Float>/ArrayList<Byte> pre-sized to the total voxel
-        // count cost ~16 bytes per element plus the Object[] backing arrays —
-        // a transient spike big enough to OutOfMemoryError on-device (the
-        // self-test crash). Same predicate both passes ⇒ same selection.
-        var count = 0
-        for (key in sorted) {
-            val v = grid.voxels[key] ?: continue
-            if (v.weight <= 0f) continue
-            val xi = grid.signed21((key ushr 42).toInt())
-            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
-            val zi = grid.signed21((key and 0x1FFFFF).toInt())
-            if (isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) count++
-        }
-        val positions = FloatArray(count * 3)
-        val colors = ByteArray(count * 4)
-        var i = 0
-        for (key in sorted) {
-            val v = grid.voxels[key] ?: continue
-            if (v.weight <= 0f) continue
-            val xi = grid.signed21((key ushr 42).toInt())
-            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
-            val zi = grid.signed21((key and 0x1FFFFF).toInt())
-            if (!isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) continue
-            positions[i * 3] = (xi + 0.5f) * vs
-            positions[i * 3 + 1] = (yi + 0.5f) * vs
-            positions[i * 3 + 2] = (zi + 0.5f) * vs
-            val r = if (v.hasColor) v.r else TsdfGrid.NEUTRAL_R
-            val g = if (v.hasColor) v.g else TsdfGrid.NEUTRAL_G
-            val b = if (v.hasColor) v.b else TsdfGrid.NEUTRAL_B
-            colors[i * 4] = (r * 255f).toInt().coerceIn(0, 255).toByte()
-            colors[i * 4 + 1] = (g * 255f).toInt().coerceIn(0, 255).toByte()
-            colors[i * 4 + 2] = (b * 255f).toInt().coerceIn(0, 255).toByte()
-            colors[i * 4 + 3] = 255.toByte()
-            i++
-        }
-        return Pair(positions, colors)
-    }
-
-    /** A voxel is a surface voxel when a face-neighbour shows the opposite
-     *  sign (both observed, positive weight). One predicate, two passes. */
-    private fun isSurfaceVoxel(grid: TsdfGrid, xi: Int, yi: Int, zi: Int, negative: Boolean): Boolean {
-        for (dir in NEIGHBORS6) {
-            val nb = grid.voxelAt(xi + dir[0], yi + dir[1], zi + dir[2]) ?: continue
-            if (nb.weight > 0f && (nb.sdf < 0f) != negative) return true
-        }
-        return false
-    }
-
-    /** Surface-only preview snapshot in interleaved xyzrgb — for the live inset.
-     *  Two passes over primitive arrays: this runs every 30 frames during LIVE
-     *  capture, so a boxed ArrayList<Float> pre-sized to the voxel count (the
-     *  original draft) spiked the heap 3× per snapshot. */
     fun snapshotSurface(grid: TsdfGrid, budget: Int): Pair<FloatArray, Int> {
         val vs = grid.settings.voxelSizeMeters
         // pass 1: count surface voxels (same predicate as pass 2)
@@ -356,6 +391,17 @@ object SurfaceExtractor {
             o += 6
         }
         return Pair(out, o / 6)
+    }
+
+    /** A voxel is a surface voxel when a face-neighbour shows the opposite
+     *  sign (both observed, positive weight). One predicate, shared by the
+     *  preview snapshot passes. */
+    private fun isSurfaceVoxel(grid: TsdfGrid, xi: Int, yi: Int, zi: Int, negative: Boolean): Boolean {
+        for (dir in NEIGHBORS6) {
+            val nb = grid.voxelAt(xi + dir[0], yi + dir[1], zi + dir[2]) ?: continue
+            if (nb.weight > 0f && (nb.sdf < 0f) != negative) return true
+        }
+        return false
     }
 
     // corner c of a cell: x bit0, y bit1, z bit2 of c

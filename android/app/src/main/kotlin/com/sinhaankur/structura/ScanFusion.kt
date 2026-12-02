@@ -35,7 +35,7 @@ class ScanFusion(
 
     /** Extraction result callback with typed failure reporting. */
     interface ExtractCallback {
-        fun onReady(result: MeshResult)
+        fun onReady(result: FusionResult)
         fun onFailed(code: String, message: String)
     }
 
@@ -219,56 +219,40 @@ class ScanFusion(
         }
     }
 
-    // ── finish-path extraction + packing ─────────────────────────────────────
+    // ── finish-path finalization ─────────────────────────────────────────────
 
     /**
-     * Extract the mesh via Surface Nets over the SDF field. [cb] runs ON THE
-     * WORKER THREAD. Extraction failures are TYPED ([ExtractCallback.onFailed]),
-     * never silent-empty: an empty result with a non-empty field is a failure.
+     * ONE production finalization on the worker: Surface-Nets mesh + its
+     * coherent surface cloud (the cloud IS the mesh's vertices) in a single
+     * [FusionResult]. Extraction failures are TYPED
+     * ([ExtractCallback.onFailed]), never silent-empty: an empty result with a
+     * non-empty field is a failure. Live capture and replay MUST both go
+     * through this path (see [FusionReplay]) so empty-input, failed-frame and
+     * finalization behaviour cannot drift apart.
      */
-    fun extractMesh(cb: ExtractCallback) {
+    fun finalize(cb: ExtractCallback) {
         handler.post {
             val t0 = System.nanoTime()
             try {
-                if (grid.voxels.isEmpty) {
+                if (grid.voxels.isEmpty()) {
                     cb.onFailed("no-frames", "No depth frames were integrated — nothing to extract.")
                     return@post
                 }
-                val result = SurfaceExtractor.extract(grid)
+                val result = SurfaceExtractor.extractAll(grid)
                 lastExtractMs = (System.nanoTime() - t0) / 1e6f
-                if (result.vertexCount == 0) {
+                if (result.mesh.vertexCount == 0) {
                     cb.onFailed(
                         "extract-empty",
                         "Surface Nets produced no vertices from ${grid.voxels.size} voxels " +
-                            "(${result.skippedCells} cells had unobserved corners).",
+                            "(${result.mesh.skippedCells} cells had unobserved corners).",
                     )
                     return@post
                 }
                 cb.onReady(result)
             } catch (t: Throwable) {
                 lastExtractMs = (System.nanoTime() - t0) / 1e6f
-                FusionLog.e(TAG, "mesh extraction failed: ${t.javaClass.simpleName}: ${t.message}")
+                FusionLog.e(TAG, "finalization failed: ${t.javaClass.simpleName}: ${t.message}")
                 cb.onFailed("extract-failed", "${t.javaClass.simpleName}: ${t.message}")
-            }
-        }
-    }
-
-    /**
-     * Pack the SURFACE-ONLY cloud (voxels adjacent to a sign change) for the
-     * STC1 blob — not the whole TSDF band the old code shipped.
-     * [onPacked] runs ON THE WORKER THREAD.
-     */
-    fun pack(onPacked: (FloatArray, ByteArray) -> Unit, onError: (String, String) -> Unit) {
-        handler.post {
-            val t0 = System.nanoTime()
-            try {
-                val (positions, colors) = SurfaceExtractor.packSurfaceCloud(grid)
-                lastPackMs = (System.nanoTime() - t0) / 1e6f
-                onPacked(positions, colors)
-            } catch (t: Throwable) {
-                lastPackMs = (System.nanoTime() - t0) / 1e6f
-                FusionLog.e(TAG, "cloud packing failed: ${t.javaClass.simpleName}: ${t.message}")
-                onError("pack-failed", "${t.javaClass.simpleName}: ${t.message}")
             }
         }
     }
