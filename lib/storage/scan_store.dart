@@ -90,10 +90,12 @@ class ScanStore {
     }
     // raw artifacts for raw-vs-processed comparison (milestone 9)
     if (rawMeshBlob != null) {
-      await File(p.join(dir.path, 'raw_mesh.stm1')).writeAsBytes(rawMeshBlob, flush: true);
+      await File(p.join(dir.path, 'raw_mesh.stm1'))
+          .writeAsBytes(rawMeshBlob, flush: true);
     }
     if (rawCloudBlob != null) {
-      await File(p.join(dir.path, 'raw_cloud.stc1')).writeAsBytes(rawCloudBlob, flush: true);
+      await File(p.join(dir.path, 'raw_cloud.stc1'))
+          .writeAsBytes(rawCloudBlob, flush: true);
     }
     if (scan.recordingPath != null) {
       // The STR1 recording stays where the capture session wrote it; note the
@@ -129,7 +131,9 @@ class ScanStore {
       'pointCount': scan.pointCloud?.count ?? 0,
       if (bbox != null)
         'bboxMeters': {
-          'x': bbox[0], 'y': bbox[1], 'z': bbox[2],
+          'x': bbox[0],
+          'y': bbox[1],
+          'z': bbox[2],
         },
       if (scan.geo != null) 'geo': scan.geo!.toJson(),
       'planes': scan.planes.map((p) => p.toJson()).toList(),
@@ -177,7 +181,8 @@ class ScanStore {
       final metaFile = File(p.join(dir.path, 'scan.json'));
       if (!await metaFile.exists()) continue;
       try {
-        final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+        final j =
+            json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
         final thumb = File(p.join(dir.path, 'thumb.png'));
         summaries.add(
           ScanSummary(
@@ -231,30 +236,78 @@ class ScanStore {
       planes: j['planes'] == null
           ? const <ScanPlaneInfo>[]
           : (j['planes'] as List)
-              .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
+              .map(
+                (e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()),
+              )
               .toList(),
+      // diagnostics evidence survives the round-trip
+      diagnosticsJson:
+          j['diagnostics'] == null ? null : json.encode(j['diagnostics']),
+      recordingPath: j['recordingPath'] as String?,
+      processMetricsJson:
+          j['processMetrics'] == null ? null : json.encode(j['processMetrics']),
       mesh: MeshCodec.decodeMesh(meshBlob),
-      pointCloud:
-          cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
+      pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
     );
   }
+
+  /// Delete a scan AND, per the visible retention policy, its linked STR1
+  /// recording: a recording stores full-colour camera frames, depth and poses
+  /// — silently orphaning it when the scan goes away is neither private nor
+  /// manageable. The recording directory (the parent of the recorded
+  /// `frames.str1`) is removed; a missing recording is fine.
   static Future<void> delete(String id) async {
     final base = await root();
     final dir = _scanDir(base, id);
-    if (await dir.exists()) await dir.delete(recursive: true);
+    if (await dir.exists()) {
+      // Read the linkage BEFORE the scan directory is gone.
+      final recordingPath = await linkedRecordingPath(dir);
+      if (await dir.exists()) await dir.delete(recursive: true);
+      if (recordingPath != null) {
+        final recDir = Directory(File(recordingPath).parent.path);
+        if (await recDir.exists()) {
+          try {
+            await recDir.delete(recursive: true);
+          } catch (e) {
+            // The scan is gone; a failed recording cleanup must not fail the
+            // delete — surface it through the log path the UI already reads.
+            assert(() {
+              // ignore: avoid_print
+              print('StructuraStore: recording cleanup failed: $e');
+              return true;
+            }());
+          }
+        }
+      }
+    }
+  }
+
+  /// The linked recording path recorded in a scan directory's `recording.json`
+  /// (written at save time), or null.
+  static Future<String?> linkedRecordingPath(Directory scanDir) async {
+    final note = File(p.join(scanDir.path, 'recording.json'));
+    if (!await note.exists()) return null;
+    try {
+      final j = json.decode(await note.readAsString()) as Map<String, dynamic>;
+      return j['recordingPath'] as String?;
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<void> rename(String id, String name) async {
     final base = await root();
     final metaFile = File(p.join(_scanDir(base, id).path, 'scan.json'));
     if (!await metaFile.exists()) return; // unsaved (simulated) scan — no-op
-    final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    final j =
+        json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
     j['name'] = name;
     await metaFile.writeAsString(json.encode(j), flush: true);
     // Keep the GeoJSON sidecar's title in step too, when present.
     final geoFile = File(p.join(_scanDir(base, id).path, 'scan.geojson'));
     if (await geoFile.exists()) {
-      final g = json.decode(await geoFile.readAsString()) as Map<String, dynamic>;
+      final g =
+          json.decode(await geoFile.readAsString()) as Map<String, dynamic>;
       (g['properties'] as Map<String, dynamic>)['name'] = name;
       await geoFile.writeAsString(json.encode(g), flush: true);
     }

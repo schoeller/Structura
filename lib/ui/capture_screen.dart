@@ -3,7 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
+import 'package:flutter/rendering.dart'
+    show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
@@ -17,7 +18,17 @@ import '../storage/scan_store.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
 
-/// The phase before any depth frame is captured.
+/// The capture session state machine. Legal transitions:
+///
+///   preparing → choosing → scanning → (finishing flag) → done/navigation
+///   scanning → cancelled → exited (cancel)
+///   scanning → typed failure → choosing  (CLEAN RESTART: the native side
+///       closes ARCore during every finalization, so a failed finish has ended
+///       the session — the UI must never claim it is still live; the user
+///       re-selects and starts a fresh scan generation)
+///
+/// Backgrounding while scanning cancels the session (exactly once, via the
+/// `didChangeAppLifecycleState` observer below).
 enum _CapturePhase { preparing, choosing, scanning }
 
 /// Live capture. Shows the camera + depth-mesh overlay (rendered by the native
@@ -32,7 +43,8 @@ class CaptureScreen extends StatefulWidget {
   State<CaptureScreen> createState() => _CaptureScreenState();
 }
 
-class _CaptureScreenState extends State<CaptureScreen> {
+class _CaptureScreenState extends State<CaptureScreen>
+    with WidgetsBindingObserver {
   final _channel = CaptureChannel.instance;
   StreamSubscription<CaptureEvent>? _sub;
   double _coverage = 0;
@@ -60,7 +72,21 @@ class _CaptureScreenState extends State<CaptureScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _prepare();
+  }
+
+  /// Backgrounding during a scan terminates the session exactly once — an
+  /// ARCore session that survives the activity losing visibility produces
+  /// pose-discontinuous frames that would silently corrupt the fused field.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_phase == _CapturePhase.scanning && !_finishing) {
+        _cancel();
+      }
+    }
   }
 
   /// Camera permission only — capture STARTS on the user's explicit tap.
@@ -69,7 +95,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     if (!status.isGranted) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Camera permission is required to scan.')),);
+        const SnackBar(content: Text('Camera permission is required to scan.')),
+      );
       Navigator.of(context).pop();
       return;
     }
@@ -115,15 +142,17 @@ class _CaptureScreenState extends State<CaptureScreen> {
               '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}';
         }
       });
-      // Loop closure is a one-shot, worth saying out loud: the seam at the
-      // end of this scan is measured, and processing will fuse it.
+      // Loop closure is a one-shot, worth saying out loud: the seam offset is
+      // MEASURED and recorded with the scan metadata. Automatic de-drift is
+      // OFF by default (no measured registration improvement yet), so the
+      // honest claim is: you can review and fuse it from the viewer.
       if (e.loopClosed && e.driftMeters != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               'Loop closed — the start seam is off by '
-              '${(e.driftMeters! * 100).toStringAsFixed(0)} cm; '
-              'processing will fuse the overlap.',
+              '${(e.driftMeters! * 100).toStringAsFixed(0)} cm '
+              '(recorded with the scan; you can fuse it from the viewer).',
             ),
           ),
         );
@@ -237,15 +266,23 @@ class _CaptureScreenState extends State<CaptureScreen> {
         MaterialPageRoute(builder: (_) => ViewerScreen(scan: scan)),
       );
     } on CaptureFailure catch (f) {
-      // Typed native outcomes get an honest, specific message — and the
-      // session stays alive so the user can retry with better technique.
+      // Typed native outcome: the native side has ALREADY closed ARCore
+      // (every finalization tears the session down), so the honest response
+      // is a CLEAN RESTART — back to the pre-capture chooser with the
+      // specific explanation, never a "still scanning" lie over a dead
+      // session. The next start is a fresh scan generation.
       if (!mounted) return;
       setState(() {
         _finishing = false;
         _processStage = null;
+        _scanning = false;
+        _phase = _CapturePhase.choosing;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(f.explanation)),
+        SnackBar(
+          content: Text('${f.explanation} The session has ended — '
+              'start a new scan when ready.'),
+        ),
       );
     } catch (e) {
       // Never wedge the capture screen on a fuse/process failure — surface it and
@@ -269,6 +306,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _sub?.cancel();
     super.dispose();
   }
@@ -475,7 +513,8 @@ class _CoverageChip extends StatelessWidget {
     );
   }
 
-  static String _fmt(int n) => n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
+  static String _fmt(int n) =>
+      n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
 }
 
 class _CaptureButton extends StatelessWidget {

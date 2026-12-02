@@ -27,6 +27,7 @@ class CaptureChannel {
   static const EventChannel _events = EventChannel('structura/capture/events');
 
   Stream<CaptureEvent>? _stream;
+
   /// Device-free test mode. When true, capture returns a SYNTHETIC raw scan
   /// (`SyntheticScan`) instead of talking to the native plugin — so the whole
   /// capture→process→view→export pipeline runs on a simulator / plain machine /
@@ -155,7 +156,9 @@ class CaptureChannel {
   /// Throws a typed [CaptureFailure] for named native outcomes (empty capture,
   /// extraction/packing failure, finish-in-progress, watchdog timeout,
   /// cancellation) so the UI can say exactly what happened.
-  Future<CaptureFinish> finish({Duration timeout = const Duration(seconds: 70)}) async {
+  Future<CaptureFinish> finish({
+    Duration timeout = const Duration(seconds: 70),
+  }) async {
     if (simulate) {
       // A realistic noisy raw scan, so the rest of the pipeline runs for real.
       final scan = SyntheticScan.room();
@@ -166,7 +169,8 @@ class CaptureChannel {
       r = (await (_method.invokeMethod<Object?>('finish')).timeout(
         timeout,
         onTimeout: () => throw TimeoutException(
-            'Native fusion did not answer within ${timeout.inSeconds}s.',),
+          'Native fusion did not answer within ${timeout.inSeconds}s.',
+        ),
       ))! as Map<Object?, Object?>;
     } on PlatformException catch (e) {
       throw CaptureFailure.fromPlatform(e);
@@ -177,14 +181,17 @@ class CaptureChannel {
     final planes = planesRaw == null
         ? const <ScanPlaneInfo>[]
         : (jsonDecode(planesRaw) as List)
-            .map((e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()))
+            .map(
+              (e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()),
+            )
             .toList();
     final loopRaw = r['loop'] as String?;
     final loop = loopRaw == null
         ? null
         : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
     final scan = Scan(
-      id: r['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
+      id: r['id'] as String? ??
+          DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
       quality: _qualityFromString(r['quality'] as String?),
       mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
@@ -202,36 +209,58 @@ class CaptureChannel {
     );
   }
 
-  /// Deterministically replay a recorded STR1 session through the PRODUCTION
-  /// native fusion, extractors, packers and encoders, returning the resulting
-  /// [Scan]. Diagnostics-only — never wired into normal capture. A replay is a
-  /// geometry golden (unlike ARCore MP4 playback).
-  Future<Scan> replayRecording(String path) async {
-    final Map<Object?, Object?> r;
+  /// Deterministically replay a recorded STR1 session through the SHARED
+  /// production fusion ([FusionReplay] native-side), with optional ablation
+  /// overrides applied to the grid and every packet. The outcome carries the
+  /// full report (counts, applied recipe, provenance settings, mesh/cloud
+  /// SHA-256 digests) and the decoded geometry when the replay surfaced one.
+  ///
+  /// Throws a typed [CaptureFailure] for native failures (missing/corrupt
+  /// recording, unknown overrides). [timeout] bounds the whole replay —
+  /// diagnostics must never wedge on a huge recording.
+  Future<ReplayOutcome> replayRecording(
+    String path, {
+    Map<String, Object?> overrides = const {},
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    Map<Object?, Object?> r;
     try {
-      r = await _method.invokeMethod('replayRecording', {'path': path})
-          as Map<Object?, Object?>;
+      r = (await (_method.invokeMethod<Object?>('replayRecording', {
+        'path': path,
+        ...overrides,
+      })).timeout(
+        timeout,
+        onTimeout: () => throw TimeoutException(
+          'Replay did not answer within ${timeout.inSeconds}s.',
+        ),
+      ))! as Map<Object?, Object?>;
     } on PlatformException catch (e) {
-      throw CaptureFailure.fromPlatform(e);
+      return ReplayOutcome(error: CaptureFailure.fromPlatform(e).explanation);
     } on MissingPluginException {
-      throw const CaptureFailure(
-        code: CaptureFailureCode.replayUnsupported,
-        message: 'Replay needs the Android capture build.',
+      return const ReplayOutcome(
+        error: 'Replay needs the Android capture build.',
       );
+    } on TimeoutException catch (e) {
+      return ReplayOutcome(error: e.message ?? 'replay timed out');
     }
     final meshBlob = r['mesh'] as Uint8List?;
-    final report = r['replay'] as String?;
-    return Scan(
-      id: r['id'] as String? ?? 'replay',
-      createdAt: DateTime.now(),
-      quality: _qualityFromString(r['quality'] as String?),
-      mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
-      pointCloud:
-          (r['pointCloud'] as Uint8List?) != null
-              ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
-              : null,
-      gravityAligned: true,
-      diagnosticsJson: report,
+    final reportRaw = r['replay'] as String?;
+    final report = reportRaw == null
+        ? null
+        : jsonDecode(reportRaw) as Map<String, dynamic>;
+    return ReplayOutcome(
+      report: report,
+      scan: Scan(
+        id: r['id'] as String? ?? 'replay',
+        createdAt: DateTime.now(),
+        quality: _qualityFromString(r['quality'] as String?),
+        mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
+        pointCloud: (r['pointCloud'] as Uint8List?) != null
+            ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
+            : null,
+        gravityAligned: true,
+        diagnosticsJson: reportRaw,
+      ),
     );
   }
 
@@ -356,6 +385,28 @@ class CaptureFinish {
 
   /// Raw STC1 bytes (surface-only cloud) as returned by the native packer.
   final Uint8List? rawCloudBlob;
+}
+
+class ReplayOutcome {
+  const ReplayOutcome({this.report, this.scan, this.error});
+
+  /// The native replay report: counts, applied recipe, provenance settings,
+  /// SHA-256 mesh/cloud digests, failure code when nothing surfaced.
+  final Map<String, dynamic>? report;
+
+  /// The replayed geometry (empty mesh when the replay produced no surface).
+  final Scan? scan;
+
+  /// Set when the replay could not run at all.
+  final String? error;
+
+  bool get ran => error == null;
+}
+
+/// STR1 format constants mirrored from the native writer (Recording.kt).
+class RecordingFormat {
+  static const String fileExtension = '.str1';
+  static const String partialName = '.str1.partial';
 }
 
 /// What capture this device can do, surfaced before the user starts.
@@ -522,9 +573,20 @@ class MeshCodec {
         m.indices.length * 4;
     final b = ByteData(size);
     var o = 0;
-    void u32(int v) { b.setUint32(o, v, Endian.little); o += 4; }
-    void f32(double v) { b.setFloat32(o, v, Endian.little); o += 4; }
-    void u8(int v) { b.setUint8(o, v); o += 1; }
+    void u32(int v) {
+      b.setUint32(o, v, Endian.little);
+      o += 4;
+    }
+
+    void f32(double v) {
+      b.setFloat32(o, v, Endian.little);
+      o += 4;
+    }
+
+    void u8(int v) {
+      b.setUint8(o, v);
+      o += 1;
+    }
 
     u32(meshMagic);
     u32(m.vertexCount);
@@ -559,9 +621,20 @@ class MeshCodec {
         (hasConf ? c.confidence.length * 4 : 0);
     final b = ByteData(size);
     var o = 0;
-    void u32(int v) { b.setUint32(o, v, Endian.little); o += 4; }
-    void f32(double v) { b.setFloat32(o, v, Endian.little); o += 4; }
-    void u8(int v) { b.setUint8(o, v); o += 1; }
+    void u32(int v) {
+      b.setUint32(o, v, Endian.little);
+      o += 4;
+    }
+
+    void f32(double v) {
+      b.setFloat32(o, v, Endian.little);
+      o += 4;
+    }
+
+    void u8(int v) {
+      b.setUint8(o, v);
+      o += 1;
+    }
 
     u32(cloudMagic);
     u32(c.count);

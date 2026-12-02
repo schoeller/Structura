@@ -91,7 +91,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (reference == null || reference <= 0 || !mounted) return;
 
     final factor = reference / measured;
-    // Scale the geometry (about the world origin) to match reality.
+    // Scale ALL geometry consistently (about the world origin): mesh, cloud
+    // AND the ARCore plane products (centres + world-space polygons) — a
+    // calibration that moves the mesh but leaves the plane outlines behind
+    // would make the two structural products disagree.
     for (var i = 0; i < _scan.mesh.positions.length; i++) {
       _scan.mesh.positions[i] *= factor;
     }
@@ -100,6 +103,9 @@ class _ViewerScreenState extends State<ViewerScreen> {
       for (var i = 0; i < cloud.positions.length; i++) {
         cloud.positions[i] *= factor;
       }
+    }
+    for (var i = 0; i < _scan.planes.length; i++) {
+      _scan.planes[i] = _scan.planes[i].scaledBy(factor);
     }
     setState(() {
       _scan.calibration = ScanCalibration(

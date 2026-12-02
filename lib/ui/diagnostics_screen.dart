@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../capture/capture_channel.dart';
 import '../capture/self_test.dart';
+import 'recordings_panel.dart';
 import 'theme.dart';
 
 /// On-device diagnostics: capability checks plus the staged fusion self-test.
@@ -93,8 +94,14 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white38, fontSize: 13),
               ),
-            if (o != null && !o.ran) _ErrorCard(error: o.error ?? 'Unknown error'),
-            if (o?.ran ?? false) _ReportView(report: o!.report!, durationMs: o.durationMs),
+            if (o != null && !o.ran)
+              _ErrorCard(error: o.error ?? 'Unknown error'),
+            if (o?.ran ?? false)
+              _ReportView(report: o!.report!, durationMs: o.durationMs),
+            const SizedBox(height: Insets.l),
+            const Divider(color: Colors.white12),
+            const SizedBox(height: Insets.s),
+            const RecordingsPanel(),
           ],
         ),
       ),
@@ -148,7 +155,10 @@ class _DeviceChecksCard extends StatelessWidget {
         children: [
           SizedBox(
             width: 92,
-            child: Text(label, style: const TextStyle(color: Colors.white60, fontSize: 13)),
+            child: Text(
+              label,
+              style: const TextStyle(color: Colors.white60, fontSize: 13),
+            ),
           ),
           Expanded(
             child: Text(value, style: const TextStyle(fontSize: 13)),
@@ -209,8 +219,12 @@ class _ReportView extends StatelessWidget {
             child: Row(
               children: [
                 Icon(
-                  report.passed ? Icons.verified_outlined : Icons.warning_amber_outlined,
-                  color: report.passed ? const Color(0xFF33CC88) : const Color(0xFFFFB454),
+                  report.passed
+                      ? Icons.verified_outlined
+                      : Icons.warning_amber_outlined,
+                  color: report.passed
+                      ? const Color(0xFF33CC88)
+                      : const Color(0xFFFFB454),
                   size: 34,
                 ),
                 const SizedBox(width: Insets.m),
@@ -233,7 +247,10 @@ class _ReportView extends StatelessWidget {
                         '${report.vertices} verts / ${report.triangles} tris · '
                         '${report.voxelMm.toStringAsFixed(0)} mm voxels · '
                         '${(durationMs / 1000).toStringAsFixed(1)} s',
-                        style: const TextStyle(color: Colors.white60, fontSize: 13),
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 13,
+                        ),
                       ),
                     ],
                   ),

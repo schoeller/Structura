@@ -84,8 +84,11 @@ class MeshData {
 
 /// A colored point cloud — the raw fusion product before/besides meshing.
 class PointCloud {
-  PointCloud({required this.positions, Uint8List? colors, Float32List? confidence})
-      : colors = colors ?? Uint8List(0),
+  PointCloud({
+    required this.positions,
+    Uint8List? colors,
+    Float32List? confidence,
+  })  : colors = colors ?? Uint8List(0),
         confidence = confidence ?? Float32List(0);
 
   /// 3 floats / point (x, y, z) metres.
@@ -104,9 +107,13 @@ class PointCloud {
   Vector3 dimensions() {
     if (isEmpty) return Vector3.zero();
     var minX = double.infinity, minY = double.infinity, minZ = double.infinity;
-    var maxX = -double.infinity, maxY = -double.infinity, maxZ = -double.infinity;
+    var maxX = -double.infinity,
+        maxY = -double.infinity,
+        maxZ = -double.infinity;
     for (var i = 0; i < count; i++) {
-      final x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+      final x = positions[i * 3],
+          y = positions[i * 3 + 1],
+          z = positions[i * 3 + 2];
       if (x < minX) minX = x;
       if (y < minY) minY = y;
       if (z < minZ) minZ = z;
@@ -156,11 +163,33 @@ class ScanPlaneInfo {
         _ => 'Plane',
       };
 
+  /// Scale-corrected copy: centre, extents AND the world-space outline, so a
+  /// reference-distance calibration moves every structural product together
+  /// with the mesh (normals are directions — unchanged).
+  ScanPlaneInfo scaledBy(double factor) => ScanPlaneInfo(
+        type: type,
+        cx: cx * factor,
+        cy: cy * factor,
+        cz: cz * factor,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        extentX: extentX * factor,
+        extentZ: extentZ * factor,
+        polygonVertices: polygonVertices,
+        polygon: [for (final v in polygon) v * factor],
+      );
+
   Map<String, dynamic> toJson() => {
         'type': type,
-        'cx': cx, 'cy': cy, 'cz': cz,
-        'nx': nx, 'ny': ny, 'nz': nz,
-        'extentX': extentX, 'extentZ': extentZ,
+        'cx': cx,
+        'cy': cy,
+        'cz': cz,
+        'nx': nx,
+        'ny': ny,
+        'nz': nz,
+        'extentX': extentX,
+        'extentZ': extentZ,
         'polygonVertices': polygonVertices,
         if (polygon.isNotEmpty) 'polygon': polygon,
       };
@@ -177,7 +206,8 @@ class ScanPlaneInfo {
         extentZ: (j['extentZ'] as num).toDouble(),
         polygonVertices: (j['polygonVertices'] as num?)?.toInt() ?? 0,
         polygon: [
-          for (final v in (j['polygon'] as List? ?? const [])) (v as num).toDouble(),
+          for (final v in (j['polygon'] as List? ?? const []))
+            (v as num).toDouble(),
         ],
       );
 }
