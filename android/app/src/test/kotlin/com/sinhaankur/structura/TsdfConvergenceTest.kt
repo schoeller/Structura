@@ -200,9 +200,11 @@ class TsdfConvergenceTest {
             grid.integrate(wallPacket(grid, 1.0f, depthTs = (100 + i).toLong(), withColor = false))
         }
         val after = surfaceColor(grid)!!
-        // colour-free frames carry no colour vote: the average stays within 2/255
-        assertEquals("colour kept separate from SDF weight", coloured!!.first, after.first, 2f)
-        assertEquals(coloured.second, after.second, 2f)
-        assertEquals(coloured.third, after.third, 2f)
+        // Colour-free frames carry no colour vote. Normalized RGB tolerance is
+        // two 8-bit channel levels (2/255), not two whole normalized units.
+        val colorTolerance = 2f / 255f
+        assertEquals("colour kept separate from SDF weight", coloured!!.first, after.first, colorTolerance)
+        assertEquals(coloured.second, after.second, colorTolerance)
+        assertEquals(coloured.third, after.third, colorTolerance)
     }
 }

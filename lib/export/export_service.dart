@@ -106,10 +106,10 @@ class ExportService {
       case ExportFormat.stl:
         return MeshExporters.encodeStl(m, header: scan.name);
       case ExportFormat.ply:
-        // if the user wants the raw cloud, prefer it; else the mesh
-        final cloud = scan.pointCloud;
-        return (cloud != null && !cloud.isEmpty)
-            ? MeshExporters.encodePlyCloud(cloud)
+        // A meshed scan exports its current processed mesh, consistently with
+        // the viewer, measurement, and OBJ/STL/GLB. Cloud-only scans remain PLY.
+        return m.isEmpty
+            ? MeshExporters.encodePlyCloud(scan.pointCloud ?? PointCloud(positions: Float32List(0)))
             : MeshExporters.encodePlyMesh(m);
       case ExportFormat.glb:
         return GltfExporter.encodeGlb(m, name: scan.name);

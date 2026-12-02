@@ -244,6 +244,8 @@ class _CaptureScreenState extends State<CaptureScreen>
           'weldMerged': m.weldMerged,
           'islandTrianglesDropped': m.islandTrianglesDropped,
           'decimated': m.decimated,
+          'componentsBefore': m.componentsBefore,
+          'componentsAfter': m.componentsAfter,
         });
       }
       if (!_channel.simulate) {
@@ -285,12 +287,14 @@ class _CaptureScreenState extends State<CaptureScreen>
         ),
       );
     } catch (e) {
-      // Never wedge the capture screen on a fuse/process failure — surface it and
-      // let the user retry or cancel.
+      // Native finalization has already torn down ARCore. A Dart timeout or a
+      // decode/process error must not leave a scanning UI over that dead session.
       if (!mounted) return;
       setState(() {
         _finishing = false;
         _processStage = null;
+        _scanning = false;
+        _phase = _CapturePhase.choosing;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not finish the scan: $e')),

@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Milestone 1 tests: immutable session-scoped packets + the owned buffer pool.
@@ -23,28 +24,32 @@ class RawFramePacketTest {
 
     private val settings = CaptureSettings(modeLabel = "test")
 
-    /** Build a packet with OWNED (non-pooled) buffers and a known payload. */
+    private fun buffer(pool: FrameBufferPool?, bytes: Int): PooledBuffer =
+        if (pool == null) PooledBuffer.allocate(bytes)
+        else requireNotNull(pool.acquire(bytes)) { "test packet requires $bytes pooled bytes" }
+
+    /** Build a packet with OWNED buffers and a known payload. */
     private fun packet(
         depthFill: Byte = 0x11,
         pool: FrameBufferPool? = null,
         w: Int = 32, h: Int = 24,
     ): RawFramePacket {
         val depthBytes = w * 2 * h
-        val depth = pool?.acquire(depthBytes) ?: PooledBuffer.allocate(depthBytes)
+        val depth = buffer(pool, depthBytes)
         for (i in 0 until depthBytes) depth.buffer.put((i * 7 + depthFill.toInt()).toByte())
         depth.buffer.flip()
         val confBytes = w * h
-        val conf = pool?.acquire(confBytes) ?: PooledBuffer.allocate(confBytes)
+        val conf = buffer(pool, confBytes)
         for (i in 0 until confBytes) conf.buffer.put((200 - i).toByte())
         conf.buffer.flip()
         val yBytes = w * h
-        val y = pool?.acquire(yBytes) ?: PooledBuffer.allocate(yBytes)
+        val y = buffer(pool, yBytes)
         for (i in 0 until yBytes) y.buffer.put((i * 3).toByte())
         y.buffer.flip()
         val uvBytes = w * h / 2
-        val u = pool?.acquire(uvBytes) ?: PooledBuffer.allocate(uvBytes)
+        val u = buffer(pool, uvBytes)
         u.buffer.put(ByteArray(uvBytes) { 128.toByte() }); u.buffer.flip()
-        val v = pool?.acquire(uvBytes) ?: PooledBuffer.allocate(uvBytes)
+        val v = buffer(pool, uvBytes)
         v.buffer.put(ByteArray(uvBytes) { 60.toByte() }); v.buffer.flip()
         return RawFramePacket(
             packetId = 1,
@@ -71,7 +76,9 @@ class RawFramePacketTest {
 
     @Test
     fun acceptedFramesNeverMutateWhileADelayedWorkerReadsThem() {
-        val pool = FrameBufferPool(maxBuffers = 8)
+        // Five buffers stay checked out by the accepted packet. Churn uses the
+        // OTHER five slots in this SAME pool, releasing and reacquiring them.
+        val pool = FrameBufferPool(maxBuffers = 10)
         val packet = packet(pool = pool)
         val initialHash = packet.contentHash()
         // standalone depth CRC, computed at submit time
@@ -83,11 +90,12 @@ class RawFramePacketTest {
             crc
         }
 
-        // A "worker" that starts late (the lag the old reused buffers broke under).
+        // Hold the worker until AFTER the same-pool recycling churn below.
+        val allowWorkerRead = CountDownLatch(1)
         val workerRead = AtomicLong(-1)
         val workerDone = CountDownLatch(1)
         Thread {
-            Thread.sleep(120) // GL thread keeps acquiring/copying meanwhile
+            allowWorkerRead.await(5, TimeUnit.SECONDS)
             var crc = 0L
             val view = packet.depth.buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
             view.position(0)
@@ -97,19 +105,26 @@ class RawFramePacketTest {
             workerDone.countDown()
         }.start()
 
-        // Meanwhile the GL thread keeps acquiring and OVERWRITING other buffers
-        // with different content (as the next frames would).
         val stop = AtomicBoolean(false)
+        val churnedPackets = AtomicLong()
+        val churnFailure = AtomicReference<Throwable>()
         val churn = Thread {
-            while (!stop.get()) {
-                val p = packet(depthFill = (Math.random() * 255).toInt().toByte(), pool = null)
-                p.depth.buffer.clear()
-                p.depth.buffer.put(ByteArray(p.depthUsedBytes) { (Math.random() * 255).toInt().toByte() })
+            var fill = 0
+            try {
+                while (!stop.get()) {
+                    val p = packet(depthFill = fill.toByte(), pool = pool)
+                    fill = (fill + 37) and 0xFF
+                    check(p.releaseInto(pool)) { "churn packet must return every pooled buffer" }
+                    churnedPackets.incrementAndGet()
+                }
+            } catch (t: Throwable) {
+                churnFailure.set(t)
+                stop.set(true)
             }
         }
         churn.start()
 
-        // Continuously hash the accepted packet while all this runs.
+        // Continuously hash the accepted packet while pooled buffers recycle.
         var stable = true
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
         while (System.nanoTime() < deadline) {
@@ -117,21 +132,43 @@ class RawFramePacketTest {
         }
         stop.set(true)
         churn.join()
+        allowWorkerRead.countDown()
         assertTrue("worker finished", workerDone.await(5, TimeUnit.SECONDS))
-        assertTrue("content hash stayed stable under concurrent churn", stable)
+        assertNull("same-pool churn failed", churnFailure.get())
+        assertTrue("churn actually recycled packets", churnedPackets.get() > 0)
+        assertEquals("accepted five + churn five; no non-pooled fallback", 10, pool.totalAllocated)
+        assertEquals("only the accepted packet remains in flight", 5, pool.inFlight)
+        assertTrue("content hash stayed stable under same-pool recycling", stable)
         assertEquals(
             "delayed worker read exactly the submitted bytes",
             depthCrcAtSubmit, workerRead.get(),
         )
+        assertTrue(packet.releaseInto(pool))
+        assertEquals(0, pool.inFlight)
     }
 
     @Test
     fun packetHashCoversEveryOwnedBuffer() {
         val p = packet()
-        val h1 = p.contentHash()
-        // Mutating any field's CONTENT (before release, test-only) must change the hash.
-        p.depth.buffer.put(0, (p.depth.buffer.get(0) + 1).toByte())
-        assertTrue(h1 != p.contentHash())
+        var previous = p.contentHash()
+        // Mutating any buffer's CONTENT (before release, test-only) must change the hash.
+        val owned = listOf(
+            "depth" to p.depth,
+            "confidence" to p.confidence!!,
+            "Y" to p.cameraYuv!!.y,
+            "U" to p.cameraYuv!!.u,
+            "V" to p.cameraYuv!!.v,
+        )
+        for ((name, buffer) in owned) {
+            buffer.buffer.put(0, (buffer.buffer.get(0) + 1).toByte())
+            val next = p.contentHash()
+            assertTrue("$name content must be covered by packetHash", next != previous)
+            previous = next
+        }
+        // Index 1 is deliberately not one of contentHash()'s 0, 512, 1024… samples.
+        val uv = p.depthToCameraPixels!!
+        uv[1] += 1f
+        assertTrue("every UV float, not only every 512th, must be hashed", p.contentHash() != previous)
     }
 
     // ── pool protocol ────────────────────────────────────────────────────────
@@ -161,9 +198,9 @@ class RawFramePacketTest {
 
     @Test
     fun releaseIntoReturnsEveryOwnedBufferExactlyOnce() {
-        val pool = FrameBufferPool(maxBuffers = 3)
+        val pool = FrameBufferPool(maxBuffers = 5)
         val p = packet(pool = pool)
-        assertEquals(3, pool.inFlight) // depth + conf + y (u,v are packet(...)-allocated? no: pooled too)
+        assertEquals(5, pool.inFlight) // depth + confidence + Y + U + V
         assertTrue(p.releaseInto(pool))
         assertEquals(0, pool.inFlight)
         assertFalse("second releaseInto must not double-return", p.releaseInto(pool))

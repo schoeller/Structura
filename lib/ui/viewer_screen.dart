@@ -402,6 +402,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (!mounted) return;
     setState(() {
       _scan.mesh = cleaned;
+      _scan.pointCloud = cloudFromMesh(cleaned);
+      _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(cleaned);
       _busy = false;
     });
@@ -417,6 +419,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (!mounted) return;
     setState(() {
       _scan.mesh = merged;
+      _scan.pointCloud = cloudFromMesh(merged);
+      _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(merged);
       _busy = false;
     });

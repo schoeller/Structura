@@ -14,6 +14,12 @@ Structura runs entirely on your device.
   access. Scans work identically without it.
 - **Photos access** is requested only when you choose "Save render to Photos,"
   and is used only to write that one image.
+- **Diagnostic frame recordings (optional, off by default).** If you enable
+  "Record frames," Structura persistently stores full-colour camera frames,
+  depth, confidence, poses and capture metadata in its private app storage for
+  replay and quality diagnostics. Manage or delete these recordings in
+  Diagnostics; deleting a linked scan deletes its recording. They never leave
+  the device unless you explicitly share them.
 - **Files you export** go where you send them via the system share sheet
   (Files, AirDrop, another app). Structura doesn't upload them anywhere.
 

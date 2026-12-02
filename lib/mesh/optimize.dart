@@ -113,12 +113,12 @@ class MeshOptimizer {
   /// Remove floating islands smaller than [minTriangles] triangles — the specks
   /// of noise depth sensors throw off. Uses union-find over shared vertices.
   ///
-  /// Component-relative fallback: the corrected Surface-Nets output can be
+  /// Component-relative ceiling: the corrected Surface-Nets output can be
   /// legitimately FRAGMENTED (unobserved cells split the surface into many
-  /// pieces), and a fixed threshold then deletes the scan except one fragment.
-  /// When no component reaches [minTriangles], components under 10% of the
-  /// LARGEST are treated as specks instead — the biggest piece and its real
-  /// neighbours survive; isolated 1–4 triangle specks still drop.
+  /// pieces), and a fixed threshold then deletes real geometry whenever one
+  /// large component exists. Components under 10% of the LARGEST are treated as
+  /// specks when that relative cutoff is lower than [minTriangles] — the biggest
+  /// piece and its real neighbours survive; isolated small specks still drop.
   static MeshData removeSmallIslands(MeshData m, {int minTriangles = 40}) {
     if (m.isEmpty) return m;
     final parent = Int32List(m.vertexCount);
@@ -154,11 +154,11 @@ class MeshOptimizer {
         largestSize = e.value;
       }
     }
-    final anyQualifies = triPerComp.values.any((s) => s >= minTriangles);
-    // when the scan is fragmented below the fixed threshold, fall back to a
-    // size RELATIVE to the largest piece (never 0 — keep at least the largest)
-    final fallbackThreshold = largestSize < 10 ? largestSize : largestSize ~/ 10;
-    final effectiveMin = anyQualifies ? minTriangles : fallbackThreshold;
+    // Cap the absolute cutoff relative to the largest piece (never 0 — keep at
+    // least the largest). Applying the absolute cutoff merely because ONE
+    // component qualifies would still delete every smaller valid fragment.
+    final relativeThreshold = largestSize < 10 ? largestSize : largestSize ~/ 10;
+    final effectiveMin = math.min(minTriangles, relativeThreshold);
     final keep = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
       final root = find(m.indices[t]);

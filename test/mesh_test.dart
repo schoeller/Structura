@@ -55,6 +55,37 @@ void main() {
       expect(m.triangleCount, 12);
     });
 
+    test('island cleanup preserves valid fragments below the absolute cutoff', () {
+      final positions = <double>[];
+      final indices = <int>[];
+      void addFan(int triangles, double offset) {
+        final base = positions.length ~/ 3;
+        positions..add(offset)..add(0)..add(0);
+        for (var i = 0; i <= triangles; i++) {
+          positions..add(offset + i)..add(1)..add(0);
+        }
+        for (var i = 0; i < triangles; i++) {
+          indices..add(base)..add(base + i + 1)..add(base + i + 2);
+        }
+      }
+
+      addFan(20, 0); // largest component
+      addFan(4, 100); // real fragment: 20% of the largest, but below cutoff
+      addFan(1, 200); // isolated speck
+      final mesh = MeshData(
+        positions: Float32List.fromList(positions),
+        indices: Uint32List.fromList(indices),
+      );
+
+      final cleaned = MeshOptimizer.removeSmallIslands(mesh, minTriangles: 10);
+
+      expect(cleaned.triangleCount, 24);
+      expect(cleaned.vertexCount, 28);
+      // The four-triangle fragment still contributes its far extent, while the
+      // one-triangle speck at x=200 is removed.
+      expect(cleaned.dimensions().x, closeTo(104, 1e-6));
+    });
+
     test('decimate reduces triangle count', () {
       // A dense grid: an 8-vert cube is already minimal (12 tris is the
       // floor for a closed box), so decimation needs real density to show.

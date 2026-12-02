@@ -118,6 +118,9 @@ object ScanFusionSelfTest {
         val m10 = ry; val m11 = upy; val m12 = -dir[1]
         val m20 = rz; val m21 = upz; val m22 = -dir[2]
         var q = matToQuat(m00, m01, m02, m10, m11, m12, m20, m21, m22)
+        // World-Y yaw pre-multiplies the look-at orientation; pitch and roll
+        // below are camera-local and therefore post-multiply.
+        if (yaw != 0f) q = quatMul(quatAxis(floatArrayOf(0f, 1f, 0f), yaw), q)
         if (pitch != 0f) q = quatMul(q, quatAxis(floatArrayOf(1f, 0f, 0f), pitch))
         if (roll != 0f) q = quatMul(q, quatAxis(floatArrayOf(0f, 0f, 1f), roll))
         return FramePose(ex, ey, ez, q[0], q[1], q[2], q[3])
@@ -216,13 +219,15 @@ object ScanFusionSelfTest {
     }
 
     internal fun testPoses(): List<FramePose> = listOf(
+        // Positions supply the orbit. Yaw/pitch/roll are additional orientation
+        // offsets, kept small enough to retain the box in the deliberately odd FOV.
         lookPose(0.10f, -0.20f, 0.85f, yawDeg = 8f, pitchDeg = 12f, rollDeg = 5f),
-        lookPose(0.85f, 0.12f, 0.10f, yawDeg = 83f, pitchDeg = -9f, rollDeg = -7f),
+        lookPose(0.85f, 0.12f, 0.10f, yawDeg = 9f, pitchDeg = -9f, rollDeg = -7f),
         lookPose(-0.05f, 0.30f, 0.80f, yawDeg = -14f, pitchDeg = 21f, rollDeg = 3f),
-        lookPose(0.60f, -0.12f, -0.62f, yawDeg = 137f, pitchDeg = 6f, rollDeg = 11f),
-        lookPose(-0.55f, 0.25f, -0.40f, yawDeg = -128f, pitchDeg = 17f, rollDeg = -4f),
+        lookPose(0.60f, -0.12f, -0.62f, yawDeg = 11f, pitchDeg = 6f, rollDeg = 11f),
+        lookPose(-0.55f, 0.25f, -0.40f, yawDeg = -12f, pitchDeg = 17f, rollDeg = -4f),
         lookPose(0.05f, 0.05f, 0.90f, yawDeg = 0f, pitchDeg = 3f, rollDeg = 0f),
-        lookPose(0.30f, -0.30f, 0.55f, yawDeg = 33f, pitchDeg = -22f, rollDeg = 8f),
+        lookPose(0.30f, -0.30f, 0.55f, yawDeg = 13f, pitchDeg = -22f, rollDeg = 8f),
     )
 
     /** Collision-free cell key on a 1 cm lattice for the NN searches. */

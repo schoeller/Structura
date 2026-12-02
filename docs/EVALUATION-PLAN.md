@@ -1,12 +1,22 @@
 # Real-room evaluation plan — Pixel 7a (ARCore Depth, depth-from-motion)
 
-Status: **tooling complete, recordings requested.** Every synthetic and JVM
-gate is green, but per the milestone contract a synthetic pass proves the
-pipeline on ideal input only. The defaults below stay in production until the
-measurements in this plan justify changing them. **No quality verdict — good
-or bad — may be quoted before real recordings exist.**
+Status: **correctness/replay primitives verified locally; R0 device smoke and
+real-room measurements requested.** Current gates: 74 JVM + 104 Flutter tests,
+native fixture repeatability/drift, and Android release build pass. Synthetic
+passes prove ideal-input correctness only. Diagnostics currently provide
+replay counts, timings and digests; the reference/metric calculations below
+still need implementation. Defaults stay unchanged until measurements justify
+them. **No quality verdict — good or bad — may be quoted before real recordings
+exist.**
 
-## 1. Recordings requested (capture checklist, opt-in "Record frames" on)
+## 1. R0 smoke gate, then recordings (opt-in "Record frames" on)
+
+Before the scene matrix, record one short Pixel 7a session with confidence and
+YUV present. Require nonzero recorded frames, no append/close failures, a valid
+recording link, `pool.inFlight == 0` after finish/cancel, strict replay success,
+and matching live/replay mesh and cloud digests through production finish. If
+R0 fails, stop and fix acquisition/finalization before judging scene quality.
+
 
 Record on the Pixel 7a, one folder per capture (the app names and stores them
 under `recordings/<session>/`); keep the raw `.str1` + `.meta.json` pairs:

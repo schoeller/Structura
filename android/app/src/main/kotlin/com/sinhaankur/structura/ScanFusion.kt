@@ -35,7 +35,7 @@ class ScanFusion(
 
     /** Extraction result callback with typed failure reporting. */
     interface ExtractCallback {
-        fun onReady(result: FusionResult)
+        fun onReady(result: FusionResult, recordingPath: String?)
         fun onFailed(code: String, message: String)
     }
 
@@ -59,6 +59,9 @@ class ScanFusion(
 
     private var recording: RecordingWriter? = null
     private var recordingPath: String? = null
+    private var lastRecordingStats: RecordingStats? = null
+    private var recordingFailed = false
+    private var recordingRequested = false
 
     private val coverageBudget = 250_000
     private val previewBudget = 300_000
@@ -94,12 +97,20 @@ class ScanFusion(
     fun configure(settings: CaptureSettings) {
         this.settings = settings
         handler.post {
+            // Configuring a new session abandons any old writer; never append
+            // new-session packets to the previous session's recording.
+            recording?.abort()
+            recording = null
+            recordingPath = null
             // ONE coherent new-session operation: new grid, new integration
             // stats, cleared extraction/packing timings, cleared counters —
             // and a new generation so stale queued work is dropped untouched.
             generation++
             sessionCounters.reset()
             grid = TsdfGrid(settings, sessionCounters)
+            lastRecordingStats = null
+            recordingFailed = false
+            recordingRequested = false
             framesSinceProgress = 0
             framesSinceSnapshot = 0
             avgIntegrateMs = 0f
@@ -111,15 +122,22 @@ class ScanFusion(
 
     /** Opt-in deterministic frame recording for this session. */
     fun beginRecording(path: String) {
+        recordingRequested = true
         handler.post {
+            recordingRequested = true
             try {
                 endRecordingLocked()
+                recordingFailed = false
                 val w = RecordingWriter(path)
-                w.writeSettings(settings)
+                try { w.writeSettings(settings) } catch (t: Throwable) {
+                    w.abort()
+                    throw t
+                }
                 recording = w
                 recordingPath = path
                 FusionLog.i(TAG, "recording to $path (mode=${settings.modeLabel})")
             } catch (t: Throwable) {
+                recordingFailed = true
                 FusionLog.e(TAG, "recording unavailable at $path: ${t.message}")
                 recording = null
                 recordingPath = null
@@ -129,21 +147,69 @@ class ScanFusion(
 
     fun currentRecordingPath(): String? = recordingPath
 
-    private fun endRecordingLocked() {
-        try {
-            recording?.close()
-        } catch (t: Throwable) {
-            FusionLog.e(TAG, "recording close failed: ${t.message}")
-        }
+    private fun endRecordingLocked(): String? {
+        val writer = recording
+        val requested = recordingPath
         recording = null
+        recordingPath = null
+        if (writer == null) {
+            lastRecordingStats = null
+            return null
+        }
+        return try {
+            writer.close()
+            val healthy = writer.stats.complete && !recordingFailed &&
+                requested != null && java.io.File(requested).isFile
+            lastRecordingStats = writer.stats
+            if (healthy) requested else null
+        } catch (t: Throwable) {
+            recordingFailed = true
+            lastRecordingStats = writer.stats
+            FusionLog.e(TAG, "recording close failed: ${t.message}")
+            null
+        }
     }
 
     fun endRecording(onClosed: ((String?) -> Unit)? = null) {
+        handler.post { onClosed?.invoke(endRecordingLocked()) }
+    }
+
+    /**
+     * Close the recording AFTER all queued integration, THEN extract on the same
+     * worker. Only a healthy recording is linked to a successful capture.
+     */
+    fun finalizeCapture(cb: ExtractCallback) {
         handler.post {
-            endRecordingLocked()
-            val p = recordingPath
-            recordingPath = null
-            onClosed?.invoke(p)
+            val healthyRecording = endRecordingLocked()
+            if (recordingFailed || recordingRequested && healthyRecording == null) {
+                cb.onFailed("recording-failed",
+                    "Frame recording failed; the capture was not linked to incomplete evidence.")
+                return@post
+            }
+            finalizeNow(cb, healthyRecording)
+        }
+    }
+
+    private fun finalizeNow(cb: ExtractCallback, recordingPath: String? = null) {
+        val t0 = System.nanoTime()
+        try {
+            if (grid.voxels.isEmpty()) {
+                cb.onFailed("no-frames", "No depth frames were integrated — nothing to extract.")
+                return
+            }
+            val result = SurfaceExtractor.extractAll(grid)
+            lastExtractMs = (System.nanoTime() - t0) / 1e6f
+            if (result.mesh.triangleCount == 0) {
+                cb.onFailed("extract-empty",
+                    "Surface Nets produced no triangles from ${grid.voxels.size} voxels " +
+                        "(${result.mesh.skippedCells} cells had unobserved corners).")
+                return
+            }
+            cb.onReady(result, recordingPath)
+        } catch (t: Throwable) {
+            lastExtractMs = (System.nanoTime() - t0) / 1e6f
+            FusionLog.e(TAG, "finalization failed: ${t.javaClass.simpleName}: ${t.message}")
+            cb.onFailed("extract-failed", "${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -153,10 +219,14 @@ class ScanFusion(
      * pass a strict (exact-oracle) replay read.
      */
     fun abortRecording() {
+        recordingRequested = false
+        recordingFailed = false
         handler.post {
             recording?.abort()
             recording = null
             recordingPath = null
+            recordingRequested = false
+            recordingFailed = false
         }
     }
 
@@ -197,6 +267,7 @@ class ScanFusion(
             counters.droppedQueueFull.incrementAndGet()
             return false
         }
+        counters.submitted.incrementAndGet()
         return true
     }
 
@@ -224,6 +295,7 @@ class ScanFusion(
                 try {
                     it.append(packet)
                 } catch (t: Throwable) {
+                    recordingFailed = true
                     FusionLog.e(TAG, "recording append failed: ${t.message}")
                 }
             }
@@ -269,42 +341,6 @@ class ScanFusion(
     }
 
     // ── finish-path finalization ─────────────────────────────────────────────
-
-    /**
-     * ONE production finalization on the worker: Surface-Nets mesh + its
-     * coherent surface cloud (the cloud IS the mesh's vertices) in a single
-     * [FusionResult]. Extraction failures are TYPED
-     * ([ExtractCallback.onFailed]), never silent-empty: an empty result with a
-     * non-empty field is a failure. Live capture and replay MUST both go
-     * through this path (see [FusionReplay]) so empty-input, failed-frame and
-     * finalization behaviour cannot drift apart.
-     */
-    fun finalize(cb: ExtractCallback) {
-        handler.post {
-            val t0 = System.nanoTime()
-            try {
-                if (grid.voxels.isEmpty()) {
-                    cb.onFailed("no-frames", "No depth frames were integrated — nothing to extract.")
-                    return@post
-                }
-                val result = SurfaceExtractor.extractAll(grid)
-                lastExtractMs = (System.nanoTime() - t0) / 1e6f
-                if (result.mesh.vertexCount == 0) {
-                    cb.onFailed(
-                        "extract-empty",
-                        "Surface Nets produced no vertices from ${grid.voxels.size} voxels " +
-                            "(${result.mesh.skippedCells} cells had unobserved corners).",
-                    )
-                    return@post
-                }
-                cb.onReady(result)
-            } catch (t: Throwable) {
-                lastExtractMs = (System.nanoTime() - t0) / 1e6f
-                FusionLog.e(TAG, "finalization failed: ${t.javaClass.simpleName}: ${t.message}")
-                cb.onFailed("extract-failed", "${t.javaClass.simpleName}: ${t.message}")
-            }
-        }
-    }
 
     /**
      * Raw TSDF field as parallel (keys, sdf, weight) arrays; [onField] runs ON
@@ -361,7 +397,10 @@ class ScanFusion(
             "\"extractMsLast\":$lastExtractMs," +
             "\"packMsLast\":$lastPackMs," +
             "\"poolBuffers\":${pool.totalAllocated}," +
-            "\"poolInFlight\":${pool.inFlight}}"
+            "\"poolInFlight\":${pool.inFlight}," +
+            "\"recordingFailed\":$recordingFailed," +
+            "\"recordingRequested\":$recordingRequested," +
+            "\"recording\":${(recording?.stats ?: lastRecordingStats)?.toJson() ?: "null"}}"
     }
 
     fun reset() {
@@ -369,6 +408,8 @@ class ScanFusion(
             generation++
             endRecordingLocked()
             recordingPath = null
+            recordingRequested = false
+            recordingFailed = false
             sessionCounters.reset()
             grid = TsdfGrid(settings, sessionCounters)
             framesSinceProgress = 0

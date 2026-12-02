@@ -70,7 +70,7 @@ class ReplayOverrides(
 /**
  * FusionReplay — the SHARED replay finalization path.
  *
- * Live capture finalizes through [ScanFusion.finalize]; replay finalizes
+ * Live capture finalizes through [ScanFusion.finalizeCapture]; replay finalizes
  * through [replaySequential], which calls the SAME [SurfaceExtractor.extractAll]
  * production operation and applies the SAME empty-input and failure semantics
  * (`no-frames`, `extract-empty`, `extract-failed`). Replay never re-implements
@@ -98,6 +98,9 @@ object FusionReplay {
         val appliedSettings: CaptureSettings,
         val overridesJson: String,
         val voxels: Int,
+        /** Total packet integration time, excluding extraction. */
+        val integrationMs: Float,
+        /** Surface extraction time only; zero when extraction was not attempted. */
         val extractMs: Float,
         val truncatedRecording: Boolean,
     ) {
@@ -115,6 +118,7 @@ object FusionReplay {
             b.append(",\"points\":${result?.cloudCount ?: 0}")
             meshSha256?.let { b.append(",\"meshSha256\":\"$it\"") }
             cloudSha256?.let { b.append(",\"cloudSha256\":\"$it\"") }
+            b.append(",\"integrationMs\":$integrationMs")
             b.append(",\"extractMs\":$extractMs")
             b.append(",\"truncatedRecording\":$truncatedRecording")
             b.append(",\"recordingSettings\":${recordingSettings.toJson()}")
@@ -142,16 +146,40 @@ object FusionReplay {
         overrides: ReplayOverrides = ReplayOverrides(),
         truncatedRecording: Boolean = false,
         onPacketConsumed: (RawFramePacket) -> Unit = {},
+    ): Result = replaySequential(
+        packets, recordingSettings, overrides, { truncatedRecording }, onPacketConsumed)
+
+    /**
+     * Stream directly from a recording without closing it. Truncation is read
+     * after consumption, when a recovering source can actually know its state.
+     */
+    fun replaySequential(
+        source: RecordingSource,
+        overrides: ReplayOverrides = ReplayOverrides(),
+        onPacketConsumed: (RawFramePacket) -> Unit = {},
+    ): Result = replaySequential(
+        generateSequence { source.next() }.takeWhile { it != null }.map { it!! },
+        source.settings, overrides, { source.truncated }, onPacketConsumed)
+
+    private fun replaySequential(
+        packets: Sequence<RawFramePacket>,
+        recordingSettings: CaptureSettings,
+        overrides: ReplayOverrides,
+        truncatedRecording: () -> Boolean,
+        onPacketConsumed: (RawFramePacket) -> Unit,
     ): Result {
         val applied = overrides.applyTo(recordingSettings)
         val grid = TsdfGrid(applied)
         var frames = 0
         var integrated = 0
         var failed = 0
-        val t0 = System.nanoTime()
+        var integrationMs = 0f
         for (p in packets) {
             frames++
+            val started = System.nanoTime()
             try {
+                // Provenance stays on p.settings; effective settings govern all
+                // stateful grid operations, including key quantization and caps.
                 grid.integrate(p, applied)
                 integrated++
             } catch (t: Throwable) {
@@ -160,38 +188,41 @@ object FusionReplay {
                     "FusionReplay",
                     "frame $frames integration failed: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
+                integrationMs += (System.nanoTime() - started) / 1e6f
                 onPacketConsumed(p) // release/drop before the next frame is read
             }
         }
-        val extractMs = (System.nanoTime() - t0) / 1e6f
-
+        val truncated = truncatedRecording()
         if (grid.voxels.isEmpty()) {
             return Result(
                 frames, integrated, failed, null, "no-frames",
                 "No depth frames were integrated — nothing to extract.",
                 recordingSettings, applied, overrides.toJson(),
-                0, extractMs, truncatedRecording)
+                0, integrationMs, 0f, truncated)
         }
+        val extractionStarted = System.nanoTime()
         val fr = try {
             SurfaceExtractor.extractAll(grid)
         } catch (t: Throwable) {
+            val extractMs = (System.nanoTime() - extractionStarted) / 1e6f
             return Result(
                 frames, integrated, failed, null, "extract-failed",
                 "${t.javaClass.simpleName}: ${t.message}",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, extractMs, truncatedRecording)
+                grid.voxels.size, integrationMs, extractMs, truncated)
         }
-        if (fr.mesh.vertexCount == 0) {
+        val extractMs = (System.nanoTime() - extractionStarted) / 1e6f
+        if (fr.mesh.triangleCount == 0) {
             return Result(
                 frames, integrated, failed, null, "extract-empty",
-                "Surface Nets produced no vertices from ${grid.voxels.size} voxels " +
+                "Surface Nets produced no triangles from ${grid.voxels.size} voxels " +
                     "(${fr.mesh.skippedCells} cells had unobserved corners).",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, extractMs, truncatedRecording)
+                grid.voxels.size, integrationMs, extractMs, truncated)
         }
         return Result(
             frames, integrated, failed, fr, null, null,
             recordingSettings, applied, overrides.toJson(),
-            grid.voxels.size, extractMs, truncatedRecording)
+            grid.voxels.size, integrationMs, extractMs, truncated)
     }
 }

@@ -23,6 +23,11 @@ fun sha256Hex(bytes: ByteArray): String {
  * Surface-Nets extraction over a [TsdfGrid], plus the ONE coherent
  * reconstruction result: mesh AND surface cloud from a single pass.
  *
+ * Lattice convention: a voxel key (i,j,k) owns [i·vs,(i+1)·vs) on each axis,
+ * but its SDF sample is at the voxel CENTRE ((i+0.5)·vs, …). Consequently a
+ * dual cell keyed by (i,j,k) spans the eight neighbouring centres from
+ * ((i+0.5)·vs, …) through ((i+1.5)·vs, …), not the primal voxel corners.
+ *
  * Correctness contract (each point is pinned by a JVM test):
  *
  *  1. Quads are emitted ONLY for sign-changing SHARED PRIMAL EDGES. The
@@ -30,8 +35,10 @@ fun sha256Hex(bytes: ByteArray): String {
  *     have vertices — which stitches interior sheets through solid regions.
  *  2. Normals are OUTWARD for the engine's SDF convention (sdf = t − z:
  *     negative = free space, positive = inside the solid): outward = −∇sdf,
- *     central differences with a deterministic crossing-edge fallback —
- *     normals are always finite and unit-length.
+ *     central differences with a deterministic crossing-edge fallback. If the
+ *     local signed samples are symmetric and no direction is defined, the
+ *     normal is explicitly zero rather than an arbitrary axis; otherwise
+ *     normals are finite and unit-length.
  *  3. Quad winding is derived deterministically from each primal edge's AXIS
  *     and ENDPOINT SIGNS (the outward reference direction along the edge), not
  *     from an average vertex normal that may be unavailable or inconsistent.
@@ -164,12 +171,14 @@ object SurfaceExtractor {
                 val va = corners[a]!!; val vb = corners[b]!!
                 if ((va.sdf < 0f) != (vb.sdf < 0f)) {
                     val t = (va.sdf / (va.sdf - vb.sdf)).coerceIn(0f, 1f)
-                    val ax = (xi + (a and 1)) * vs
-                    val ay = (yi + (a shr 1 and 1)) * vs
-                    val az = (zi + (a shr 2 and 1)) * vs
-                    val bx = (xi + (b and 1)) * vs
-                    val by = (yi + (b shr 1 and 1)) * vs
-                    val bz = (zi + (b shr 2 and 1)) * vs
+                    // SDF values live at voxel CENTRES. The dual cell spans
+                    // centre (xi,yi,zi) through centre (xi+1,yi+1,zi+1).
+                    val ax = (xi + (a and 1) + 0.5f) * vs
+                    val ay = (yi + (a shr 1 and 1) + 0.5f) * vs
+                    val az = (zi + (a shr 2 and 1) + 0.5f) * vs
+                    val bx = (xi + (b and 1) + 0.5f) * vs
+                    val by = (yi + (b shr 1 and 1) + 0.5f) * vs
+                    val bz = (zi + (b shr 2 and 1) + 0.5f) * vs
                     px += ax + t * (bx - ax)
                     py += ay + t * (by - ay)
                     pz += az + t * (bz - az)
@@ -183,13 +192,14 @@ object SurfaceExtractor {
                 e += 2
             }
             if (n > 0) {
-                var nl = sqrt(fnx * fnx + fny * fny + fnz * fnz)
-                if (nl < 1e-9f) { fnx = 0f; fny = 1f; fnz = 0f; nl = 1f }
+                val nl = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                if (nl > 1e-9f) { fnx /= nl; fny /= nl; fnz /= nl }
+                else { fnx = 0f; fny = 0f; fnz = 0f } // genuinely ambiguous: no invented +Y
                 val cr = if (colN > 0) rS / colN else TsdfGrid.NEUTRAL_R
                 val cg = if (colN > 0) gS / colN else TsdfGrid.NEUTRAL_G
                 val cb = if (colN > 0) bS / colN else TsdfGrid.NEUTRAL_B
                 cellVert[cellKey] = duals.size
-                duals.add(DualVertex(px / n, py / n, pz / n, fnx / nl, fny / nl, fnz / nl, cr, cg, cb))
+                duals.add(DualVertex(px / n, py / n, pz / n, fnx, fny, fnz, cr, cg, cb))
             }
         }
 
@@ -204,9 +214,12 @@ object SurfaceExtractor {
             val d = duals[i]
             positions[i * 3] = d.x; positions[i * 3 + 1] = d.y; positions[i * 3 + 2] = d.z
             var nx = 0f; var ny = 0f; var nz = 0f; var got = true
-            val bx = Math.round(d.x / vs)
-            val by = Math.round(d.y / vs)
-            val bz = Math.round(d.z / vs)
+            // Invert the centre-sample coordinate (i+0.5)·vs, including for
+            // negative positions. round(d/vs) would select a primal corner and
+            // reintroduce the old half-voxel bias.
+            val bx = Math.round(d.x / vs - 0.5f)
+            val by = Math.round(d.y / vs - 0.5f)
+            val bz = Math.round(d.z / vs - 0.5f)
             val sPos = grid.voxelAt(bx + 1, by, bz)?.sdf
             val sNeg = grid.voxelAt(bx - 1, by, bz)?.sdf
             val sPosY = grid.voxelAt(bx, by + 1, bz)?.sdf
@@ -235,6 +248,10 @@ object SurfaceExtractor {
         var idxLen = 0
         var quadCount = 0
         var visitedEdges = 0
+        // Area, not just cross-product length: this scales as voxelSize² and
+        // remains meaningful for both millimetre and room-scale lattices.
+        val minTriangleArea = vs.toDouble() * vs.toDouble() * 1e-6
+        val minTriangleAreaSq = minTriangleArea * minTriangleArea
 
         fun pushIndex(i: Int) {
             if (idxLen == idxArr.size) {
@@ -243,6 +260,22 @@ object SurfaceExtractor {
                 idxArr = grown
             }
             idxArr[idxLen++] = i
+        }
+
+        fun pushNonDegenerateTriangle(a: Int, b: Int, c: Int) {
+            // Double precision avoids underflow and cancellation at small vs.
+            val ux = positions[b * 3].toDouble() - positions[a * 3]
+            val uy = positions[b * 3 + 1].toDouble() - positions[a * 3 + 1]
+            val uz = positions[b * 3 + 2].toDouble() - positions[a * 3 + 2]
+            val vx = positions[c * 3].toDouble() - positions[a * 3]
+            val vy = positions[c * 3 + 1].toDouble() - positions[a * 3 + 1]
+            val vz = positions[c * 3 + 2].toDouble() - positions[a * 3 + 2]
+            val cx = uy * vz - uz * vy
+            val cy = uz * vx - ux * vz
+            val cz = ux * vy - uy * vx
+            val areaSq = (cx * cx + cy * cy + cz * cz) * 0.25
+            if (!areaSq.isFinite() || areaSq <= minTriangleAreaSq) return
+            pushIndex(a); pushIndex(b); pushIndex(c)
         }
 
         fun cellVertexAt(x: Int, y: Int, z: Int): Int? = cellVert[grid.keyFromIndices(x, y, z)]
@@ -274,11 +307,11 @@ object SurfaceExtractor {
                 0 -> gx; 1 -> gy; else -> gz
             }
             if (axisComponent * ref < 0f) {
-                pushIndex(q0); pushIndex(q2); pushIndex(q1)
-                pushIndex(q0); pushIndex(q3); pushIndex(q2)
+                pushNonDegenerateTriangle(q0, q2, q1)
+                pushNonDegenerateTriangle(q0, q3, q2)
             } else {
-                pushIndex(q0); pushIndex(q1); pushIndex(q2)
-                pushIndex(q0); pushIndex(q2); pushIndex(q3)
+                pushNonDegenerateTriangle(q0, q1, q2)
+                pushNonDegenerateTriangle(q0, q2, q3)
             }
             quadCount++
         }
@@ -340,13 +373,34 @@ object SurfaceExtractor {
             }
         }
 
+        // Pass 1 can create a dual vertex at an observed boundary whose four
+        // neighbouring cells are incomplete. Such a vertex has no quad and must
+        // not leak into either artifact. Compact in original sorted-cell order,
+        // then remap every triangle index so output remains byte-deterministic.
+        val remap = IntArray(duals.size) { -1 }
+        for (i in 0 until idxLen) remap[idxArr[i]] = 0
+        var vertexCount = 0
+        for (old in remap.indices) {
+            if (remap[old] == 0) remap[old] = vertexCount++
+        }
+        val compactPositions = FloatArray(vertexCount * 3)
+        val compactNormals = FloatArray(vertexCount * 3)
+        val compactColors = ByteArray(vertexCount * 4)
+        for (old in remap.indices) {
+            val new = remap[old]
+            if (new < 0) continue
+            positions.copyInto(compactPositions, new * 3, old * 3, old * 3 + 3)
+            normals.copyInto(compactNormals, new * 3, old * 3, old * 3 + 3)
+            colors.copyInto(compactColors, new * 4, old * 4, old * 4 + 4)
+        }
+        val indices = IntArray(idxLen) { remap[idxArr[it]] }
         val mesh = MeshResult(
-            positions, normals, colors, idxArr.copyOf(idxLen),
+            compactPositions, compactNormals, compactColors, indices,
             quadCount, skippedCells, visitedCells, visitedEdges)
 
-        // ONE coherent surface: the cloud IS the mesh's vertices (interpolated
-        // zero crossings with fused colours). No second voxel-centre layer.
-        return FusionResult(mesh, positions.copyOf(), colors.copyOf())
+        // ONE coherent surface: the cloud IS the compacted mesh's vertex set,
+        // not a second layer and never a collection of unreferenced duals.
+        return FusionResult(mesh, compactPositions.copyOf(), compactColors.copyOf())
     }
 
     /**

@@ -122,7 +122,7 @@ class CaptureChannel {
   /// applies and echoes them as a `startInfo` event). [record] opts into the
   /// STR1 frame recording under [recordDir] for deterministic replay.
   Future<void> start({
-    CaptureMode mode = CaptureMode.room,
+    required CaptureMode mode,
     double? voxelSizeMeters,
     double? minDepthMeters,
     double? maxDepthMeters,

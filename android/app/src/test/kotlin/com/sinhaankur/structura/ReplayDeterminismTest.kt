@@ -1,8 +1,10 @@
 package com.sinhaankur.structura
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -153,6 +155,8 @@ class ReplayDeterminismTest {
         assertEquals(2, none.frames)
         assertEquals(2, none.integrated, ) // integrated without error, but empty
         assertEquals("no-frames", none.failureCode)
+        assertEquals("no extraction is attempted for an empty grid", 0f, none.extractMs, 0f)
+        assertTrue(none.reportJson().contains("\"integrationMs\":"))
         assertTrue(none.recordingSettings == s)
 
         // some frames empty: real frames still produce geometry, empties are
@@ -276,6 +280,13 @@ class ReplayDeterminismTest {
             val salvaged = RecordingReader.readRecovering(tmp.absolutePath)
             assertEquals(3, salvaged.packets.size)
             assertTrue(salvaged.truncated)
+            val replayed = RecordingReader.open(
+                tmp.absolutePath, RecordingReader.ReadMode.RECOVER_INCOMPLETE).use { src ->
+                FusionReplay.replaySequential(src)
+            }
+            assertEquals(3, replayed.frames)
+            assertTrue("source truncation is sampled after streaming", replayed.truncatedRecording)
+            assertTrue(replayed.reportJson().contains("\"truncatedRecording\":true"))
             // strict still refuses
             assertThrows(RecordingException::class.java) {
                 RecordingReader.read(tmp.absolutePath)
@@ -292,7 +303,68 @@ class ReplayDeterminismTest {
         }
     }
 
+    @Test
+    fun voxelSizeOverrideProducesValidCoherentGeometry() {
+        val s = CaptureSettings(modeLabel = "override-voxel", voxelSizeMeters = 0.005f)
+        val packets = buildPackets(s)
+        val tmp = File.createTempFile("structura-override-voxel", ".str1")
+        try {
+            writeRecording(tmp.absolutePath, s, packets)
+            val outcome = RecordingReader.open(tmp.absolutePath).use { src ->
+                FusionReplay.replaySequential(
+                    generateSequence { src.next() }.takeWhile { it != null }.map { it!! },
+                    src.settings, ReplayOverrides(voxelSizeMeters = 0.03f))
+            }
+            assertNull("coarse replay must finalize: ${outcome.failureMessage}", outcome.failureCode)
+            assertNotNull(outcome.result)
+            val result = outcome.result!!
+            assertTrue(result.mesh.triangleCount > 0)
+            assertEquals(result.mesh.vertexCount, result.cloudCount)
+            for (index in result.mesh.indices) {
+                assertTrue(index >= 0 && index < result.mesh.vertexCount)
+            }
+        } finally {
+            tmp.delete()
+            File(tmp.parent, tmp.name + ".meta.json").delete()
+        }
+    }
+
     // ── fixture export for the Dart-side contract tests ─────────────────────
+
+    /** Build the golden recording without wall-clock provenance. The general
+     * packet helper deliberately uses System.nanoTime(); persisting that value
+     * would make STR1 differ on every otherwise identical fixture export. */
+    private fun deterministicFixturePackets(settings: CaptureSettings): List<RawFramePacket> =
+        ScanFusionSelfTest.testPoses().mapIndexed { index, pose ->
+            val frame = ScanFusionSelfTest.renderFrame(pose)
+            val timestamp = index.toLong() + 1L
+            val depth = PooledBuffer.allocate(frame.depth.size).apply {
+                buffer.put(frame.depth)
+                buffer.flip()
+            }
+            RawFramePacket(
+                packetId = timestamp,
+                frameTimestampNanos = timestamp,
+                depthTimestampNanos = timestamp,
+                cameraTimestampNanos = 0,
+                trackingState = TrackingStates.TRACKING,
+                pose = pose,
+                depthIntrinsics = Intrinsics(
+                    ScanFusionSelfTest.FX, ScanFusionSelfTest.FY,
+                    ScanFusionSelfTest.CX, ScanFusionSelfTest.CY,
+                    ScanFusionSelfTest.W, ScanFusionSelfTest.H),
+                cpuIntrinsics = null,
+                depth = depth,
+                depthWidth = ScanFusionSelfTest.W,
+                depthHeight = ScanFusionSelfTest.H,
+                depthRowStride = ScanFusionSelfTest.W * 2,
+                confidence = null,
+                confidenceRowStride = 0,
+                cameraYuv = null,
+                depthToCameraPixels = null,
+                settings = settings,
+            )
+        }
 
     /**
      * Run with `STRUCTURA_FIXTURES_DIR=<abs path>` to (re)generate the blobs
@@ -305,7 +377,7 @@ class ReplayDeterminismTest {
         val dir = System.getenv("STRUCTURA_FIXTURES_DIR") ?: return
         val out = File(dir).apply { mkdirs() }
         val s = CaptureSettings(modeLabel = "fixture", voxelSizeMeters = 0.005f)
-        val packets = buildPackets(s)
+        val packets = deterministicFixturePackets(s)
         val grid = integrateAll(packets)
         val fr = SurfaceExtractor.extractAll(grid)
         val mesh = fr.mesh

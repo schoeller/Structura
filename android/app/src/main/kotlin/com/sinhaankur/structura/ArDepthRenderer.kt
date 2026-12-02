@@ -24,6 +24,29 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.tan
 
+/** Pure plane I/O kept separate from the Android renderer for JVM contract tests. */
+internal object AcquisitionPlaneIO {
+  fun requiredBytes(rowStride: Int, pixelStride: Int, width: Int, height: Int): Int {
+    require(width > 0 && height > 0) { "plane dimensions must be positive" }
+    require(rowStride > 0 && pixelStride > 0) { "plane strides must be positive" }
+    return Math.addExact(
+        Math.multiplyExact(rowStride, height - 1),
+        Math.multiplyExact(pixelStride, width))
+  }
+
+  fun copyInto(dst: ByteBuffer, src: ByteBuffer, bytes: Int) {
+    require(bytes >= 0 && bytes <= src.capacity() && bytes <= dst.capacity()) {
+      "Plane copy must fit source and owned destination exactly"
+    }
+    val dup = src.duplicate()
+    dup.position(0)
+    dup.limit(bytes)
+    dst.clear()
+    dst.put(dup)
+    dst.flip()
+  }
+}
+
 /**
  * ArDepthRenderer — the GL loop behind the capture screen's platform view.
  *
@@ -200,9 +223,10 @@ class ArDepthRenderer(
       // Real mesh + coherent surface cloud from ONE production finalization.
       // Extraction failures are TYPED — the plugin turns them into a
       // PlatformException with a code the Dart side maps to a CaptureFailure.
-      plugin.fusion.finalize(object : ScanFusion.ExtractCallback {
-        override fun onReady(result: FusionResult) {
+      plugin.fusion.finalizeCapture(object : ScanFusion.ExtractCallback {
+        override fun onReady(result: FusionResult, recordingPath: String?) {
           plugin.fusion.diagnostics { diag ->
+            finishReq.recordingPath = recordingPath
             finishReq.complete(
                 StmCodec.encodeStm1(
                     result.mesh.positions, result.mesh.normals,
@@ -218,9 +242,8 @@ class ArDepthRenderer(
           finishReq.fail(code, message)
         }
       })
-      // FIFO note: endRecording lands after every queued append (the worker is
-      // FIFO), so the recording file is complete when it closes.
-      plugin.fusion.endRecording { path -> finishReq.recordingPath = path }
+      // finalizeCapture closes the recording before extracting and supplies the
+      // healthy path in onReady; no independently ordered endRecording callback.
       closeSession()
       return
     }
@@ -243,6 +266,13 @@ class ArDepthRenderer(
   }
 
   private fun openSession() {
+    // A renderer instance can serve multiple scans: none of the previous
+    // session's freshness, depth, loop-closure, or config-log state may leak.
+    lastRawDepthTs = 0L
+    depthSeen = false
+    loopTracker.reset()
+    loopNotified = false
+    loggedAppliedConfig = false
     try {
       val s = Session(activity)
       // Depth precision: restrict camera configs to depth-capable ones
@@ -514,17 +544,19 @@ class ArDepthRenderer(
         var yRow = 0; var uRow = 0; var vRow = 0
         var yPix = 1; var uPix = 1; var vPix = 1
         var camW = 0; var camH = 0
-        var yBytes = 0; var uvBytes = 0
+        var yBytes = 0; var uBytes = 0; var vBytes = 0
         if (camImage != null) {
           val yP = camImage.planes[0]; val uP = camImage.planes[1]; val vP = camImage.planes[2]
           camW = camImage.width; camH = camImage.height
           yRow = yP.rowStride; uRow = uP.rowStride; vRow = vP.rowStride
           yPix = yP.pixelStride; uPix = uP.pixelStride; vPix = vP.pixelStride
-          yBytes = yRow * (camH - 1) + yPix * camW
-          uvBytes = uRow * (camH / 2 - 1) + uPix * (camW / 2)
+          yBytes = AcquisitionPlaneIO.requiredBytes(yRow, yPix, camW, camH)
+          // YUV_420_888 chroma planes have independent layouts on real devices.
+          uBytes = AcquisitionPlaneIO.requiredBytes(uRow, uPix, camW / 2, camH / 2)
+          vBytes = AcquisitionPlaneIO.requiredBytes(vRow, vPix, camW / 2, camH / 2)
           yBuf = pool.acquire(yBytes) ?: return dropNoBuffer(confImage, camImage)
-          uBuf = pool.acquire(uvBytes) ?: return dropNoBuffer(confImage, camImage)
-          vBuf = pool.acquire(uvBytes) ?: return dropNoBuffer(confImage, camImage)
+          uBuf = pool.acquire(uBytes) ?: return dropNoBuffer(confImage, camImage)
+          vBuf = pool.acquire(vBytes) ?: return dropNoBuffer(confImage, camImage)
         }
 
         // ── all buffers owned — copy ─────────────────────────────────────────
@@ -534,8 +566,8 @@ class ArDepthRenderer(
         }
         if (camImage != null && yBuf != null && uBuf != null && vBuf != null) {
           copyInto(yBuf.buffer, camImage.planes[0].buffer, yBytes)
-          copyInto(uBuf.buffer, camImage.planes[1].buffer, uvBytes)
-          copyInto(vBuf.buffer, camImage.planes[2].buffer, uvBytes)
+          copyInto(uBuf.buffer, camImage.planes[1].buffer, uBytes)
+          copyInto(vBuf.buffer, camImage.planes[2].buffer, vBytes)
         }
 
         // ── depth→CPU-image colour mapping, straight from ARCore ────────────
@@ -654,12 +686,7 @@ class ArDepthRenderer(
   }
 
   private fun copyInto(dst: ByteBuffer, src: java.nio.ByteBuffer, bytes: Int) {
-    val dup = src.duplicate()
-    dup.position(0)
-    dup.limit(minOf(dup.capacity(), bytes))
-    dst.clear()
-    dst.put(dup)
-    dst.flip()
+    AcquisitionPlaneIO.copyInto(dst, src, bytes)
   }
 
   @Volatile private var depthSeen = false

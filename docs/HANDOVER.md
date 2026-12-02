@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-01 · Main: `64efcd7` · Latest release: **v0.2.2**
+Date: 2026-12-02 · Branch: `correctness-and-replay` · Base: `3817e718` · Local release: **v0.3.0 + uncommitted correctness work**
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -78,16 +78,15 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 
 ```bash
 flutter analyze   # 0 errors; issue count at baseline parity (127)
-flutter test      # 99 passing (invariants, store, native→Dart fixture contract, dedrift opt-in)
-cd android && ./gradlew :app:testDebugUnitTest   # 40 passing: back-projection (5 mm +
-#   30 mm-class scenes), projective integration, TSDF convergence, Surface-Nets
-#   topology, packet ownership, recording health, replay determinism
+flutter test      # 104 passing (invariants, store, native→Dart fixtures, recording UX)
+cd android && ./gradlew :app:testDebugUnitTest   # 74 passing: geometry/DDA/projective,
+#   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
-# Regenerate the native→Dart test fixtures after engine changes (scene.json
-# carries the SHA-256 digests the Dart contract test verifies):
-STRUCTURA_FIXTURES_DIR=$PWD/test/fixtures \
-  ./gradlew :app:testDebugUnitTest --tests '*ReplayDeterminismTest*'
+# Regenerate native→Dart fixtures after engine changes (run from repository root;
+# scene.json carries SHA-256 digests checked by the Dart contract tests):
+(cd android && STRUCTURA_FIXTURES_DIR="$PWD/../test/fixtures" \
+  ./gradlew :app:testDebugUnitTest --tests '*ReplayDeterminismTest*')
 ```
 
 Both suites are HARD GATES in `.github/workflows/android-apk.yml` (Dart tests
@@ -105,19 +104,21 @@ and the JVM suite run before the APK build on every push/PR/tag).
 
 ## 6. Open work (priority order)
 
-1. **Real-session evaluation (top)** — the recording/replay tooling is
-   complete and usable from Diagnostics (list, replay, baseline-vs-variant,
-   share, delete). What remains: record the real capture sessions listed in
-   `docs/EVALUATION-PLAN.md` on a Pixel 7a, replay them, and report the
-   measured metrics. **Recordings are explicitly requested — no quality
-   verdict (good or bad) exists until they run**, and synthetic passes prove
-   only ideal-input correctness.
-2. **Measured ablations on real recordings** — Diagnostics supports baseline
-   vs one changed setting; `CaptureSettings`/`ReplayOverrides` expose
-   `integrationMode` (ray-band vs projective voxel-center),
-   `minConfidence`, `minIncidenceCos`, `edgePolicy`/`edgeWeight`, depth range
-   and voxel size. Defaults change only from the numbers
-   (`docs/EVALUATION-PLAN.md` §4 decision record).
+1. **Real-session R0 smoke gate (top)** — recording/replay primitives are
+   implemented and usable from Diagnostics (list, replay, baseline-vs-variant,
+   share, delete). Record a short Pixel 7a session with confidence/YUV enabled:
+   require nonzero recorded frames, zero append/close failures, empty buffer
+   pool after finish/cancel, a valid recording link, strict replay success, and
+   matching live/replay mesh+cloud digests through production finish. Until R0
+   runs, no quality verdict exists and synthetic passes prove ideal-input
+   correctness only.
+2. **Measured real-room evaluation** — implement and run the reference/metric
+   collection in `docs/EVALUATION-PLAN.md`: current diagnostics report counts,
+   timings and digests, not wall RMS/p95/thickness, known-span error, right
+   angles or region completeness. `ReplayOverrides` expose integration/filter/
+   range/voxel choices; defaults change only from real measured results.
+   Partial-recording salvage remains explicitly disabled until a labelled
+   `RECOVER_INCOMPLETE` channel action exists.
 3. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
    (analysis always reported, viewer banner is the explicit path); re-enable
    automatically only when a measured registration improvement is shown.

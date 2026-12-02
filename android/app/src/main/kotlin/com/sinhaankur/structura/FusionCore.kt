@@ -9,6 +9,69 @@ import kotlin.math.floor
 import kotlin.math.sqrt
 
 /**
+ * Amanatides–Woo traversal over the centre-sampled voxel lattice.
+ *
+ * [origin] is the world-space ray origin at absolute ray parameter zero and
+ * [t0]/[t1] are absolute parameters. Internally every boundary time is relative
+ * to the point at [t0], so a distant wall cannot turn its truncation band into
+ * a walk from the camera. A tied edge/corner crossing advances all tied axes at
+ * once; zero direction components never step and never generate a crossing.
+ * The cell containing [t0] is visited, while a cell entered exactly at [t1] is
+ * not (the traversal has zero length in that cell).
+ */
+internal object VoxelDda {
+    inline fun traverse(
+        origin: FloatArray,
+        direction: FloatArray,
+        t0: Float,
+        t1: Float,
+        voxelSize: Float,
+        visit: (Int, Int, Int) -> Unit,
+    ) {
+        require(origin.size == 3 && direction.size == 3)
+        require(voxelSize > 0f && voxelSize.isFinite())
+        require(t0.isFinite() && t1.isFinite() && t1 >= t0)
+        if (t1 == t0) return
+
+        val startX = origin[0] + t0 * direction[0]
+        val startY = origin[1] + t0 * direction[1]
+        val startZ = origin[2] + t0 * direction[2]
+        var ix = floor(startX / voxelSize).toInt()
+        var iy = floor(startY / voxelSize).toInt()
+        var iz = floor(startZ / voxelSize).toInt()
+        val stepX = if (direction[0] > 0f) 1 else if (direction[0] < 0f) -1 else 0
+        val stepY = if (direction[1] > 0f) 1 else if (direction[1] < 0f) -1 else 0
+        val stepZ = if (direction[2] > 0f) 1 else if (direction[2] < 0f) -1 else 0
+
+        // Relative to startX/startY/startZ, hence t = 0 at absolute t0.
+        var tMaxX = if (stepX == 0) Float.POSITIVE_INFINITY else
+            ((ix + (if (stepX > 0) 1 else 0)) * voxelSize - startX) / direction[0]
+        var tMaxY = if (stepY == 0) Float.POSITIVE_INFINITY else
+            ((iy + (if (stepY > 0) 1 else 0)) * voxelSize - startY) / direction[1]
+        var tMaxZ = if (stepZ == 0) Float.POSITIVE_INFINITY else
+            ((iz + (if (stepZ > 0) 1 else 0)) * voxelSize - startZ) / direction[2]
+        val tDeltaX = if (stepX == 0) Float.POSITIVE_INFINITY else voxelSize / abs(direction[0])
+        val tDeltaY = if (stepY == 0) Float.POSITIVE_INFINITY else voxelSize / abs(direction[1])
+        val tDeltaZ = if (stepZ == 0) Float.POSITIVE_INFINITY else voxelSize / abs(direction[2])
+        val end = t1 - t0
+        var t = 0f
+
+        while (t < end) {
+            visit(ix, iy, iz)
+            val next = minOf(tMaxX, tMaxY, tMaxZ)
+            if (!next.isFinite() || next >= end) break
+
+            // Advancing just one arm at a tie would add arbitrary zero-length
+            // side cells and make diagonal traversal depend on axis ordering.
+            if (tMaxX == next) { ix += stepX; tMaxX += tDeltaX }
+            if (tMaxY == next) { iy += stepY; tMaxY += tDeltaY }
+            if (tMaxZ == next) { iz += stepZ; tMaxZ += tDeltaZ }
+            t = next
+        }
+    }
+}
+
+/**
  * FusionCore — the PURE-Kotlin fusion engine: immutable frame packets, the
  * owned buffer pool, the TSDF grid, Surface-Nets extraction, and the
  * surface-only cloud packing.
@@ -541,10 +604,14 @@ class RawFramePacket(
         }
         depthToCameraPixels?.let {
             crc = crc32Byte(crc, 0x77)
-            var i = 0
-            while (i < it.size) {
-                crc = crc.mix(java.lang.Float.floatToIntBits(it[i]).toLong())
-                i += 512 // stride the hash: full float hashing is test-only cost we don't need
+            for (value in it) {
+                // Feed every float through CRC32 instead of the lossy diagnostic
+                // mix(): a long UV array must not shift earlier plane hashes out.
+                var bits = java.lang.Float.floatToIntBits(value)
+                repeat(4) {
+                    crc = crc32Byte(crc, bits and 0xFF)
+                    bits = bits ushr 8
+                }
             }
         }
         return crc
@@ -651,8 +718,11 @@ class IntegrationStats {
 // ── TSDF grid ────────────────────────────────────────────────────────────────
 
 /**
- * TSDF voxel field. Convention: **sdf = t − z** — negative toward the camera
- * (free space), positive behind the measured surface (inside the solid).
+ * TSDF voxel field. Lattice key (i,j,k) owns [i·vs,(i+1)·vs) on each axis;
+ * the represented sample is always its centre ((i+0.5)·vs, …). In RAY_BAND,
+ * **sdf = t − z**; in VOXEL_CENTER it is centreCameraZ − projected measured Z.
+ * Both use negative toward the camera (free space), positive behind the
+ * measured surface (inside the solid).
  * Weight-saturated voxels keep updating through a bounded-rate incremental
  * weighted average, and colour carries its own weight so colour-free frames
  * never dilute a coloured voxel.
@@ -670,11 +740,6 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
     val voxels = HashMap<Long, Voxel>()
     val depthStats = DepthStatsAccumulator()
     val integrationStats = IntegrationStats()
-
-    /** Per-packet dedupe set for VOXEL_CENTER mode: each voxel is integrated
-     *  AT MOST ONCE per input packet, so one view can never overweight a voxel
-     *  through multiple pixels or ray steps. Worker-confined, reused. */
-    private val packetSeen = HashSet<Long>()
 
     private var minXI = Int.MAX_VALUE; private var maxXI = Int.MIN_VALUE
     private var minYI = Int.MAX_VALUE; private var maxYI = Int.MIN_VALUE
@@ -710,7 +775,6 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         minZI = Int.MAX_VALUE; maxZI = Int.MIN_VALUE
         depthStats.reset()
         integrationStats.reset()
-        packetSeen.clear()
         capReached = false
         lastIntegrateMs = 0f
     }
@@ -739,13 +803,12 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
      * Two integration models:
      *  - [IntegrationMode.RAY_BAND] (baseline): march each pixel ray through
      *    the ±trunc band; sdf = t − z at each marching point.
-     *  - [IntegrationMode.VOXEL_CENTER]: enumerate the voxels the ray actually
-     *    passes through (3D DDA — cannot skip voxels on off-axis rays), and
-     *    evaluate sdf AT THE TRUE VOXEL CENTRE by transforming it world→camera
-     *    and projecting into the depth image (projective TSDF). Invalid,
-     *    out-of-image and over-truncated centre observations are REJECTED —
-     *    there is no t−z fallback in this mode — and each voxel is updated at
-     *    most once per packet.
+     *  - [IntegrationMode.VOXEL_CENTER]: enumerate candidate voxels with a 3D
+     *    DDA, evaluate sdf AT THE TRUE VOXEL CENTRE by projecting into the
+     *    depth image, and sample depth/quality/colour coherently at that pixel.
+     *    Invalid, out-of-image and over-truncated observations are REJECTED;
+     *    there is no t−z fallback. Duplicate projected samples are grouped into
+     *    one deterministic update per voxel and packet.
      *
      * Back-projection (both modes): depth pixel rows are TOP-ORIGIN image
      * coordinates; the ARCore camera frame is +Y up with −Z forward, so
@@ -771,9 +834,9 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         }
     }
 
-    /** Pixel-level gates shared by both modes: returns the camera-space ray
-     *  direction (dx, dy) and depth z for a valid pixel, or null with the
-     *  reason counted. [frame] accumulators are updated in place. */
+    /** Pixel-level gates shared by both modes: returns this pixel's ray
+     *  direction, depth, quality and colour, or null with the reason counted.
+     *  The supplied arrays accumulate the four per-frame gate counters. */
     private class PixelObservation(
         val dx: Float,
         val dy: Float,
@@ -784,6 +847,14 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val b: Float,
         val haveColour: Boolean,
     )
+
+    /** Exercises the same projective path with reversed source-ray traversal.
+     *  Per-packet aggregation must make this ordering immaterial. */
+    internal fun integrateProjectiveForTest(
+        packet: RawFramePacket,
+        settings: CaptureSettings = packet.settings,
+        reverseRayOrder: Boolean,
+    ) = integrateProjective(packet, settings, reverseRayOrder)
 
     private fun observePixel(
         f: RawFramePacket,
@@ -823,46 +894,60 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val dx = (u + 0.5f - cx) / fx
         val dy = (cy - v - 0.5f) / fy
 
-        // Incidence weight from the local depth gradient. Grazing samples smear
-        // into slabs — weight by |cos(ray·normal)|.
+        // Incidence weight from the local depth gradient. Prefer symmetric
+        // central differences. At an image boundary (or beside invalid depth),
+        // use the available one-sided neighbour and ITS actual coordinates.
+        // Any missing/discontinuous neighbour makes the normal unreliable and
+        // therefore uses edgeWeight (or DROP), never an implicit weight of 1.
+        val zl = depthAt(f, s, u - 1, v)
+        val zr = depthAt(f, s, u + 1, v)
+        val zu = depthAt(f, s, u, v - 1)
+        val zd = depthAt(f, s, u, v + 1)
+        val centralX = zl != null && zr != null
+        val centralY = zu != null && zd != null
+        val haveX = centralX || zl != null || zr != null
+        val haveY = centralY || zu != null || zd != null
+        val edgeX = if (centralX) {
+            abs(zl!! - z) > 0.06f || abs(zr!! - z) > 0.06f
+        } else if (zr != null) abs(zr - z) > 0.06f
+        else if (zl != null) abs(zl - z) > 0.06f else true
+        val edgeY = if (centralY) {
+            abs(zu!! - z) > 0.06f || abs(zd!! - z) > 0.06f
+        } else if (zd != null) abs(zd - z) > 0.06f
+        else if (zu != null) abs(zu - z) > 0.06f else true
         val wInc: Float
-        // Forward neighbour preferred; fall back to the backward one — and use
-        // the ACTUAL coordinates of whichever neighbour provided the depth
-        // (the shipped code always computed with the forward pixel's coords).
-        var ur = u + 1
-        var zr = depthAt(f, s, ur, v)
-        if (zr == null) { ur = u - 1; zr = depthAt(f, s, ur, v) }
-        var vr = v + 1
-        var zd = depthAt(f, s, u, vr)
-        if (zd == null) { vr = v - 1; zd = depthAt(f, s, u, vr) }
-        if (zr == null || zd == null ||
-            abs(zr - z) > 0.06f || abs(zd - z) > 0.06f) {
-            // Depth edge — gradient unreliable.
+        if (!haveX || !haveY || edgeX || edgeY) {
             if (s.edgePolicy == DepthEdgePolicy.DROP) {
                 integrationStats.rejectedConfidence++ // counted as a rejection
                 frameEdgeDropped[0]++
                 return null
             }
-            wInc = s.edgeWeight // discontinuities no longer weigh the maximum
+            wInc = s.edgeWeight
         } else {
-            val ax = (ur + 0.5f - cx) / fx * zr
-            val ay = (cy - v - 0.5f) / fy * zr
-            val az = -zr
-            val bx = (u + 0.5f - cx) / fx * zd
-            val by = (cy - vr - 0.5f) / fy * zd
-            val bz = -zd
-            val px = dx * z; val py = dy * z; val pz = -z
-            val e1x = ax - px; val e1y = ay - py; val e1z = az - pz
-            val e2x = bx - px; val e2y = by - py; val e2z = bz - pz
+            // Endpoint coordinates describe the samples actually differenced:
+            // (u−1,u+1) centrally, or (u,u±1)/(u∓1,u) at a boundary.
+            val u0 = if (centralX) u - 1 else if (zr != null) u else u - 1
+            val u1 = if (centralX) u + 1 else if (zr != null) u + 1 else u
+            val x0 = if (centralX) zl!! else if (zr != null) z else zl!!
+            val x1 = if (centralX) zr!! else if (zr != null) zr else z
+            val v0 = if (centralY) v - 1 else if (zd != null) v else v - 1
+            val v1 = if (centralY) v + 1 else if (zd != null) v + 1 else v
+            val y0 = if (centralY) zu!! else if (zd != null) z else zu!!
+            val y1 = if (centralY) zd!! else if (zd != null) zd else z
+            val e1x = (u1 + 0.5f - cx) / fx * x1 - (u0 + 0.5f - cx) / fx * x0
+            val e1y = (cy - v - 0.5f) / fy * x1 - (cy - v - 0.5f) / fy * x0
+            val e1z = x0 - x1
+            val e2x = dx * y1 - dx * y0
+            val e2y = (cy - v1 - 0.5f) / fy * y1 - (cy - v0 - 0.5f) / fy * y0
+            val e2z = y0 - y1
             var nx = e1y * e2z - e1z * e2y
             var ny = e1z * e2x - e1x * e2z
             var nz = e1x * e2y - e1y * e2x
             val nl = sqrt(nx * nx + ny * ny + nz * nz)
             if (nl < 1e-9f) {
-                // Degenerate local plane (perfectly flat constant-depth patch):
-                // the best-case surface, head-on to the ray. The shipped code
-                // SKIPPED these pixels, dropping the cleanest surfaces.
-                wInc = 1f
+                // No local geometric direction can be inferred; treat it as a
+                // low-quality observation rather than inventing full confidence.
+                wInc = s.edgeWeight
             } else {
                 nx /= nl; ny /= nl; nz /= nl
                 val rl = sqrt(dx * dx + dy * dy + 1f)
@@ -935,7 +1020,9 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
                     while (t <= obs.z + trunc) {
                         p[0] = obs.dx * t; p[1] = obs.dy * t; p[2] = -t
                         packet.pose.transformPoint(p, 0, p, 0) // in-place → world
-                        integrateVoxel(p[0], p[1], p[2], vs, t - obs.z, obs.wInc, obs)
+                        integrateVoxel(
+                            p[0], p[1], p[2], vs, t - obs.z, obs.wInc,
+                            obs.r, obs.g, obs.b, obs.haveColour)
                         t += step
                     }
                 }
@@ -953,22 +1040,42 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         if (frameDepthMax > depthStats.depthMax) depthStats.depthMax = frameDepthMax
     }
 
+    private class PendingSample(
+        val pixelIndex: Int,
+        val sdf: Float,
+        val observation: PixelObservation,
+    )
+
+    private class PendingVoxel {
+        val samples = ArrayList<PendingSample>()
+    }
+
     /**
      * VOXEL_CENTER — genuine per-frame projective integration.
      *
-     * For every valid pixel the ray is walked through the truncation region
-     * with a 3D DDA (Amanatides–Woo): it visits EVERY lattice voxel the ray
-     * segment passes through, exactly once per ray — off-axis rays cannot skip
-     * voxels the way fixed-t stepping could. For each visited voxel the ACTUAL
-     * centre ((ix+0.5)·vs, …) is transformed world→camera, projected into the
-     * depth image with the established convention (u = cx + x/z·fx,
-     * v = cy − y/z·fy), and depth AND confidence are sampled at that pixel.
-     * sdf = centreCameraZ − measuredCameraZ; invalid, out-of-image,
-     * out-of-range and over-truncated centre observations are REJECTED —
-     * there is NO t−z fallback in this mode. Each voxel is integrated at most
-     * once per input packet.
+     * For every valid source pixel the ray is walked through its source-depth
+     * truncation region with a 3D DDA (Amanatides–Woo). The DDA only supplies
+     * candidate coverage: the observation itself is resolved independently at
+     * the ACTUAL voxel centre ((ix+0.5)·vs, …). That centre is transformed
+     * world→camera and projected with u = cx + x/z·fx, v = cy − y/z·fy; the
+     * containing pixel is floor(u), floor(v). Depth, confidence, incidence and
+     * colour ALL come from that same projected pixel. There is NO t−z or
+     * source-ray-quality/colour fallback. A lazy per-pixel cache evaluates each
+     * needed image pixel once, including explicit missing-confidence accounting.
+     *
+     * All valid centre observations for a voxel form ONE packet group. Within
+     * a group, samples are canonically ordered by projected pixel index, SDF is
+     * their quality-weighted mean, and colour is the quality-weighted mean of
+     * colour-valid samples only. The packet vote's weight is the MAXIMUM sample
+     * quality, not the sum: repeated rays/pixels refine the estimate but cannot
+     * overweight one view. Finally groups are applied in sorted voxel-key order,
+     * making integration independent of source-ray traversal and hash order.
      */
-    private fun integrateProjective(packet: RawFramePacket, s: CaptureSettings) {
+    private fun integrateProjective(
+        packet: RawFramePacket,
+        s: CaptureSettings,
+        reverseRayOrder: Boolean = false,
+    ) {
         val vs = s.voxelSizeMeters
         val trunc = vs * 2f
         val intr = packet.depthIntrinsics
@@ -983,130 +1090,131 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         var frameDepthSum = 0.0
         var frameDepthMax = 0f
 
-        packetSeen.clear()
-        val cam = FloatArray(3)
-        val world = FloatArray(3)
-
-        var v = 0
-        while (v < h) {
-            var u = 0
-            while (u < w) {
+        // Coherent, lazily evaluated image observations. cacheSeen distinguishes
+        // an evaluated rejection from a pixel not needed by this packet's rays.
+        val cacheSeen = BooleanArray(w * h)
+        val cache = arrayOfNulls<PixelObservation>(w * h)
+        fun observeAt(u: Int, v: Int): PixelObservation? {
+            val index = v * w + u
+            if (!cacheSeen[index]) {
                 val obs = observePixel(
                     packet, s, u, v, intr.fx, intr.fy, intr.cx, intr.cy,
                     frameGated, frameIncGated, frameEdgeDropped, frameNoConf)
+                cacheSeen[index] = true
+                cache[index] = obs
                 if (obs != null) {
                     frameValid++
                     frameDepthSum += obs.z
                     if (obs.z > frameDepthMax) frameDepthMax = obs.z
+                }
+            }
+            return cache[index]
+        }
 
-                    // World-space ray: origin = camera translation, direction =
-                    // R·(dx, dy, −1) (unnormalised: t is camera-space Z).
-                    val dirCam = floatArrayOf(obs.dx, obs.dy, -1f)
-                    val dirW = FloatArray(3)
-                    packet.pose.rotateVector(dirCam, 0, dirW, 0)
-                    val t0 = (obs.z - trunc).coerceAtLeast(0.15f)
-                    val t1 = obs.z + trunc
+        val pending = HashMap<Long, PendingVoxel>()
+        val cam = FloatArray(3)
+        val world = FloatArray(3)
+        val rayOrigin = floatArrayOf(packet.pose.tx, packet.pose.ty, packet.pose.tz)
+        val lastV = ((h - 1) / vStep) * vStep
+        val rows = if (reverseRayOrder) lastV downTo 0 step vStep else 0..lastV step vStep
+        for (v in rows) {
+            val lastU = ((w - 1) / vStep) * vStep
+            val columns = if (reverseRayOrder) lastU downTo 0 step vStep else 0..lastU step vStep
+            for (u in columns) {
+                val obs = observeAt(u, v) ?: continue
 
-                    // ── 3D DDA (Amanatides–Woo) over the voxel lattice ──
-                    world[0] = packet.pose.tx + t0 * dirW[0]
-                    world[1] = packet.pose.ty + t0 * dirW[1]
-                    world[2] = packet.pose.tz + t0 * dirW[2]
-                    var ix = floor(world[0] / vs).toInt()
-                    var iy = floor(world[1] / vs).toInt()
-                    var iz = floor(world[2] / vs).toInt()
-                    val stepX = if (dirW[0] > 0f) 1 else if (dirW[0] < 0f) -1 else 0
-                    val stepY = if (dirW[1] > 0f) 1 else if (dirW[1] < 0f) -1 else 0
-                    val stepZ = if (dirW[2] > 0f) 1 else if (dirW[2] < 0f) -1 else 0
-                    val invX = if (abs(dirW[0]) > 1e-12f) 1f / abs(dirW[0]) else Float.MAX_VALUE
-                    val invY = if (abs(dirW[1]) > 1e-12f) 1f / abs(dirW[1]) else Float.MAX_VALUE
-                    val invZ = if (abs(dirW[2]) > 1e-12f) 1f / abs(dirW[2]) else Float.MAX_VALUE
-                    // Distance along the ray to the first lattice boundary per axis.
-                    var tMaxX = if (stepX == 0) Float.MAX_VALUE else
-                        ((ix + (if (stepX > 0) 1 else 0)) * vs - world[0]) / dirW[0]
-                    var tMaxY = if (stepY == 0) Float.MAX_VALUE else
-                        ((iy + (if (stepY > 0) 1 else 0)) * vs - world[1]) / dirW[1]
-                    var tMaxZ = if (stepZ == 0) Float.MAX_VALUE else
-                        ((iz + (if (stepZ > 0) 1 else 0)) * vs - world[2]) / dirW[2]
-                    val tDeltaX = vs * invX
-                    val tDeltaY = vs * invY
-                    val tDeltaZ = vs * invZ
+                // World-space ray: origin = camera translation, direction =
+                // R·(dx, dy, −1) (unnormalised: t is camera-space Z).
+                val dirCam = floatArrayOf(obs.dx, obs.dy, -1f)
+                val dirW = FloatArray(3)
+                packet.pose.rotateVector(dirCam, 0, dirW, 0)
+                val t0 = (obs.z - trunc).coerceAtLeast(0.15f)
+                val t1 = obs.z + trunc
 
-                    var t = t0
-                    // Guard the walk: a ray visits O(band/voxel) voxels; the DDA
-                    // step count is bounded by the three axis crossings.
-                    var guard = 0
-                    while (t <= t1 && guard++ < 512) {
-                        // Evaluate the TRUE voxel centre by projective sampling.
-                        val cxw = (ix + 0.5f) * vs
-                        val cyw = (iy + 0.5f) * vs
-                        val czw = (iz + 0.5f) * vs
-                        world[0] = cxw; world[1] = cyw; world[2] = czw
-                        packet.pose.inverseTransformPoint(world, 0, cam, 0)
-                        val zc = -cam[2]
-                        if (zc > 1e-3f) {
-                            val up = intr.cx + cam[0] / zc * intr.fx
-                            val vp = intr.cy - cam[1] / zc * intr.fy
-                            val ui = Math.round(up)
-                            val vi = Math.round(vp)
-                            if (ui in 0 until w && vi in 0 until h) {
-                                val mm = depthAtMm(packet, ui, vi)
-                                if (mm != null &&
-                                    mm >= s.minDepthMeters * 1000f &&
-                                    mm <= s.maxDepthMeters * 1000f
-                                ) {
-                                    val measured = mm / 1000f
-                                    val sdf = zc - measured
-                                    if (abs(sdf) <= trunc) {
-                                        // Confidence is sampled at the PROJECTED
-                                        // pixel, not the source pixel.
-                                        val conf = packet.confidence
-                                        var confOk = true
-                                        if (s.minConfidence > 0 && conf != null) {
-                                            val c = conf.buffer
-                                                .get(vi * packet.confidenceRowStride + ui)
-                                                .toInt() and 0xFF
-                                            confOk = c >= s.minConfidence
-                                        }
-                                        if (confOk) {
-                                            val key = keyFromIndices(ix, iy, iz)
-                                            if (packetSeen.add(key)) {
-                                                // at most ONE update per packet
-                                                integrateVoxel(
-                                                    cxw, cyw, czw, vs, sdf, obs.wInc, obs)
-                                                integrationStats.projectiveObservations++
-                                            }
-                                        } else {
-                                            integrationStats.rejectedConfidence++
-                                        }
-                                    } else {
-                                        integrationStats.rejectedOverTruncation++
+                VoxelDda.traverse(rayOrigin, dirW, t0, t1, vs) { ix, iy, iz ->
+                    val cxw = (ix + 0.5f) * vs
+                    val cyw = (iy + 0.5f) * vs
+                    val czw = (iz + 0.5f) * vs
+                    world[0] = cxw; world[1] = cyw; world[2] = czw
+                    packet.pose.inverseTransformPoint(world, 0, cam, 0)
+                    val zc = -cam[2]
+                    if (zc > 1e-3f) {
+                        val up = intr.cx + cam[0] / zc * intr.fx
+                        val vp = intr.cy - cam[1] / zc * intr.fy
+                        // Pixel centres are at integer+0.5 in this convention.
+                        val ui = floor(up).toInt()
+                        val vi = floor(vp).toInt()
+                        if (ui in 0 until w && vi in 0 until h) {
+                            val projected = observeAt(ui, vi)
+                            if (projected != null) {
+                                // Do not multiply measured depth by quality:
+                                // sdf remains a metric centre-minus-depth value.
+                                val sdf = zc - projected.z
+                                if (abs(sdf) <= trunc) {
+                                    val key = keyFromIndices(ix, iy, iz)
+                                    val group = pending.getOrPut(key) { PendingVoxel() }
+                                    val pixelIndex = vi * w + ui
+                                    // A fixed centre/pose projects to one pixel;
+                                    // repeated DDA visits therefore carry the
+                                    // exact same depth/quality/colour. Keeping
+                                    // one copy leaves both weighted mean and
+                                    // maximum-quality packet weight unchanged.
+                                    if (group.samples.none { it.pixelIndex == pixelIndex }) {
+                                        group.samples.add(PendingSample(pixelIndex, sdf, projected))
                                     }
                                 } else {
-                                    integrationStats.rejectedRange++
+                                    integrationStats.rejectedOverTruncation++
                                 }
-                            } else {
-                                integrationStats.rejectedOutside++
                             }
                         } else {
                             integrationStats.rejectedOutside++
                         }
-
-                        // DDA step to the next voxel along the ray.
-                        t = minOf(tMaxX, tMaxY, tMaxZ)
-                        if (t > t1) break
-                        if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
-                            ix += stepX; tMaxX += tDeltaX
-                        } else if (tMaxY <= tMaxZ) {
-                            iy += stepY; tMaxY += tDeltaY
-                        } else {
-                            iz += stepZ; tMaxZ += tDeltaZ
-                        }
+                    } else {
+                        integrationStats.rejectedOutside++
                     }
                 }
-                u += vStep
             }
-            v += vStep
         }
+
+        // Canonical sample order also makes floating-point reduction exactly
+        // repeatable when source rays are traversed in a different order.
+        val keys = pending.keys.toLongArray()
+        keys.sort()
+        for (key in keys) {
+            val samples = pending.getValue(key).samples
+            samples.sortBy { it.pixelIndex }
+            var weightSum = 0.0
+            var sdfSum = 0.0
+            var packetWeight = 0f
+            var colourWeight = 0.0
+            var rSum = 0.0; var gSum = 0.0; var bSum = 0.0
+            for (sample in samples) {
+                val obs = sample.observation
+                val quality = obs.wInc
+                weightSum += quality
+                sdfSum += sample.sdf * quality
+                if (quality > packetWeight) packetWeight = quality
+                if (obs.haveColour) {
+                    colourWeight += quality
+                    rSum += obs.r * quality
+                    gSum += obs.g * quality
+                    bSum += obs.b * quality
+                }
+            }
+            if (weightSum <= 0.0 || packetWeight <= 0f) continue
+            val haveColour = colourWeight > 0.0
+            val r = if (haveColour) (rSum / colourWeight).toFloat() else NEUTRAL_R
+            val g = if (haveColour) (gSum / colourWeight).toFloat() else NEUTRAL_G
+            val b = if (haveColour) (bSum / colourWeight).toFloat() else NEUTRAL_B
+            val xi = signed21((key ushr 42).toInt())
+            val yi = signed21(((key ushr 21) and 0x1FFFFF).toInt())
+            val zi = signed21((key and 0x1FFFFF).toInt())
+            integrateVoxel(
+                (xi + 0.5f) * vs, (yi + 0.5f) * vs, (zi + 0.5f) * vs,
+                vs, (sdfSum / weightSum).toFloat(), packetWeight, r, g, b, haveColour)
+            integrationStats.projectiveObservations++
+        }
+
         depthStats.frames++
         depthStats.validPixels += frameValid
         depthStats.confGated += frameGated[0]
@@ -1193,7 +1301,8 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
      */
     private fun integrateVoxel(
         x: Float, y: Float, z: Float, vs: Float,
-        sdf: Float, wInc: Float, obs: PixelObservation,
+        sdf: Float, wInc: Float,
+        r: Float, g: Float, b: Float, haveColour: Boolean,
     ) {
         val xi = floor(x / vs).toInt()
         val yi = floor(y / vs).toInt()
@@ -1202,7 +1311,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val v = voxels[key]
         if (v != null) {
             blendSdf(v, sdf, wInc)
-            if (obs.haveColour) blendColor(v, obs.r, obs.g, obs.b, wInc)
+            if (haveColour) blendColor(v, r, g, b, wInc)
             integrationStats.observations++
             integrationStats.voxelsRefined++
             return
@@ -1215,7 +1324,7 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val n = Voxel()
         n.sdf = sdf
         n.weight = wInc.coerceAtLeast(1e-3f)
-        if (obs.haveColour) blendColor(n, obs.r, obs.g, obs.b, n.weight)
+        if (haveColour) blendColor(n, r, g, b, n.weight)
         voxels[key] = n
         if (xi < minXI) minXI = xi; if (xi > maxXI) maxXI = xi
         if (yi < minYI) minYI = yi; if (yi > maxYI) maxYI = yi

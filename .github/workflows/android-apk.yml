@@ -7,7 +7,7 @@ name: Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, correctness-and-replay]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -48,21 +48,41 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
 
-      - name: Run Dart tests
-        # Hard-failing on purpose: the suite is fully green and there is no
-        # tolerated-failure list left. A regression here must stop the
-        # pipeline — the old || echo tolerance masked real bugs (the empty
-        # simulated-scan processing shipped unnoticed for several releases).
-        run: flutter test
+      - name: Analyze Dart code
+        # The documented baseline contains infos/warnings; only errors gate CI.
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
-      - name: Run JVM fusion tests
+      - name: Run JVM fusion tests and export current fixtures
         # Gates the PURE-KOTLIN fusion core: back-projection (both operating
         # points), projective integration, TSDF convergence, Surface-Nets
         # topology, packet immutability/ownership, recording health, replay
         # determinism. Same hard-fail contract as the Dart suite — these run
         # in a plain JVM (no device needed) via the Gradle unit-test task.
         working-directory: android
-        run: ./gradlew :app:testDebugUnitTest
+        env:
+          STRUCTURA_FIXTURES_DIR: ${{ runner.temp }}/structura-current-fixtures
+        run: |
+          rm -rf "$STRUCTURA_FIXTURES_DIR"
+          mkdir -p "$STRUCTURA_FIXTURES_DIR"
+          ./gradlew :app:testDebugUnitTest
+
+      - name: Check native fixtures for drift
+        env:
+          STRUCTURA_FIXTURES_DIR: ${{ runner.temp }}/structura-current-fixtures
+        run: |
+          for artifact in mesh.stm1 cloud.stc1 scene.json frames.str1 frames.str1.meta.json; do
+            if ! cmp "$STRUCTURA_FIXTURES_DIR/$artifact" "$GITHUB_WORKSPACE/test/fixtures/$artifact"; then
+              echo "::error::Native fixture drift in $artifact; regenerate and commit test/fixtures."
+              exit 1
+            fi
+          done
+
+      - name: Run Dart tests
+        # Hard-failing on purpose: the suite is fully green and there is no
+        # tolerated-failure list left. A regression here must stop the
+        # pipeline — the old || echo tolerance masked real bugs (the empty
+        # simulated-scan processing shipped unnoticed for several releases).
+        run: flutter test
 
       - name: Restore CI signing key
         # Forks without the secret skip this step — the build falls back to

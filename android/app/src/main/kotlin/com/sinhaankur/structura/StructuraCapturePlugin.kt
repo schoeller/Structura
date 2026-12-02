@@ -75,8 +75,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
     when (call.method) {
       "querySupport" -> querySupport(result)
       "start" -> {
+        val mode = call.argument<String>("mode")
+        if (mode != "room" && mode != "object") {
+          result.error("invalid-mode", "Capture mode must be exactly 'room' or 'object'.", null)
+          return
+        }
         start(
-            (call.argument<Any>("mode") as? String) ?: "room",
+            mode,
             (call.argument<Any>("voxelSize") as? Number)?.toFloat(),
             (call.argument<Any>("minDepth") as? Number)?.toFloat(),
             (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
@@ -110,7 +115,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
     record: Boolean,
     recordDir: String?,
   ) {
-    val room = mode != "object"
+    require(mode == "room" || mode == "object") { "Unknown capture mode: $mode" }
+    val room = mode == "room"
     val voxel = voxelSize ?: (if (room) 0.03f else 0.005f)
     val minD = minDepth ?: (if (room) 0.2f else 0.15f)
     val maxD = maxDepth ?: (if (room) 12f else 2.5f)
@@ -161,17 +167,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * watchdog), which also keeps `cancel` connected to the active request.
    */
   private fun finish(result: MethodChannel.Result) {
-    val req: FinishRequest = synchronized(finishLock) {
-      val existing = finishRequest
-      if (existing != null && !existing.isSettled) {
-        result.error("finish-in-progress",
-            "A finish is already running — wait for it to settle.", null)
-        return
-      }
-      FinishRequest().also { finishRequest = it }
-    }
-    // Reply ASYNC: Surface-Nets extraction over a dense field can take
-    // seconds — blocking the platform thread here would ANR the app.
+    val req = FinishRequest()
     req.onComplete = { payload -> mainHandler.post { result.success(payload) } }
     req.onFail = { code, message ->
       mainHandler.post { result.error(code, message, null) }
@@ -181,6 +177,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
     req.onFirstSettle = {
       mainHandler.removeCallbacks(watchdog)
       synchronized(finishLock) { if (finishRequest === req) finishRequest = null }
+    }
+    // Publish only after callbacks are installed: an immediate empty extraction
+    // must still reach Dart and remove the watchdog exactly once.
+    synchronized(finishLock) {
+      val existing = finishRequest
+      if (existing != null && !existing.isSettled) {
+        result.error("finish-in-progress",
+            "A finish is already running — wait for it to settle.", null)
+        return
+      }
+      finishRequest = req
     }
     mainHandler.postDelayed(watchdog, FINISH_TIMEOUT_MS)
   }
@@ -192,10 +199,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * leave a `.partial` silently claiming to be a session artifact.
    */
   private fun cancel(result: MethodChannel.Result) {
-    synchronized(finishLock) {
+    val req = synchronized(finishLock) {
       finishRequest?.takeIf { !it.isSettled }
-        ?.fail("cancelled", "Capture cancelled.")
     }
+    // Never hold finishLock while settling: the request callback also clears
+    // finishRequest, so nesting these locks would invert the worker lock order.
+    req?.fail("cancelled", "Capture cancelled.")
     fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
     cancelRequested = true
     result.success(null)
@@ -248,12 +257,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
         val mesh: ByteArray
         val cloud: ByteArray
         source.use { src ->
-          val outcome = FusionReplay.replaySequential(
-              generateSequence { src.next() }.takeWhile { it != null }.map { it!! },
-              src.settings,
-              overrides,
-              src.truncated,
-          ) { /* streamed packets own their buffers; nothing to return */ }
+          val outcome = FusionReplay.replaySequential(src, overrides)
           report = outcome.reportJson()
           val fr = outcome.result
           if (fr == null || outcome.failureCode != null) {
@@ -418,6 +422,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   class FinishRequest {
     val latch = CountDownLatch(1)
+    private var claimed = false
+    /** GL may dispatch this request once; it remains visible until settled. */
+    fun tryClaim(): Boolean = synchronized(this) {
+        if (settled || claimed) false else { claimed = true; true }
+    }
     @Volatile var meshBlob: ByteArray? = null
       private set
     @Volatile var cloudBlob: ByteArray? = null
@@ -470,19 +479,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
       latch.countDown()
     }
 
-    private fun beginSettle(): Boolean = synchronized(this) {
-      if (settled) return false
-      settled = true
-      onFirstSettle?.invoke()
-      true
+    private fun beginSettle(): Boolean {
+      val first = synchronized(this) {
+        if (settled) false else { settled = true; true }
+      }
+      if (first) onFirstSettle?.invoke() // never invoke another lock's owner here
+      return first
     }
   }
 
   // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
 
-  /** PEEK — the request stays owned by the plugin until it settles. */
+  /** Atomically claim once; the request remains owned here until settlement. */
   fun glTakeFinishRequest(): FinishRequest? = synchronized(finishLock) {
-    finishRequest?.takeIf { !it.isSettled }
+    finishRequest?.takeIf { it.tryClaim() }
   }
 
   /**

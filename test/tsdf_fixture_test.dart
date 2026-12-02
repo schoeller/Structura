@@ -134,7 +134,14 @@ void main() {
       expect(obj, isNotEmpty);
       expect(MeshExporters.encodeStl(processed.mesh).length, greaterThan(84));
       expect(MeshExporters.encodePlyMesh(processed.mesh), isNotEmpty);
-      expect(MeshExporters.encodePlyCloud(cloud), isNotEmpty);
+      expect(processed.pointCloud, isNotNull);
+      expect(processed.pointCloud!.count, processed.mesh.vertexCount);
+      expect(processed.pointCloud!.positions, same(processed.mesh.positions));
+      // Production PLY must describe the processed mesh, not the untouched raw
+      // cloud that used to remain beside a differently cleaned mesh.
+      final ply = String.fromCharCodes(MeshExporters.encodePlyMesh(processed.mesh));
+      expect(ply, contains('element vertex ${processed.mesh.vertexCount}'));
+      expect(ply, contains('element face ${processed.mesh.triangleCount}'));
       final glb = GltfExporter.encodeGlb(processed.mesh);
       expect(glb.length, greaterThan(12));
       // header magic 'glTF'
@@ -215,7 +222,7 @@ void main() {
       final bd = ByteData.sublistView(bytes);
       // magic 'STR1' + version
       expect(bd.getUint32(0, Endian.little), 0x53545231);
-      expect(bd.getUint32(4, Endian.little), 1);
+      expect(bd.getUint32(4, Endian.little), 2);
       // settings block: length-prefixed; parse to find the first frame block
       final sLen = bd.getUint32(8, Endian.little);
       var off = 12 + sLen;

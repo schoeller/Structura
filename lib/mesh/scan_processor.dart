@@ -6,6 +6,13 @@ import '../model/scan.dart';
 import 'dedrift.dart';
 import 'optimize.dart';
 
+/// The point-cloud view of the CURRENT processed mesh. Raw capture clouds stay
+/// available as raw_* diagnostic artifacts; they are not current-scan geometry.
+PointCloud cloudFromMesh(MeshData mesh) => PointCloud(
+      positions: mesh.positions,
+      colors: mesh.colors,
+    );
+
 /// ScanProcessor — the stage that turns a RAW capture into a usable scan.
 ///
 /// This is the piece that was missing: capture produced a dense, noisy,
@@ -70,25 +77,26 @@ class ScanProcessor {
     onMetrics?.call(result.metrics);
 
     onStage?.call(ProcessStage.done);
+    final resultMesh = MeshData(
+      positions: result.positions,
+      indices: result.indices,
+      normals: result.normals,
+      colors: result.colors.isEmpty ? null : result.colors,
+    );
     return Scan(
       id: scan.id,
       createdAt: scan.createdAt,
       quality: scan.quality,
       name: scan.name,
       gravityAligned: scan.gravityAligned,
-      pointCloud: scan.pointCloud,
+      pointCloud: cloudFromMesh(resultMesh),
       planes: scan.planes,
       loop: scan.loop,
       geo: scan.geo,
       calibration: scan.calibration,
       diagnosticsJson: scan.diagnosticsJson,
       recordingPath: scan.recordingPath,
-      mesh: MeshData(
-        positions: result.positions,
-        indices: result.indices,
-        normals: result.normals,
-        colors: result.colors.isEmpty ? null : result.colors,
-      ),
+      mesh: resultMesh,
     );
   }
 
