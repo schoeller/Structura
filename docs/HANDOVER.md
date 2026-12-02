@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `correctness-and-replay` · Base: `3817e718` · Local release: **v0.3.0 + uncommitted correctness work**
+Date: 2026-12-02 · Branch: `feat/capture-ux-phase1` (unmerged) · Base: `9f010d1` (v0.3.1) · Local release: **v0.3.1 + capture-UX Phase 1**
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -77,9 +77,11 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ## 4. Verification commands
 
 ```bash
-flutter analyze   # 0 errors; issue count at baseline parity (127)
-flutter test      # 104 passing (invariants, store, native→Dart fixtures, recording UX)
-cd android && ./gradlew :app:testDebugUnitTest   # 75 passing: geometry/DDA/projective,
+flutter analyze   # 0 errors; issue count at baseline parity (68)
+flutter test      # 157 passing (invariants, store, capture UX, native→Dart fixtures, recording UX)
+# Gradle needs the toolchain env vars from §3:
+export JAVA_HOME=$PWD/.toolchains/jdk17 ANDROID_HOME=$PWD/.toolchains/android-sdk
+(cd android && ./gradlew :app:testDebugUnitTest)  # 75 passing: geometry/DDA/projective,
 #   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
@@ -113,26 +115,48 @@ and the JVM suite run before the APK build on every push/PR/tag).
    matching live/replay mesh+cloud digests through production finish. Until R0
    runs, no quality verdict exists and synthetic passes prove ideal-input
    correctness only.
-2. **Measured real-room evaluation** — implement and run the reference/metric
+2. **Capture-UX Phase 1 (branch `feat/capture-ux-phase1`, commit `fcce4d4`,
+   not merged)** — setup sheet from "New Scan" (`lib/ui/capture_setup_sheet.dart`
+   + `lib/capture/capture_preset.dart`), explicit capture state machine with
+   Pause/Resume, discard confirmation and an empty-scan guard
+   (`lib/ui/capture_screen.dart`), HUD with vertex count + elapsed time and no
+   coverage percentage, light theme following the system (`lib/ui/theme.dart`,
+   `lib/main.dart`) with theme-derived colours on viewer/diagnostics/home/
+   recordings screens, visible overflow menu on scan cards. Needs an
+   on-device pass before merge:
+   - Start, then Pause/Resume — geometry holds, elapsed clock freezes.
+   - Closing with points captured asks for discard confirmation.
+   - Finish on an empty scan is refused (keep scanning, or discard).
+   - Geotagging on delays camera start until the GPS fix (max 15 s).
+   - Light-mode readability: HUD sits on fixed dark scrims; check home,
+     viewer and diagnostics screens too.
+   - Narrow screen + large text: the setup sheet layout stays usable.
+   Phase 2/3 of the plan stay open: typed telemetry beyond the status chip,
+   a post-capture 3D/Report review screen, saved/unsaved state (Done /
+   Scan Again / Discard), iOS status/diagnostics events; then spatial
+   coverage instead of the voxel-count budget, gap direction in the camera
+   frame, native checkpoint/resume before "Continue Scanning", expandable
+   live preview.
+3. **Measured real-room evaluation** — implement and run the reference/metric
    collection in `docs/EVALUATION-PLAN.md`: current diagnostics report counts,
    timings and digests, not wall RMS/p95/thickness, known-span error, right
    angles or region completeness. `ReplayOverrides` expose integration/filter/
    range/voxel choices; defaults change only from real measured results.
    Partial-recording salvage remains explicitly disabled until a labelled
    `RECOVER_INCOMPLETE` channel action exists.
-3. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
+4. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
    (analysis always reported, viewer banner is the explicit path); re-enable
    automatically only when a measured registration improvement is shown.
    Anchor re-localization + `dedrift.dart` remains the real fix.
-4. **Marker/reference calibration** — image-tracked targets or known
+5. **Marker/reference calibration** — image-tracked targets or known
    distances → provable scale (done as manual §6.3 flow; automation next).
-5. **Plane geometry CAD export** — shipped as real DXF polylines (§6.4).
-6. **On-device element recognition** — MediaPipe/TFLite detector
+6. **Plane geometry CAD export** — shipped as real DXF polylines (§6.4).
+7. **On-device element recognition** — MediaPipe/TFLite detector
    (pipes/beams/columns) anchored to planes. Note: ARCore Scene Semantics is
    **outdoor-only** — indoor recognition needs the detector.
-7. **Geospatial/VPS outdoor module** — Streetscape building meshes + terrain
+8. **Geospatial/VPS outdoor module** — Streetscape building meshes + terrain
    (LOD1/LOD2), opt-in network. Design settled, not started.
-8. **Minors** — viewer/home `TextEditingController` disposal; temp export
+9. **Minors** — viewer/home `TextEditingController` disposal; temp export
    filename collisions; `provider` dep unused; ARCore `required` meta-data vs
    "simulated scan everywhere" story.
 

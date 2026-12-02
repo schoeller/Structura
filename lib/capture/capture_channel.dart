@@ -437,6 +437,7 @@ class CaptureEvent {
     this.keyframes = 0,
     this.incrementalMesh,
     this.status,
+    this.state,
     this.loopClosed = false,
     this.driftMeters,
     this.pathMeters,
@@ -482,6 +483,14 @@ class CaptureEvent {
   /// Native capture-state line (AR session/tracking/depth) for the HUD. Null
   /// when nothing has changed — the HUD keeps showing the last status.
   final String? status;
+
+  /// Typed native capture state that travels beside [status] (a [CaptureState]
+  /// name from the Android plugin: "starting", "recording", "waitingForDepth",
+  /// "trackingLost", "paused", "error", or "busy" for non-fatal notices).
+  /// Null when the native build doesn't send one (iOS, older Android plugin) —
+  /// the HUD then derives the chip from [status] instead, so a reworded native
+  /// string can never silently break the chip.
+  final String? state;
 
   /// Loop closure detected (360° walk returned to its start) — fires once.
   final bool loopClosed;
@@ -535,6 +544,7 @@ class CaptureEvent {
       keyframes: (m['keyframes'] as num?)?.toInt() ?? 0,
       incrementalMesh: blob != null ? MeshCodec.decodeMesh(blob) : null,
       status: m['status'] as String?,
+      state: m['state'] as String?,
       loopClosed: m['loopClosed'] as bool? ?? false,
       driftMeters: (m['driftMeters'] as num?)?.toDouble(),
       pathMeters: (m['pathMeters'] as num?)?.toDouble(),

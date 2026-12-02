@@ -22,6 +22,23 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 
 /**
+ * Typed capture states that travel beside [StructuraCapturePlugin.emitStatus]'s
+ * human-readable line, so the Dart HUD chip never has to pattern-match strings
+ * that may be reworded. `busy` marks non-fatal notices (worker behind / frame
+ * dropped / buffer exhausted / preview) that must NOT move the chip away from
+ * Recording — the Dart side ignores it for chip purposes.
+ */
+object CaptureState {
+  const val STARTING = "starting"
+  const val RECORDING = "recording"
+  const val WAITING_FOR_DEPTH = "waitingForDepth"
+  const val TRACKING_LOST = "trackingLost"
+  const val PAUSED = "paused"
+  const val ERROR = "error"
+  const val BUSY = "busy"
+}
+
+/**
  * Android capture bridge — ARCore Depth API.
  *
  * Implements the `structura/capture` MethodChannel + `structura/capture/events`
@@ -619,8 +636,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
     }
   }
 
-  /** Human-readable capture state (AR session/tracking/depth) for the HUD. */
-  fun emitStatus(status: String) {
+  /**
+   * Human-readable capture state (AR session/tracking/depth) for the HUD, plus
+   * the typed [CaptureState] name the Dart chip prefers (null when a caller
+   * has no typed state — the Dart side then falls back to the string).
+   */
+  fun emitStatus(status: String, state: String? = null) {
     mainHandler.post {
       eventSink?.success(
           mapOf(
@@ -628,6 +649,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "frameCount" to frameCount,
               "vertexCount" to lastVertexCount,
               "status" to status,
+              "state" to state,
           )
       )
     }
@@ -656,7 +678,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   fun emitError(message: String) {
     Log.w("StructuraCapture", message)
-    emitStatus(message)
+    emitStatus(message, CaptureState.ERROR)
   }
 
   override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
