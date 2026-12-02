@@ -112,6 +112,7 @@ class ScanStore {
       if (scan.geo != null) 'geo': scan.geo!.toJson(),
       'planes': scan.planes.map((p) => p.toJson()).toList(),
       if (scan.loop != null) 'loop': scan.loop!.toJson(),
+      if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
     };
     await File(p.join(dir.path, 'scan.json'))
         .writeAsString(json.encode(meta), flush: true);
@@ -197,6 +198,9 @@ class ScanStore {
       loop: j['loop'] == null
           ? null
           : ScanLoopInfo.fromJson(j['loop'] as Map<String, dynamic>),
+      calibration: j['calibration'] == null
+          ? null
+          : ScanCalibration.fromJson(j['calibration'] as Map<String, dynamic>),
       planes: j['planes'] == null
           ? const <ScanPlaneInfo>[]
           : (j['planes'] as List)

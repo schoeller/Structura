@@ -209,6 +209,54 @@ class ScanLoopInfo {
       : 'No loop closure detected';
 }
 
+/// Provable-scale calibration: the user measured a span in the scan whose
+/// real-world length they know (door frame, tile, tape-measured wall). The
+/// ratio measured/reference is ARCore's scale error for that session; the
+/// scan carries it for audit and exports can be scaled to match.
+class ScanCalibration {
+  const ScanCalibration({
+    required this.referenceMeters,
+    required this.measuredMeters,
+    required this.factor,
+    required this.createdAt,
+  });
+
+  factory ScanCalibration.fromJson(Map<String, dynamic> j) => ScanCalibration(
+        referenceMeters: (j['referenceMeters'] as num?)?.toDouble() ?? 0,
+        measuredMeters: (j['measuredMeters'] as num?)?.toDouble() ?? 0,
+        factor: (j['factor'] as num?)?.toDouble() ?? 1,
+        createdAt: DateTime.tryParse(j['createdAt'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0),
+      );
+
+  /// The true length the user says the measured span has (metres).
+  final double referenceMeters;
+
+  /// What the scan measured for that span before correction (metres).
+  final double measuredMeters;
+
+  /// reference / measured — multiply geometry by this to match reality.
+  final double factor;
+  final DateTime createdAt;
+
+  Map<String, dynamic> toJson() => {
+        'referenceMeters': referenceMeters,
+        'measuredMeters': measuredMeters,
+        'factor': factor,
+        'createdAt': createdAt.toIso8601String(),
+      };
+
+  /// Honest one-liner: ARCore's scale error, signed.
+  String get summary {
+    final pct = (factor - 1) * 100;
+    final sign = pct >= 0 ? '+' : '';
+    return 'ARCore scale was $sign${pct.toStringAsFixed(1)}% off '
+        '(measured ${measuredMeters.toStringAsFixed(3)} m vs '
+        '${referenceMeters.toStringAsFixed(3)} m reference) — geometry '
+        'corrected ×${factor.toStringAsFixed(4)}';
+  }
+}
+
 /// A completed capture: the mesh (primary), the point cloud, quality, and meta.
 class Scan {
   Scan({
@@ -222,6 +270,7 @@ class Scan {
     this.geo,
     this.planes = const [],
     this.loop,
+    this.calibration,
   });
 
   final String id;
@@ -250,6 +299,10 @@ class Scan {
   /// Loop-closure measurement, when the capture walked a full circuit (see
   /// [ScanLoopInfo]). Null for open scans and older saved files.
   ScanLoopInfo? loop;
+
+  /// Provable-scale calibration from a user-measured reference, when set.
+  /// Null until the user calibrates; see [ScanCalibration].
+  ScanCalibration? calibration;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.

@@ -29,6 +29,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
   final _ar = ArService();
   bool _busy = false;
   bool _measure = false;
+
+  /// Distance of the last completed measurement (metres) — the anchor for
+  /// reference-distance scale calibration (§6.3).
+  double? _lastMeasure;
   // Cloud-only scans (Android before meshing lands) render in points mode;
   // solid/wire/heatmap need triangles, so they start disabled.
   late ShadeMode _mode = _scan.mesh.isEmpty
@@ -38,6 +42,84 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
   late DriftReport _drift = DeDrift.analyze(_scan.mesh);
+
+  /// Reference-distance scale calibration (§6.3): the user taps two points on
+  /// a span whose true length they know, enters the reference, and the scan's
+  /// geometry is uniformly scaled by reference/measured. The calibration is
+  /// recorded (not hidden) — it's ARCore's scale error, worth knowing.
+  Future<void> _calibrateScale(double measured) async {
+    final controller = TextEditingController();
+    final reference = await showDialog<double>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Set reference distance'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+                'You measured ${measured.toStringAsFixed(3)} m between the two '
+                'points. Enter the TRUE length of that span (e.g. a '
+                'tape-measured wall or a standard door width).'),
+            const SizedBox(height: Insets.m),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'True length (m)',
+                hintText: 'e.g. 0.9 for a door leaf',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final v = double.tryParse(controller.text.replaceAll(',', '.'));
+              if (v != null && v > 0) Navigator.of(context).pop(v);
+            },
+            child: const Text('Calibrate'),
+          ),
+        ],
+      ),
+    );
+    if (reference == null || reference <= 0 || !mounted) return;
+
+    final factor = reference / measured;
+    // Scale the geometry (about the world origin) to match reality.
+    for (var i = 0; i < _scan.mesh.positions.length; i++) {
+      _scan.mesh.positions[i] *= factor;
+    }
+    final cloud = _scan.pointCloud;
+    if (cloud != null) {
+      for (var i = 0; i < cloud.positions.length; i++) {
+        cloud.positions[i] *= factor;
+      }
+    }
+    setState(() {
+      _scan.calibration = ScanCalibration(
+        referenceMeters: reference,
+        measuredMeters: measured,
+        factor: factor,
+        createdAt: DateTime.now(),
+      );
+      _lastMeasure = null; // the measurement was consumed by the calibration
+      _drift = DeDrift.analyze(_scan.mesh);
+    });
+    _toast(_scan.calibration!.summary);
+    // Persist when this is a saved scan; unsaved (simulated) scans stay
+    // in-memory, consistent with the rename behaviour.
+    try {
+      await ScanStore.save(_scan);
+    } catch (_) {
+      // Simulated/unsaved: in-memory only is fine.
+    }
+  }
 
   /// Rename the scan. Persisted scans update in the store; unsaved (simulated)
   /// scans rename in memory only.
@@ -55,11 +137,13 @@ class _ViewerScreenState extends State<ViewerScreen> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.of(context).pop(controller.text),
-              child: const Text('Rename')),
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: const Text('Rename'),
+          ),
         ],
       ),
     );
@@ -120,6 +204,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       scan: _scan,
                       mode: _mode,
                       measureMode: _measure,
+                      onMeasured: (d) => setState(() => _lastMeasure = d),
                     ),
                   ),
                 ),
@@ -132,6 +217,19 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     onChanged: (m) => setState(() => _mode = m),
                   ),
                 ),
+                // Reference-distance calibration (§6.3): with a measurement on
+                // screen whose true length you know, correct the scan's scale.
+                if (_measure && _lastMeasure != null)
+                  Positioned(
+                    left: Insets.l,
+                    right: Insets.l,
+                    bottom: Insets.m,
+                    child: _CalibrationBar(
+                      measured: _lastMeasure!,
+                      calibrated: _scan.calibration,
+                      onCalibrate: _calibrateScale,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -513,6 +611,51 @@ class _ModeSelector extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// The measure-mode affordance for reference-distance calibration: shows the
+/// measured span and offers to correct the scan's scale against a known true
+/// length. Also shows the existing calibration, when one is set.
+class _CalibrationBar extends StatelessWidget {
+  const _CalibrationBar({
+    required this.measured,
+    required this.calibrated,
+    required this.onCalibrate,
+  });
+
+  final double measured;
+  final ScanCalibration? calibrated;
+  final void Function(double measured) onCalibrate;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: const Color(0xCC14171F),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Insets.m, vertical: Insets.s),
+        child: Row(
+          children: [
+            const Icon(Icons.straighten, color: Color(0xFFFFB454), size: 20),
+            const SizedBox(width: Insets.s),
+            Expanded(
+              child: Text(
+                calibrated == null
+                    ? 'Measured ${measured.toStringAsFixed(3)} m — true length known?'
+                    : 'Calibrated ×${calibrated!.factor.toStringAsFixed(4)} '
+                        '(${calibrated!.summary})',
+                style: const TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+            ),
+            const SizedBox(width: Insets.s),
+            TextButton(
+              onPressed: () => onCalibrate(measured),
+              child: const Text('Set reference…'),
+            ),
+          ],
+        ),
       ),
     );
   }

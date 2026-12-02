@@ -44,6 +44,7 @@ class MeshView extends StatefulWidget {
     this.mode = ShadeMode.solid,
     this.background = const Color(0xFF0A0C10),
     this.measureMode = false,
+    this.onMeasured,
   });
 
   final Scan scan;
@@ -53,6 +54,11 @@ class MeshView extends StatefulWidget {
   /// When true, taps select the nearest geometry point and the distance
   /// between the last two selected points is drawn and reported.
   final bool measureMode;
+
+  /// Called when a measurement completes (second point picked), with the
+  /// world-space distance in metres. The viewer uses it for reference-distance
+  /// scale calibration (§6.3).
+  final void Function(double distanceMeters)? onMeasured;
 
   /// Above this, solid/wire fall back to point rendering for responsiveness.
   static const int maxTrianglesForSolid = 60000;
@@ -123,10 +129,17 @@ class _MeshViewState extends State<MeshView> {
     }
     if (best == null) return;
     final picked = best; // promote out of the nullable var for the closure
+    late final List<vm.Vector3> points;
     setState(() {
       if (_measurePoints.length >= 2) _measurePoints.clear();
       _measurePoints.add(picked);
+      points = List.of(_measurePoints);
     });
+    // Measurement complete: hand the distance to the host (the viewer uses it
+    // for reference-distance scale calibration).
+    if (points.length == 2) {
+      widget.onMeasured?.call((points[1] - points[0]).length);
+    }
   }
 
   Size? _canvasSize;
