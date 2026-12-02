@@ -133,9 +133,10 @@ and the JVM suite run before the APK build on every push/PR/tag).
    - Light-mode readability: HUD sits on fixed dark scrims; check home,
      viewer and diagnostics screens too.
    - Narrow screen + large text: the setup sheet layout stays usable.
-   Phase 2/3 of the plan stay open: typed telemetry beyond the status chip,
-   a post-capture 3D/Report review screen, saved/unsaved state (Done /
-   Scan Again / Discard), iOS status/diagnostics events; then spatial
+   Phase 2 shipped in v0.5.0: post-capture 3D/Report review screen, saved/
+   unsaved state (Done / Scan Again / Discard), Android session statistics
+   (duration, tracking time, tracking losses, depth availability), iOS status
+   events (not compiled or device-tested). Phase 3 stays open: spatial
    coverage instead of the voxel-count budget, gap direction in the camera
    frame, native checkpoint/resume before "Continue Scanning", expandable
    live preview.
