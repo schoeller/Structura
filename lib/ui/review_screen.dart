@@ -4,6 +4,7 @@ import '../model/capture_report.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'mesh_view.dart';
+import 'review_bundle_sheet.dart';
 import 'theme.dart';
 
 /// How the post-capture review was closed — the capture screen acts on it
@@ -38,6 +39,11 @@ class _ReviewScreenState extends State<ReviewScreen>
   /// Bumped to recreate the [MeshView], whose fresh state starts at the
   /// FOV-fit framing — the fit-to-model control.
   int _fitNonce = 0;
+
+  /// True while the review-bundle export is building the zip / talking to
+  /// the native folder picker — the toolbar icon swaps to a spinner so the
+  /// screen never looks frozen.
+  bool _exporting = false;
 
   @override
   void dispose() {
@@ -82,11 +88,43 @@ class _ReviewScreenState extends State<ReviewScreen>
 
   void _pop(ReviewResult result) => Navigator.of(context).pop(result);
 
+  /// Toolbar export flow (shared with the home card action): sheet → build
+  /// → native folder picker → result snackbar, with the toolbar icon spinning
+  /// for the busy phase.
+  Future<void> _exportBundle() => runReviewBundleExport(
+        context,
+        widget.scan,
+        onBusy: (running) {
+          if (mounted) setState(() => _exporting = running);
+        },
+      );
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Review scan'),
+        actions: [
+          if (_exporting)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+            )
+          else
+            Semantics(
+              button: true,
+              label: 'Export review bundle',
+              child: IconButton(
+                onPressed: _exportBundle,
+                tooltip: 'Export review bundle',
+                icon: const Icon(Icons.ios_share),
+              ),
+            ),
+        ],
         bottom: TabBar(
           controller: _tabs,
           tabs: const [
@@ -195,7 +233,8 @@ class _ReviewScreenState extends State<ReviewScreen>
     final frames = r.frames;
     final depth = r.depth;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(Insets.m, Insets.m, Insets.m, Insets.m),
+      padding:
+          const EdgeInsets.fromLTRB(Insets.m, Insets.m, Insets.m, Insets.m),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -248,7 +287,9 @@ class _ReviewScreenState extends State<ReviewScreen>
             rows: [
               _Row('Points', CaptureReport.formatCount(r.pointCount)),
               _Row('Triangles', CaptureReport.formatCount(r.triangleCount)),
-              _Row('Structural planes', CaptureReport.formatCount(r.planeCount)),
+              _Row(
+                'Structural planes', CaptureReport.formatCount(r.planeCount),
+              ),
             ],
           ),
           _Section(
@@ -324,7 +365,8 @@ class _ReviewScreenState extends State<ReviewScreen>
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(Insets.m, Insets.s, Insets.m, Insets.s),
+        padding:
+            const EdgeInsets.fromLTRB(Insets.m, Insets.s, Insets.m, Insets.s),
         child: Row(
           children: [
             Semantics(
@@ -567,7 +609,8 @@ class _RecommendationLine extends StatelessWidget {
           ),
           const SizedBox(width: Insets.xs),
           Expanded(
-            child: Text(text, style: const TextStyle(fontSize: 13, height: 1.3)),
+            child:
+                Text(text, style: const TextStyle(fontSize: 13, height: 1.3)),
           ),
         ],
       ),

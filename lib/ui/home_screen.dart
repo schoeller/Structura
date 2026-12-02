@@ -9,6 +9,7 @@ import '../storage/scan_store.dart';
 import 'capture_screen.dart';
 import 'capture_setup_sheet.dart';
 import 'diagnostics_screen.dart';
+import 'review_bundle_sheet.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
 
@@ -242,6 +243,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           onOpen: () => _openScan(recent[i]),
           onRename: () => _renameScan(recent[i]),
           onDelete: () => _deleteScan(recent[i]),
+          onExportBundle: () => _exportBundle(recent[i]),
         ),
       ),
     ];
@@ -262,6 +264,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
       }
     }
+  }
+
+  /// Card action "Export review bundle": the card only holds a [ScanSummary],
+  /// so load the full scan first, then run the shared export flow (sheet →
+  /// build → native folder picker → snackbar) — the same one the review
+  /// screen's toolbar uses.
+  Future<void> _exportBundle(ScanSummary summary) async {
+    final Scan scan;
+    try {
+      scan = await ScanStore.load(summary.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open scan: $e')),
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    await runReviewBundleExport(context, scan);
   }
 
   Future<void> _renameScan(ScanSummary summary) async {
@@ -375,17 +397,24 @@ class _ScanTile extends StatelessWidget {
     required this.onOpen,
     required this.onRename,
     required this.onDelete,
+    required this.onExportBundle,
   });
 
   final ScanSummary summary;
   final VoidCallback onOpen;
   final VoidCallback onRename;
   final VoidCallback onDelete;
+  final VoidCallback onExportBundle;
 
   /// The single source of truth for card actions.
   List<_ScanCardAction> get _cardActions => [
         _ScanCardAction('Open', Icons.open_in_new, onOpen),
         _ScanCardAction('Rename', Icons.edit, onRename),
+        _ScanCardAction(
+          'Export review bundle',
+          Icons.ios_share,
+          onExportBundle,
+        ),
         _ScanCardAction('Delete', Icons.delete_outline, onDelete),
       ];
 
@@ -470,7 +499,8 @@ class _ScanTile extends StatelessWidget {
               children: [
                 Icon(action.icon, size: 20),
                 const SizedBox(width: 12),
-                Text(action.label),
+                // Expanded so a long label wraps instead of overflowing.
+                Expanded(child: Text(action.label)),
               ],
             ),
           ),

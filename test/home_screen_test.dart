@@ -63,7 +63,12 @@ void main() {
     final menu = find.byWidgetPredicate((w) => w is PopupMenuButton);
     expect(menu, findsOneWidget);
 
-    const expectedActions = ['Open', 'Rename', 'Delete'];
+    const expectedActions = [
+      'Open',
+      'Rename',
+      'Export review bundle',
+      'Delete',
+    ];
 
     // Overflow menu offers exactly the card actions (scroll it into view —
     // the grid lives inside the home screen's scroll view).
@@ -99,6 +104,45 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(find.text('Home test scan'), findsOneWidget);
+  });
+
+  testWidgets(
+      'card action "Export review bundle" loads the scan and opens '
+      'the review-bundle sheet', (tester) async {
+    await tester.runAsync(() async {
+      await ScanStore.save(makeScan());
+      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+
+    final menu = find.byWidgetPredicate((w) => w is PopupMenuButton);
+    await tester.ensureVisible(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Export review bundle'));
+
+    // The action loads the full scan from the store (real file I/O) before
+    // the sheet can open — pump with real-time windows until it does.
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (find.text('Choose folder and save').evaluate().isEmpty &&
+          waited < 60) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+
+    // The export sheet is up for the loaded scan.
+    expect(find.text('Export review bundle'), findsOneWidget);
+    expect(find.text('Choose folder and save'), findsOneWidget);
+    expect(
+      find.textContaining('Camera recordings are never included.'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('"Scan Again" from review reopens the capture setup sheet',
