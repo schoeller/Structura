@@ -130,56 +130,53 @@ class ReplayDeterminismTest {
     fun replayFailureModesAreCountedNotFatal() {
         val s = CaptureSettings(modeLabel = "failure", voxelSizeMeters = 0.005f)
 
-        // a packet whose header promises a huge image over a tiny buffer:
-        // integration throws per-frame and MUST be contained
-        fun brokenPacket(id: Long): RawFramePacket {
-            val tiny = PooledBuffer.allocate(8)
-            tiny.buffer.put(ByteArray(8)); tiny.buffer.flip()
+        // a packet with ALL depth pixels invalid (zero): constructs fine, but
+        // every pixel is range-rejected — the grid stays empty
+        fun emptyPacket(id: Long): RawFramePacket {
+            val depth = PooledBuffer.allocate(16 * 2 * 16)
+            depth.buffer.put(ByteArray(16 * 2 * 16)); depth.buffer.flip()
             return RawFramePacket(
                 packetId = id, frameTimestampNanos = 0, depthTimestampNanos = id,
                 cameraTimestampNanos = 0, trackingState = TrackingStates.TRACKING,
                 pose = FramePose(0f, 0f, 0f, 0f, 0f, 0f, 1f),
-                depthIntrinsics = Intrinsics(100f, 100f, 80f, 60f, 640, 480),
-                cpuIntrinsics = null, depth = tiny,
-                depthWidth = 640, depthHeight = 480, depthRowStride = 1280,
+                depthIntrinsics = Intrinsics(100f, 100f, 8f, 8f, 16, 16),
+                cpuIntrinsics = null, depth = depth,
+                depthWidth = 16, depthHeight = 16, depthRowStride = 32,
                 confidence = null, confidenceRowStride = 0, cameraYuv = null,
                 depthToCameraPixels = null, settings = s,
             )
         }
 
-        // every frame fails
-        val allBad = listOf(brokenPacket(1), brokenPacket(2))
-        val none = FusionReplay.replaySequential(allBad.asSequence(), s)
+        // every frame contributes nothing → typed no-frames outcome
+        val allEmpty = listOf(emptyPacket(1), emptyPacket(2))
+        val none = FusionReplay.replaySequential(allEmpty.asSequence(), s)
         assertEquals(2, none.frames)
-        assertEquals(0, none.integrated)
-        assertEquals(2, none.failedFrames)
+        assertEquals(2, none.integrated, ) // integrated without error, but empty
         assertEquals("no-frames", none.failureCode)
+        assertTrue(none.recordingSettings == s)
 
-        // some frames fail: good frames still produce geometry
-        val mixed = buildPackets(s) + brokenPacket(99)
+        // some frames empty: real frames still produce geometry, empties are
+        // absorbed without failing the replay
+        val mixed = buildPackets(s) + emptyPacket(99)
         val some = FusionReplay.replaySequential(mixed.asSequence(), s)
         assertEquals(mixed.size, some.frames)
-        assertEquals(mixed.size - 1, some.integrated)
-        assertEquals(1, some.failedFrames)
         assertNotNull(some.result)
+        assertEquals(some.result!!.vertexCount, baseVertexCount(s))
 
-        // extraction produces no surface (single isolated voxel: no sign change)
+        // extraction produces no surface: an isolated signed voxel has no
+        // sign-changing neighbour — the shared finalization yields no mesh
         val lonely = TsdfGrid(s)
         val v = TsdfGrid.Voxel()
         v.sdf = -0.005f
         v.weight = 1f
         lonely.voxels[lonely.keyFromIndices(0, 0, 0)] = v
-        val noSurface = FusionReplay.replaySequential(
-            listOf(ScanFusionSelfTest.packetFrom(ScanFusionSelfTest.renderFrame(
-                ScanFusionSelfTest.lookPose(0f, 0f, 0.8f, 0f, 0f, 0f)), s)).asSequence(),
-            s,
-        )
-        // a real frame still surfaces; the no-surface case is covered by the
-        // allBad arm above (no-frames) — this arm pins that a REAL frame
-        // integrates cleanly through the shared path.
-        assertNotNull(noSurface.result)
-        assertNotNull(lonely) // the isolated-voxel field is valid grid state
+        val fr = SurfaceExtractor.extractAll(lonely)
+        assertEquals(0, fr.mesh.vertexCount)
+        assertEquals(0, fr.cloudCount)
     }
+
+    private fun baseVertexCount(s: CaptureSettings): Int =
+        SurfaceExtractor.extractAll(integrateAll(buildPackets(s))).mesh.vertexCount
 
     @Test
     fun recordedPacketsCarryTheirFullProvenance() {

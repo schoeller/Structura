@@ -265,6 +265,9 @@ class ArDepthRenderer(
       }
       val config = com.google.ar.core.Config(s).apply {
         depthMode = com.google.ar.core.Config.DepthMode.AUTOMATIC
+        // Room geometry needs WALLS, not just floors: vertical planes are the
+        // structural product alongside the approximate mesh.
+        planeFindingMode = com.google.ar.core.Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
         focusMode = com.google.ar.core.Config.FocusMode.AUTO
         updateMode = com.google.ar.core.Config.UpdateMode.LATEST_CAMERA_IMAGE
       }
@@ -538,24 +541,12 @@ class ArDepthRenderer(
         // ── depth→CPU-image colour mapping, straight from ARCore ────────────
         // The depth image coincides with the camera TEXTURE; the CPU image can
         // differ in crop/rotation — transformCoordinates2d handles all of it.
-        // TEXTURE_NORMALIZED is GL-convention (origin bottom-left), so texture
-        // t = 1 − (v + 0.5)/h for top-origin image row v.
+        // NORMALIZED DEPTH COORDINATES are fed DIRECTLY (Google's documented
+        // depth→CPU contract; no manual flip — see DepthColorMapping).
         var uvGrid: FloatArray? = null
         if (camImage != null) {
           try {
-            val n = w * h
-            val grid = FloatArray(n * 2)
-            var i = 0
-            var v = 0
-            while (v < h) {
-              var u = 0
-              while (u < w) {
-                grid[i++] = (u + 0.5f) / w
-                grid[i++] = 1f - (v + 0.5f) / h
-                u++
-              }
-              v++
-            }
+            val grid = DepthColorMapping.normalizedDepthGrid(w, h)
             frame.transformCoordinates2d(
                 Coordinates2d.TEXTURE_NORMALIZED, grid,
                 Coordinates2d.IMAGE_PIXELS, grid)
@@ -620,7 +611,7 @@ class ArDepthRenderer(
                   "ARCore depth ${w}x${h} stride=$stride | " +
                   "cpu ${camW}x${camH} | $depthIntr | cpu=$cpu")
           plugin.onAppliedConfig(
-              "Capture config: ${s.modeLabel} · ${(s.voxelSizeMeters * 100).toInt().toString()}mm voxels · " +
+              "Capture config: ${s.modeLabel} · ${(s.voxelSizeMeters * 1000).toInt()}mm voxels · " +
                   "depth ${s.minDepthMeters}–${s.maxDepthMeters} m · depth img ${w}×${h} · " +
                   "camera ${camW}×${camH}")
         }

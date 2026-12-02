@@ -24,6 +24,35 @@ import kotlin.math.sqrt
  * once after the last reader is done — the pool rejects double-returns.
  */
 
+// ── colour mapping contract ──────────────────────────────────────────────────
+
+/**
+ * The depth-pixel → TEXTURE_NORMALIZED lookup grid handed to
+ * [com.google.ar.core.Frame.transformCoordinates2d].
+ *
+ * Contract (verified on-device with vertically separated coloured markers):
+ * Google's documented depth→CPU conversion feeds NORMALIZED DEPTH COORDINATES
+ * directly — s = (u + 0.5)/w, t = (v + 0.5)/h — with NO manual vertical flip
+ * (the earlier `t = 1 − v` guess double-flipped the colour lookup on some
+ * devices). ARCore owns every crop/rotation/aspect step from here to the CPU
+ * image. The geometric Y conversion in the fusion is INDEPENDENT of this and
+ * must not be changed together with it.
+ */
+object DepthColorMapping {
+    /** Build the w·h·2 (s, t) grid for every depth pixel, row-major. */
+    fun normalizedDepthGrid(width: Int, height: Int): FloatArray {
+        val grid = FloatArray(width * height * 2)
+        var i = 0
+        for (v in 0 until height) {
+            for (u in 0 until width) {
+                grid[i++] = (u + 0.5f) / width
+                grid[i++] = (v + 0.5f) / height
+            }
+        }
+        return grid
+    }
+}
+
 // ── logging seam ─────────────────────────────────────────────────────────────
 
 /**
@@ -284,13 +313,20 @@ class PooledBuffer internal constructor(
  * done. [PooledBuffer.release] is atomic — a double-return is rejected, so a
  * protocol bug can never alias two packets onto one buffer.
  */
-class FrameBufferPool(private val maxBuffers: Int) {
+class FrameBufferPool(
+    private val maxBuffers: Int,
+    /** Additional TOTAL-BYTES bound: acquires beyond this drop, so a single
+     *  oversized frame size can never balloon the pool's footprint. */
+    private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+) {
     private val lock = Any()
     private val free = ArrayList<PooledBuffer>()
     private var allocated = 0
+    private var allocatedBytes = 0L
 
     init {
         require(maxBuffers >= 1) { "maxBuffers must be >= 1" }
+        require(maxTotalBytes >= 1) { "maxTotalBytes must be >= 1" }
     }
 
     /** Buffers currently checked out (diagnostics). */
@@ -300,10 +336,13 @@ class FrameBufferPool(private val maxBuffers: Int) {
     val totalAllocated: Int
         get() = synchronized(lock) { allocated }
 
+    val totalAllocatedBytes: Long
+        get() = synchronized(lock) { allocatedBytes }
+
     /**
      * Take a buffer with at least [capacityBytes]; null when every allocated
-     * buffer is in flight and the cap is reached — the caller drops the frame
-     * BEFORE copying anything.
+     * buffer is in flight and the cap (count OR total bytes) is reached — the
+     * caller drops the frame BEFORE copying anything.
      */
     fun acquire(capacityBytes: Int): PooledBuffer? {
         synchronized(lock) {
@@ -318,8 +357,12 @@ class FrameBufferPool(private val maxBuffers: Int) {
             val b: PooledBuffer = if (best >= 0) {
                 free.removeAt(best)
             } else {
-                if (allocated >= maxBuffers) return null
+                if (allocated >= maxBuffers ||
+                    allocatedBytes + capacityBytes.toLong() > maxTotalBytes) {
+                    return null
+                }
                 allocated++
+                allocatedBytes += capacityBytes.toLong()
                 PooledBuffer.pooled(capacityBytes)
             }
             b.markAcquired()
@@ -338,6 +381,12 @@ class FrameBufferPool(private val maxBuffers: Int) {
             synchronized(lock) { free.add(b) }
         }
         return wasInUse
+    }
+
+    companion object {
+        /** Depth (2 B/px) + confidence + YUV for a few 1080p frames in flight:
+         *  the byte ceiling that bounds the pool when frame sizes grow. */
+        const val DEFAULT_MAX_TOTAL_BYTES = 48L * 1024 * 1024
     }
 }
 
@@ -410,17 +459,55 @@ class RawFramePacket(
         require(depthToCameraPixels == null || depthToCameraPixels.size == depthWidth * depthHeight * 2) {
             "depthToCameraPixels must hold w·h·2 floats"
         }
+        // Validate every copied length/stride BEFORE the packet can enter the
+        // pipeline: a mis-measured copy would otherwise read out of bounds in
+        // the worker (or silently fuse padding).
+        val depthNeeded = depthRowStride * (depthHeight - 1) + 2 * depthWidth
+        require(depthNeeded <= depth.capacityBytes) {
+            "depth buffer too small: need $depthNeeded, have ${depth.capacityBytes}"
+        }
+        confidence?.let {
+            val needed = confidenceRowStride * depthHeight
+            require(confidenceRowStride >= depthWidth) {
+                "confidence rowStride narrower than width"
+            }
+            require(needed <= it.capacityBytes) {
+                "confidence buffer too small: need $needed, have ${it.capacityBytes}"
+            }
+        }
+        cameraYuv?.let { yuv ->
+            val h2 = yuv.height / 2
+            val yNeeded = yuv.yRowStride * (yuv.height - 1) + yuv.yPixelStride * yuv.width
+            val uNeeded = yuv.uRowStride * (h2 - 1) + yuv.uPixelStride * (yuv.width / 2)
+            val vNeeded = yuv.vRowStride * (h2 - 1) + yuv.vPixelStride * (yuv.width / 2)
+            require(yNeeded <= yuv.y.capacityBytes) {
+                "Y plane too small: need $yNeeded, have ${yuv.y.capacityBytes}"
+            }
+            require(uNeeded <= yuv.u.capacityBytes) {
+                "U plane too small: need $uNeeded, have ${yuv.u.capacityBytes}"
+            }
+            require(vNeeded <= yuv.v.capacityBytes) {
+                "V plane too small: need $vNeeded, have ${yuv.v.capacityBytes}"
+            }
+        }
     }
 
     /** Bytes actually holding valid DEPTH16 data (last row may be unpadded). */
     val depthUsedBytes: Int
         get() = depthRowStride * (depthHeight - 1) + 2 * depthWidth
 
-    /** @return true when ALL owned pooled buffers were returned (false = double release). */
+    /**
+     * Return ALL owned buffers to the pool. ATOMIC and once-only AT THE
+     * PACKET level: the first call releases the buffers; any later call —
+     * even after those buffers were reacquired and reassigned to a NEW packet
+     * by the pool — is rejected without touching them, so a stale release can
+     * never alias a live packet's memory.
+     */
     fun releaseInto(pool: FrameBufferPool): Boolean {
+        if (!releasedOnce.compareAndSet(false, true)) return false
         released = true
         var ok = pool.release(depth)
-        if (confidence != null) ok = pool.release(confidence) && ok
+        confidence?.let { ok = pool.release(it) && ok }
         cameraYuv?.let {
             ok = pool.release(it.y) && ok
             ok = pool.release(it.u) && ok
@@ -432,9 +519,14 @@ class RawFramePacket(
     /** Set once the packet's buffers go back to the pool — content may change after this. */
     @Volatile var released: Boolean = false
         private set
+    private val releasedOnce = AtomicBoolean(false)
 
     /** Nanosecond submit timestamp, written by the GL thread before enqueue. */
     @Volatile var enqueuedAtNanos: Long = 0L
+
+    /** Session generation this packet belongs to (set by [ScanFusion.submit]);
+     *  stale-generation work can never affect a later scan. */
+    @Volatile var generation: Int = 0
 
     /** CRC32 over every copied payload — the immutability contract of a packet. */
     fun contentHash(): Long {

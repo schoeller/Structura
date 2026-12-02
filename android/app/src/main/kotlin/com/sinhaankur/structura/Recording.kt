@@ -209,6 +209,19 @@ class RecordingWriter(
 
     fun frameCount(): Int = frames
 
+    /**
+     * Explicit ABORT (cancel/teardown): close the stream WITHOUT renaming —
+     * the `.partial` stays on disk as flagged salvage evidence and the sidecar
+     * records `complete: false`. Never claim an aborted recording as whole.
+     */
+    fun abort() {
+        if (closed) return
+        closed = true
+        try { out.close() } catch (_: Throwable) {}
+        try { writeMeta(complete = false) } catch (_: Throwable) {}
+        FusionLog.i("Recording", "recording aborted at $frames frames (salvage: ${partialFile.name})")
+    }
+
     override fun close() {
         if (closed) return
         closed = true
@@ -236,7 +249,7 @@ class RecordingWriter(
                     finalFile.toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             }
-            writeMeta()
+            writeMeta(complete = true)
         } catch (t: Throwable) {
             stats.closeFailures.incrementAndGet()
             try { out.close() } catch (_: Throwable) {}
@@ -246,13 +259,13 @@ class RecordingWriter(
     }
 
     /** Sidecar: health + provenance + linkage for management and disclosure. */
-    private fun writeMeta() {
+    private fun writeMeta(complete: Boolean) {
         try {
             val meta = StringBuilder("{")
-            meta.append("\"complete\":true")
+            meta.append("\"complete\":$complete")
             meta.append(",\"frames\":$frames")
             meta.append(",\"bytes\":$bytes")
-            meta.append(",\"file\":\"${finalFile.name}\"")
+            meta.append(",\"file\":\"${if (complete) finalFile.name else partialFile.name}\"")
             linkJson?.let { meta.append(",$it") }
             meta.append("}")
             File(finalFile.parent, finalFile.name + ".meta.json")

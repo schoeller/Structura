@@ -153,15 +153,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
   // ── finish/cancel: single-flight, timeout, typed failures ────────────────
 
   /**
-   * ONE finish at a time. A second `finish` while one is in flight is a typed
-   * error (`finish-in-progress`), never a queued duplicate. The GL thread
-   * completes the request; a watchdog fails it after [FINISH_TIMEOUT_MS] so a
-   * stuck GL worker can never wedge the Dart side forever.
+   * ONE finish at a time — and the request is retained for the WHOLE
+   * extraction/packing/finalization window: the GL thread only PEEKS at it
+   * (never removes it), so a second `finish` while finalization is running is
+   * a typed `finish-in-progress` error, not a queued duplicate. The field is
+   * cleared the moment the request settles (success, typed failure, cancel or
+   * watchdog), which also keeps `cancel` connected to the active request.
    */
   private fun finish(result: MethodChannel.Result) {
     val req: FinishRequest = synchronized(finishLock) {
       val existing = finishRequest
-      if (existing != null) {
+      if (existing != null && !existing.isSettled) {
         result.error("finish-in-progress",
             "A finish is already running — wait for it to settle.", null)
         return
@@ -176,18 +178,25 @@ class StructuraCapturePlugin(private val activity: Activity) :
     }
     val watchdog = Runnable { req.fail("finish-timeout",
         "Native fusion did not complete within ${FINISH_TIMEOUT_MS / 1000}s.") }
-    req.onFirstSettle = { mainHandler.removeCallbacks(watchdog) }
+    req.onFirstSettle = {
+      mainHandler.removeCallbacks(watchdog)
+      synchronized(finishLock) { if (finishRequest === req) finishRequest = null }
+    }
     mainHandler.postDelayed(watchdog, FINISH_TIMEOUT_MS)
   }
 
   /**
-   * Cancel discards the session. If a finish is in flight it is FAILED with a
-   * typed `cancelled` code (single-flight: cancel supersedes, it doesn't queue).
+   * Cancel discards the session. A pending finish is FAILED with a typed
+   * `cancelled` code (single-flight: cancel supersedes, it doesn't queue).
+   * The recording is explicitly finalized as incomplete — cancel must never
+   * leave a `.partial` silently claiming to be a session artifact.
    */
   private fun cancel(result: MethodChannel.Result) {
     synchronized(finishLock) {
-      finishRequest?.fail("cancelled", "Capture cancelled.")
+      finishRequest?.takeIf { !it.isSettled }
+        ?.fail("cancelled", "Capture cancelled.")
     }
+    fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
     cancelRequested = true
     result.success(null)
   }
@@ -421,6 +430,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var recordingPath: String? = null
     @Volatile private var settled = false
+    val isSettled: Boolean get() = settled
     var onComplete: ((Map<String, Any>) -> Unit)? = null
     var onFail: ((String, String) -> Unit)? = null
     var onFirstSettle: (() -> Unit)? = null
@@ -470,10 +480,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
 
+  /** PEEK — the request stays owned by the plugin until it settles. */
   fun glTakeFinishRequest(): FinishRequest? = synchronized(finishLock) {
-    val r = finishRequest
-    finishRequest = null
-    r
+    finishRequest?.takeIf { !it.isSettled }
   }
 
   /**

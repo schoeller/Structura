@@ -94,10 +94,18 @@ class ScanFusion(
     fun configure(settings: CaptureSettings) {
         this.settings = settings
         handler.post {
+            // ONE coherent new-session operation: new grid, new integration
+            // stats, cleared extraction/packing timings, cleared counters —
+            // and a new generation so stale queued work is dropped untouched.
+            generation++
             sessionCounters.reset()
             grid = TsdfGrid(settings, sessionCounters)
             framesSinceProgress = 0
             framesSinceSnapshot = 0
+            avgIntegrateMs = 0f
+            maxIntegrateMs = 0f
+            lastExtractMs = 0f
+            lastPackMs = 0f
         }
     }
 
@@ -139,12 +147,37 @@ class ScanFusion(
         }
     }
 
+    /**
+     * Explicit recording ABORT (cancel/teardown): the `.partial` stays as
+     * flagged salvage evidence — it is never renamed into a file that would
+     * pass a strict (exact-oracle) replay read.
+     */
+    fun abortRecording() {
+        handler.post {
+            recording?.abort()
+            recording = null
+            recordingPath = null
+        }
+    }
+
+    // ── session generations ──────────────────────────────────────────────────
+
+    /**
+     * Incremented by [configure] — every packet is stamped with the generation
+     * it was submitted under, and the worker drops stale-generation packets so
+     * a late frame from an ABANDONED scan can never leak into a new one.
+     */
+    @Volatile var generation: Int = 0
+        private set
+
     // ── submission (GL thread) ───────────────────────────────────────────────
 
     /**
      * Hand one accepted packet to the worker. When the queue is full the packet
      * is dropped here — its buffers go straight back to the pool, nothing is
-     * copied or mutated. Returns false when dropped.
+     * copied or mutated. Returns false when dropped. Also returns false (and
+     * releases) when the worker thread has stopped and the post fails — a
+     * failed post must never leak an in-flight packet or a queue slot.
      */
     fun submit(packet: RawFramePacket): Boolean {
         if (pending.get() >= MAX_PENDING) {
@@ -152,15 +185,31 @@ class ScanFusion(
             packet.releaseInto(pool)
             return false
         }
+        packet.generation = generation
         pending.incrementAndGet()
         packet.enqueuedAtNanos = System.nanoTime()
-        handler.post { process(packet) }
+        val posted = handler.post { process(packet) }
+        if (!posted) {
+            // Worker thread quit (engine teardown racing a submission):
+            // release the buffers and restore the queue counter.
+            pending.decrementAndGet()
+            packet.releaseInto(pool)
+            counters.droppedQueueFull.incrementAndGet()
+            return false
+        }
         return true
     }
 
     // ── worker ───────────────────────────────────────────────────────────────
 
     private fun process(packet: RawFramePacket) {
+        if (packet.generation != generation) {
+            // Stale work from an abandoned scan generation: discard untouched.
+            counters.droppedQueueFull.incrementAndGet()
+            packet.releaseInto(pool)
+            pending.decrementAndGet()
+            return
+        }
         val latencyMs = (System.nanoTime() - packet.enqueuedAtNanos) / 1e6f
         counters.queueLatencyAvgMs.let {
             val prev = it.get()
@@ -317,6 +366,7 @@ class ScanFusion(
 
     fun reset() {
         handler.post {
+            generation++
             endRecordingLocked()
             recordingPath = null
             sessionCounters.reset()
@@ -329,6 +379,9 @@ class ScanFusion(
             lastPackMs = 0f
         }
     }
+
+    /** Health/throughput of the opt-in recording (null when not recording). */
+    fun recordingStats(): RecordingStats? = recording?.stats
 
     fun shutdown() {
         stopped = true
