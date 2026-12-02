@@ -484,12 +484,17 @@ object ScanFusionSelfTest {
 
         // ── stage 7: record → replay → byte-identical mesh blob ──────────────
         run {
+            // Free the fusion grid BEFORE building the replay grid: two live
+            // grids doubled the heap peak and OutOfMemoryError'd on-device.
+            // Everything stage 7 needs from the grid is captured here first.
+            val replaySettings = g.settings
+            val direct = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
+            grid = null
             val tmp = java.io.File.createTempFile("structura-selftest", ".str1")
             try {
-                val direct = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
                 RecordingWriter(tmp.absolutePath).use { w ->
-                    w.writeSettings(g.settings)
-                    for (f in frames) w.append(packetFrom(f, g.settings))
+                    w.writeSettings(replaySettings)
+                    for (f in frames) w.append(packetFrom(f, replaySettings))
                 }
                 val data = RecordingReader.read(tmp.absolutePath)
                 val g2 = TsdfGrid(data.settings)

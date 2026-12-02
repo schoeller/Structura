@@ -1,11 +1,13 @@
 package com.sinhaankur.structura
 
+import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.PushbackInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -245,122 +247,194 @@ class RecordingData(
 }
 
 object RecordingReader {
-    /** Read + verify a recording. Throws [RecordingException] on any mismatch. */
+    /** Sanity bound on one frame block: depth + confidence + full 1080p YUV
+     *  stays well under this; anything larger is corruption, and allocating
+     *  for it would OOM before we can raise the typed exception. */
+    private const val MAX_BLOCK_BYTES = 64_000_000
+
+    /** Little-endian reader over a (pushback) stream — the format is LE, and
+     *  java's DataInputStream is BE. Reads are bounded: the whole file is
+     *  NEVER materialized (a real-session recording is tens of MB per few
+     *  seconds; reading it whole OutOfMemoryError'd on-device). */
+    private class LeReader(val input: PushbackInputStream) {
+        private val buf4 = ByteArray(4)
+        private val buf8 = ByteArray(8)
+
+        /** DataInputStream-style readFully (plain InputStream has none). */
+        private fun readFully(dest: ByteArray) {
+            var off = 0
+            while (off < dest.size) {
+                val n = input.read(dest, off, dest.size - off)
+                if (n < 0) throw EOFException("stream ended after $off of ${dest.size} bytes")
+                off += n
+            }
+        }
+
+        fun i32(): Int {
+            readFully(buf4)
+            return (buf4[0].toInt() and 0xFF) or
+                ((buf4[1].toInt() and 0xFF) shl 8) or
+                ((buf4[2].toInt() and 0xFF) shl 16) or
+                (buf4[3].toInt() shl 24)
+        }
+
+        fun i64(): Long {
+            readFully(buf8)
+            var v = 0L
+            for (i in 7 downTo 0) v = (v shl 8) or (buf8[i].toLong() and 0xFF)
+            return v
+        }
+
+        fun f32(): Float = Float.fromBits(i32())
+
+        fun bytes(n: Int): ByteArray {
+            val a = ByteArray(n)
+            readFully(a)
+            return a
+        }
+
+        fun tryBytes(n: Int): ByteArray? = try {
+            bytes(n)
+        } catch (e: java.io.EOFException) {
+            null
+        }
+    }
+
+    /** Read + verify a recording. Frames are materialized one at a time —
+     *  memory is bounded by the largest frame, not the file. Throws
+     *  [RecordingException] on any mismatch. */
     fun read(path: String): RecordingData {
         val f = File(path)
         if (!f.exists()) throw RecordingException("recording not found: $path")
-        val input = FileInputStream(f).use { it.readBytes() }
-        val b = ByteBuffer.wrap(input).order(ByteOrder.LITTLE_ENDIAN)
-        try {
-            val magic = b.int
-            if (magic != Recording.MAGIC) throw RecordingException("bad magic: 0x${magic.toString(16)}")
-            val version = b.int
-            if (version != Recording.VERSION) throw RecordingException("unsupported version: $version")
+        val packets = ArrayList<RawFramePacket>()
+        var settings: CaptureSettings? = null
+        var cleanFooter = false
+        BufferedInputStream(FileInputStream(f), 1 shl 16).use { raw ->
+            val input = PushbackInputStream(raw, 8)
+            val r = LeReader(input)
+            try {
+                val magic = r.i32()
+                if (magic != Recording.MAGIC) throw RecordingException("bad magic: 0x${magic.toString(16)}")
+                val version = r.i32()
+                if (version != Recording.VERSION) throw RecordingException("unsupported version: $version")
 
-            // settings block
-            val sLen = b.int
-            val sArr = ByteArray(sLen); b.get(sArr)
-            val s = ByteBuffer.wrap(sArr).order(ByteOrder.LITTLE_ENDIAN)
-            val modeLen = s.int
-            val modeArr = ByteArray(modeLen); s.get(modeArr)
-            val mode = String(modeArr, Charsets.UTF_8)
-            val voxel = s.float; val minD = s.float; val maxD = s.float; val maxW = s.float
-            val cap = s.int; val step = s.int; val minConf = s.int
-            val incidence = s.get() == 1.toByte(); val minCos = s.float
-            val edgeDrop = s.get() == 1.toByte(); val voxelCenter = s.get() == 1.toByte()
-            val settings = CaptureSettings(
-                modeLabel = mode,
-                voxelSizeMeters = voxel,
-                minDepthMeters = minD,
-                maxDepthMeters = maxD,
-                maxWeight = maxW,
-                hardVoxelCap = cap,
-                depthStepPixels = step,
-                minConfidence = minConf,
-                incidenceEnabled = incidence,
-                minIncidenceCos = minCos,
-                edgePolicy = if (edgeDrop) DepthEdgePolicy.DROP else DepthEdgePolicy.KEEP,
-                integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
-            )
+                // settings block
+                val sArr = r.bytes(r.i32())
+                val s = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(sArr), 8))
+                val mode = String(s.bytes(s.i32()), Charsets.UTF_8)
+                val voxel = s.f32(); val minD = s.f32(); val maxD = s.f32(); val maxW = s.f32()
+                val cap = s.i32(); val step = s.i32(); val minConf = s.i32()
+                val incidence = s.bytes(1)[0] == 1.toByte(); val minCos = s.f32()
+                val edgeDrop = s.bytes(1)[0] == 1.toByte(); val voxelCenter = s.bytes(1)[0] == 1.toByte()
+                settings = CaptureSettings(
+                    modeLabel = mode,
+                    voxelSizeMeters = voxel,
+                    minDepthMeters = minD,
+                    maxDepthMeters = maxD,
+                    maxWeight = maxW,
+                    hardVoxelCap = cap,
+                    depthStepPixels = step,
+                    minConfidence = minConf,
+                    incidenceEnabled = incidence,
+                    minIncidenceCos = minCos,
+                    edgePolicy = if (edgeDrop) DepthEdgePolicy.DROP else DepthEdgePolicy.KEEP,
+                    integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
+                )
+                val settledSettings = settings!!
 
-            val packets = ArrayList<RawFramePacket>()
-            var nextId = 1L
-            while (true) {
-                if (b.remaining() < 4) break
-                val blockLen = b.int
-                if (b.remaining() < 4) break
-                b.int // reserved
-                if (blockLen <= 0 || blockLen > b.remaining() - 8) {
-                    throw RecordingException("corrupt frame block length $blockLen")
+                var nextId = 1L
+                while (true) {
+                    val blockLen = try {
+                        r.i32()
+                    } catch (e: java.io.EOFException) {
+                        break
+                    }
+                    r.i32() // reserved
+                    if (blockLen <= 0 || blockLen > MAX_BLOCK_BYTES) {
+                        throw RecordingException("corrupt frame block length $blockLen")
+                    }
+                    val block = try {
+                        r.bytes(blockLen)
+                    } catch (e: java.io.EOFException) {
+                        throw RecordingException("truncated frame block (${packets.size} complete frames read)")
+                    }
+                    if (r.i64() != crc32(block)) {
+                        throw RecordingException("frame ${packets.size} CRC mismatch")
+                    }
+                    packets.add(deserialize(block, nextId++, settledSettings))
+                    // footer? exactly 4 bytes may follow the final frame
+                    val foot = r.tryBytes(4)
+                    if (foot == null) break // file ended right after this frame
+                    val footVal = (foot[0].toInt() and 0xFF) or
+                        ((foot[1].toInt() and 0xFF) shl 8) or
+                        ((foot[2].toInt() and 0xFF) shl 16) or
+                        (foot[3].toInt() shl 24)
+                    if (footVal == Recording.FOOTER) {
+                        cleanFooter = true
+                    } else {
+                        input.unread(foot) // part of the next frame — push back
+                    }
                 }
-                val block = ByteArray(blockLen); b.get(block)
-                if (b.remaining() < 8) throw RecordingException("truncated frame CRC")
-                val storedCrc = b.long
-                val actual = crc32(block)
-                if (storedCrc != actual) {
-                    throw RecordingException("frame ${packets.size} CRC mismatch (stored $storedCrc, actual $actual)")
-                }
-                packets.add(deserialize(block, nextId++, settings))
-            }
-            if (packets.isEmpty()) throw RecordingException("recording contains no frames")
-            return RecordingData(settings, packets)
-        } catch (e: RecordingException) {
-            throw e
-        } catch (e: Exception) {
-            throw RecordingException("malformed recording: ${e.javaClass.simpleName}: ${e.message}", e)
-        } finally {
-            if (b.remaining() >= 4) {
-                val foot = ByteBuffer.wrap(input, input.size - 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
-                if (foot != Recording.FOOTER) {
-                    FusionLog.w(TAG, "recording missing clean footer (truncated?): $path")
-                }
+            } catch (e: RecordingException) {
+                throw e
+            } catch (e: java.io.EOFException) {
+                throw RecordingException("truncated recording: ${e.message}", e)
+            } catch (e: Exception) {
+                throw RecordingException("malformed recording: ${e.javaClass.simpleName}: ${e.message}", e)
             }
         }
+        if (packets.isEmpty()) throw RecordingException("recording contains no frames")
+        if (!cleanFooter) {
+            FusionLog.w(TAG, "recording missing clean footer (truncated?): $path")
+        }
+        return RecordingData(settings!!, packets)
     }
 
     private const val TAG = "Recording"
 
     private fun deserialize(block: ByteArray, fallbackId: Long, settings: CaptureSettings): RawFramePacket {
-        val b = ByteBuffer.wrap(block).order(ByteOrder.LITTLE_ENDIAN)
-        val packetId = b.long
-        val frameTs = b.long
-        val depthTs = b.long
-        val camTs = b.long
-        val tracking = b.int
-        val pose = FramePose(b.float, b.float, b.float, b.float, b.float, b.float, b.float)
-        val fx = b.float; val fy = b.float; val cx = b.float; val cy = b.float
-        val iw = b.int; val ih = b.int
+        val b = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(block), 8))
+        val packetId = b.i64()
+        val frameTs = b.i64()
+        val depthTs = b.i64()
+        val camTs = b.i64()
+        val tracking = b.i32()
+        val pose = FramePose(b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32())
+        val fx = b.f32(); val fy = b.f32(); val cx = b.f32(); val cy = b.f32()
+        val iw = b.i32(); val ih = b.i32()
         val depthIntr = Intrinsics(fx, fy, cx, cy, iw, ih)
-        val cpu = if (b.get() == 1.toByte()) {
-            val c = Intrinsics(b.float, b.float, b.float, b.float, b.int, b.int)
-            c
+        val cpu = if (b.bytes(1)[0] == 1.toByte()) {
+            Intrinsics(b.f32(), b.f32(), b.f32(), b.f32(), b.i32(), b.i32())
         } else null
-        val w = b.int; val h = b.int; val stride = b.int; val depthLen = b.int
-        val depthArr = ByteArray(depthLen); b.get(depthArr)
+        val w = b.i32(); val h = b.i32(); val stride = b.i32(); val depthLen = b.i32()
+        if (depthLen <= 0 || depthLen > MAX_BLOCK_BYTES) throw RecordingException("corrupt depth length $depthLen")
         val depth = PooledBuffer.allocate(depthLen)
-        depth.buffer.put(depthArr); depth.buffer.flip()
-        val conf = if (b.get() == 1.toByte()) {
-            val confRow = b.int; val confLen = b.int
-            val arr = ByteArray(confLen); b.get(arr)
+        depth.buffer.put(b.bytes(depthLen)); depth.buffer.flip()
+        val conf = if (b.bytes(1)[0] == 1.toByte()) {
+            val confRow = b.i32(); val confLen = b.i32()
+            if (confLen <= 0 || confLen > MAX_BLOCK_BYTES) throw RecordingException("corrupt confidence length $confLen")
             val pb = PooledBuffer.allocate(confLen)
-            pb.buffer.put(arr); pb.buffer.flip()
+            pb.buffer.put(b.bytes(confLen)); pb.buffer.flip()
             Pair(pb, confRow)
         } else null
-        val yuv = if (b.get() == 1.toByte()) {
-            val yw = b.int; val yh = b.int
-            val yRow = b.int; val uRow = b.int; val vRow = b.int
-            val yPix = b.int; val uPix = b.int; val vPix = b.int
-            val yLen = b.int; val uLen = b.int; val vLen = b.int
-            val y = PooledBuffer.allocate(yLen); copyFrom(b, y.buffer, yLen)
-            val u = PooledBuffer.allocate(uLen); copyFrom(b, u.buffer, uLen)
-            val v = PooledBuffer.allocate(vLen); copyFrom(b, v.buffer, vLen)
+        val yuv = if (b.bytes(1)[0] == 1.toByte()) {
+            val yw = b.i32(); val yh = b.i32()
+            val yRow = b.i32(); val uRow = b.i32(); val vRow = b.i32()
+            val yPix = b.i32(); val uPix = b.i32(); val vPix = b.i32()
+            val yLen = b.i32(); val uLen = b.i32(); val vLen = b.i32()
+            fun plane(len: Int): PooledBuffer {
+                if (len <= 0 || len > MAX_BLOCK_BYTES) throw RecordingException("corrupt plane length $len")
+                val pb = PooledBuffer.allocate(len)
+                pb.buffer.put(b.bytes(len)); pb.buffer.flip()
+                return pb
+            }
+            val y = plane(yLen); val u = plane(uLen); val v = plane(vLen)
             CameraYuvPlanes(y, u, v, yw, yh, yRow, uRow, vRow, yPix, uPix, vPix)
         } else null
-        val uv = if (b.get() == 1.toByte()) {
-            val len = b.int
-            val arr = FloatArray(len)
-            for (i in 0 until len) arr[i] = b.float
-            arr
+        val uv = if (b.bytes(1)[0] == 1.toByte()) {
+            val len = b.i32()
+            if (len < 0 || len > MAX_BLOCK_BYTES / 4) throw RecordingException("corrupt uv length $len")
+            FloatArray(len) { b.f32() }
         } else null
         return RawFramePacket(
             packetId = if (packetId != 0L) packetId else fallbackId,
@@ -381,11 +455,5 @@ object RecordingReader {
             depthToCameraPixels = uv,
             settings = settings,
         )
-    }
-
-    private fun copyFrom(src: ByteBuffer, dst: ByteBuffer, count: Int) {
-        val arr = ByteArray(count)
-        src.get(arr)
-        dst.put(arr); dst.flip()
     }
 }

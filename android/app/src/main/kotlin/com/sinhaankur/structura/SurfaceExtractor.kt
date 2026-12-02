@@ -170,8 +170,21 @@ object SurfaceExtractor {
         }
 
         // ── PASS 3 — one quad per sign-changing SHARED PRIMAL EDGE ───────────
-        val indices = ArrayList<Int>(duals.size * 6)
+        // Growable PRIMITIVE index array — a boxed ArrayList<Int> here cost
+        // ~16 bytes per index plus the Object[] backing array, which was
+        // enough to OOM low-end heaps on dense extractions.
+        var idxArr = IntArray(4096)
+        var idxLen = 0
         var quadCount = 0
+
+        fun pushIndex(i: Int) {
+            if (idxLen == idxArr.size) {
+                val grown = IntArray(idxArr.size * 2)
+                idxArr.copyInto(grown)
+                idxArr = grown
+            }
+            idxArr[idxLen++] = i
+        }
 
         fun v(x: Int, y: Int, z: Int): Int? = cellVert[grid.keyFromIndices(x, y, z)]
 
@@ -185,14 +198,16 @@ object SurfaceExtractor {
             val by = positions[q2 * 3 + 1] - positions[q0 * 3 + 1]
             val bz = positions[q2 * 3 + 2] - positions[q0 * 3 + 2]
             val gx = ay * bz - az * by; val gy = az * bx - ax * bz; val gz = ax * by - ay * bx
-            var nx = normals[q0 * 3] + normals[q1 * 3] + normals[q2 * 3] + normals[q3 * 3]
-            var ny = normals[q0 * 3 + 1] + normals[q1 * 3 + 1] + normals[q2 * 3 + 1] + normals[q3 * 3 + 1]
-            var nz = normals[q0 * 3 + 2] + normals[q1 * 3 + 2] + normals[q2 * 3 + 2] + normals[q3 * 3 + 2]
+            val nx = normals[q0 * 3] + normals[q1 * 3] + normals[q2 * 3] + normals[q3 * 3]
+            val ny = normals[q0 * 3 + 1] + normals[q1 * 3 + 1] + normals[q2 * 3 + 1] + normals[q3 * 3 + 1]
+            val nz = normals[q0 * 3 + 2] + normals[q1 * 3 + 2] + normals[q2 * 3 + 2] + normals[q3 * 3 + 2]
             val dot = gx * nx + gy * ny + gz * nz
             if (dot < 0f) {
-                indices.addAll(listOf(q0, q2, q1, q0, q3, q2))
+                pushIndex(q0); pushIndex(q2); pushIndex(q1)
+                pushIndex(q0); pushIndex(q3); pushIndex(q2)
             } else {
-                indices.addAll(listOf(q0, q1, q2, q0, q2, q3))
+                pushIndex(q0); pushIndex(q1); pushIndex(q2)
+                pushIndex(q0); pushIndex(q2); pushIndex(q3)
             }
             quadCount++
         }
@@ -237,7 +252,7 @@ object SurfaceExtractor {
             xi++
         }
 
-        return MeshResult(positions, normals, colors, indices.toIntArray(), quadCount, skippedCells)
+        return MeshResult(positions, normals, colors, idxArr.copyOf(idxLen), quadCount, skippedCells)
     }
 
     /**
@@ -247,79 +262,98 @@ object SurfaceExtractor {
      */
     fun packSurfaceCloud(grid: TsdfGrid): Pair<FloatArray, ByteArray> {
         val vs = grid.settings.voxelSizeMeters
-        val n = grid.voxels.size
-        val positions = ArrayList<Float>(n * 3)
-        val colors = ArrayList<Byte>(n * 4)
         // Sorted by voxel key: pack() output is byte-identical across runs and
         // devices regardless of hash-map iteration order — the determinism the
-        // replay tests pin.
+        // replay tests pin. LongArray (8 B/voxel) — no boxed keys.
         val sorted = grid.voxels.keys.toLongArray()
         sorted.sort()
+
+        // Two passes with EXACT primitive outputs. The shipped-first-draft
+        // boxed ArrayList<Float>/ArrayList<Byte> pre-sized to the total voxel
+        // count cost ~16 bytes per element plus the Object[] backing arrays —
+        // a transient spike big enough to OutOfMemoryError on-device (the
+        // self-test crash). Same predicate both passes ⇒ same selection.
+        var count = 0
         for (key in sorted) {
             val v = grid.voxels[key] ?: continue
             if (v.weight <= 0f) continue
             val xi = grid.signed21((key ushr 42).toInt())
             val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
             val zi = grid.signed21((key and 0x1FFFFF).toInt())
-            val s = v.sdf < 0f
-            var isSurface = false
-            for (dir in NEIGHBORS6) {
-                val nb = grid.voxelAt(xi + dir[0], yi + dir[1], zi + dir[2]) ?: continue
-                if (nb.weight > 0f && (nb.sdf < 0f) != s) { isSurface = true; break }
-            }
-            if (!isSurface) continue
-            positions.add((xi + 0.5f) * vs)
-            positions.add((yi + 0.5f) * vs)
-            positions.add((zi + 0.5f) * vs)
+            if (isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) count++
+        }
+        val positions = FloatArray(count * 3)
+        val colors = ByteArray(count * 4)
+        var i = 0
+        for (key in sorted) {
+            val v = grid.voxels[key] ?: continue
+            if (v.weight <= 0f) continue
+            val xi = grid.signed21((key ushr 42).toInt())
+            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
+            val zi = grid.signed21((key and 0x1FFFFF).toInt())
+            if (!isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) continue
+            positions[i * 3] = (xi + 0.5f) * vs
+            positions[i * 3 + 1] = (yi + 0.5f) * vs
+            positions[i * 3 + 2] = (zi + 0.5f) * vs
             val r = if (v.hasColor) v.r else TsdfGrid.NEUTRAL_R
             val g = if (v.hasColor) v.g else TsdfGrid.NEUTRAL_G
             val b = if (v.hasColor) v.b else TsdfGrid.NEUTRAL_B
-            colors.add((r * 255f).toInt().coerceIn(0, 255).toByte())
-            colors.add((g * 255f).toInt().coerceIn(0, 255).toByte())
-            colors.add((b * 255f).toInt().coerceIn(0, 255).toByte())
-            colors.add(255.toByte())
+            colors[i * 4] = (r * 255f).toInt().coerceIn(0, 255).toByte()
+            colors[i * 4 + 1] = (g * 255f).toInt().coerceIn(0, 255).toByte()
+            colors[i * 4 + 2] = (b * 255f).toInt().coerceIn(0, 255).toByte()
+            colors[i * 4 + 3] = 255.toByte()
+            i++
         }
-        return Pair(positions.toFloatArray(), colors.toByteArray())
+        return Pair(positions, colors)
     }
 
-    /** Surface-only preview snapshot in interleaved xyzrgb — for the live inset. */
+    /** A voxel is a surface voxel when a face-neighbour shows the opposite
+     *  sign (both observed, positive weight). One predicate, two passes. */
+    private fun isSurfaceVoxel(grid: TsdfGrid, xi: Int, yi: Int, zi: Int, negative: Boolean): Boolean {
+        for (dir in NEIGHBORS6) {
+            val nb = grid.voxelAt(xi + dir[0], yi + dir[1], zi + dir[2]) ?: continue
+            if (nb.weight > 0f && (nb.sdf < 0f) != negative) return true
+        }
+        return false
+    }
+
+    /** Surface-only preview snapshot in interleaved xyzrgb — for the live inset.
+     *  Two passes over primitive arrays: this runs every 30 frames during LIVE
+     *  capture, so a boxed ArrayList<Float> pre-sized to the voxel count (the
+     *  original draft) spiked the heap 3× per snapshot. */
     fun snapshotSurface(grid: TsdfGrid, budget: Int): Pair<FloatArray, Int> {
         val vs = grid.settings.voxelSizeMeters
-        val surface = ArrayList<Float>(grid.voxels.size * 3)
+        // pass 1: count surface voxels (same predicate as pass 2)
+        var count = 0
         for ((key, v) in grid.voxels) {
             if (v.weight <= 0f) continue
             val xi = grid.signed21((key ushr 42).toInt())
             val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
             val zi = grid.signed21((key and 0x1FFFFF).toInt())
-            val s = v.sdf < 0f
-            for (dir in NEIGHBORS6) {
-                val nb = grid.voxelAt(xi + dir[0], yi + dir[1], zi + dir[2]) ?: continue
-                if (nb.weight > 0f && (nb.sdf < 0f) != s) {
-                    surface.add((xi + 0.5f) * vs)
-                    surface.add((yi + 0.5f) * vs)
-                    surface.add((zi + 0.5f) * vs)
-                    surface.add(if (v.hasColor) v.r else TsdfGrid.NEUTRAL_R)
-                    surface.add(if (v.hasColor) v.g else TsdfGrid.NEUTRAL_G)
-                    surface.add(if (v.hasColor) v.b else TsdfGrid.NEUTRAL_B)
-                    break
-                }
-            }
+            if (isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) count++
         }
-        val count = surface.size / 6
-        if (count <= budget) {
-            return Pair(surface.toFloatArray(), count)
-        }
-        // deterministic stride decimation
-        val stride = count / budget + 1
+        if (count == 0) return Pair(FloatArray(0), 0)
+        val stride = if (count <= budget) 1 else count / budget + 1
         val kept = count / stride + 1
         val out = FloatArray(kept * 6)
         var o = 0
-        var i = 0
-        while (i < count) {
+        var seen = 0
+        for ((key, v) in grid.voxels) {
+            if (v.weight <= 0f) continue
+            val xi = grid.signed21((key ushr 42).toInt())
+            val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
+            val zi = grid.signed21((key and 0x1FFFFF).toInt())
+            if (!isSurfaceVoxel(grid, xi, yi, zi, v.sdf < 0f)) continue
+            seen++
+            if ((seen - 1) % stride != 0) continue
             if (o + 6 > out.size) break
-            out[o++] = surface[i * 6]; out[o++] = surface[i * 6 + 1]; out[o++] = surface[i * 6 + 2]
-            out[o++] = surface[i * 6 + 3]; out[o++] = surface[i * 6 + 4]; out[o++] = surface[i * 6 + 5]
-            i += stride
+            out[o] = (xi + 0.5f) * vs
+            out[o + 1] = (yi + 0.5f) * vs
+            out[o + 2] = (zi + 0.5f) * vs
+            out[o + 3] = if (v.hasColor) v.r else TsdfGrid.NEUTRAL_R
+            out[o + 4] = if (v.hasColor) v.g else TsdfGrid.NEUTRAL_G
+            out[o + 5] = if (v.hasColor) v.b else TsdfGrid.NEUTRAL_B
+            o += 6
         }
         return Pair(out, o / 6)
     }
