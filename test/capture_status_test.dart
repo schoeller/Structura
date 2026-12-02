@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/ui/capture_screen.dart';
 
 /// The pure native-status-line → HUD-chip mapping, plus the guidance and
@@ -135,6 +136,135 @@ void main() {
         CaptureStatusKind.recording,
       );
     });
+
+    test('a typed state beats the string when the two disagree', () {
+      // An old "Depth ✓" string left over from before tracking dropped: the
+      // typed field is authoritative, the string is a last-resort fallback.
+      expect(
+        captureStatusKind(
+          'Depth ✓ — scanning…',
+          state: 'trackingLost',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.trackingLost,
+      );
+      expect(
+        captureStatusKind(
+          'Tracking ✓ — waiting for depth…',
+          state: 'recording',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.recording,
+      );
+      expect(
+        captureStatusKind(
+          'AR session starting — move the phone…',
+          state: 'error',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.error,
+      );
+    });
+
+    test('busy and unparsable typed states fall back to the string mapping', () {
+      expect(
+        captureStatusKind(
+          'Depth ✓ — scanning…',
+          state: 'busy',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.recording,
+      );
+      expect(
+        captureStatusKind(
+          'Worker behind — frame dropped (scan stays consistent).',
+          state: 'busy',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.recording,
+      );
+      expect(
+        captureStatusKind(
+          'Depth ✓ — scanning…',
+          state: 'a-state-from-a-newer-native-build',
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.recording,
+      );
+    });
+
+    test('explicit null typed state keeps the string fallback working', () {
+      expect(
+        captureStatusKind(
+          'Tracking ✓ — waiting for depth…',
+          state: null,
+          phase: CapturePhase.recording,
+        ),
+        CaptureStatusKind.waitingForDepth,
+      );
+    });
+  });
+
+  group('captureStatusKindFromState', () {
+    test('every typed native state maps to its chip state', () {
+      expect(
+        captureStatusKindFromState('starting'),
+        CaptureStatusKind.starting,
+      );
+      expect(
+        captureStatusKindFromState('recording'),
+        CaptureStatusKind.recording,
+      );
+      expect(
+        captureStatusKindFromState('waitingForDepth'),
+        CaptureStatusKind.waitingForDepth,
+      );
+      expect(
+        captureStatusKindFromState('trackingLost'),
+        CaptureStatusKind.trackingLost,
+      );
+      expect(
+        captureStatusKindFromState('paused'),
+        CaptureStatusKind.paused,
+      );
+      expect(captureStatusKindFromState('error'), CaptureStatusKind.error);
+    });
+
+    test('busy, null, and unknown names yield null (string mapping decides)',
+        () {
+      expect(captureStatusKindFromState('busy'), isNull);
+      expect(captureStatusKindFromState(null), isNull);
+      expect(captureStatusKindFromState(''), isNull);
+      expect(captureStatusKindFromState('Pending'), isNull);
+      expect(captureStatusKindFromState('STARTING'), isNull); // exact names only
+    });
+
+    test('trackingLost renders exactly like the legacy limitedTracking chip',
+        () {
+      // Same condition, two sources: the typed field and the old string.
+      expect(
+        captureGuidance(CaptureStatusKind.trackingLost),
+        captureGuidance(CaptureStatusKind.limitedTracking),
+      );
+    });
+  });
+
+  group('CaptureEvent.fromMap state field', () {
+    test('parses the typed state alongside the string', () {
+      final e = CaptureEvent.fromMap({
+        'coverage': 0.5,
+        'status': 'Depth ✓ — scanning…',
+        'state': 'recording',
+      });
+      expect(e.status, 'Depth ✓ — scanning…');
+      expect(e.state, 'recording');
+    });
+
+    test('absent typed state parses as null (older native builds / iOS)', () {
+      final e = CaptureEvent.fromMap({'coverage': 0.5});
+      expect(e.state, isNull);
+      expect(e.status, isNull);
+    });
   });
 
   group('captureGuidance', () {
@@ -143,6 +273,7 @@ void main() {
       expect(captureGuidance(CaptureStatusKind.recording), isNotNull);
       expect(captureGuidance(CaptureStatusKind.waitingForDepth), isNotNull);
       expect(captureGuidance(CaptureStatusKind.limitedTracking), isNotNull);
+      expect(captureGuidance(CaptureStatusKind.trackingLost), isNotNull);
       expect(captureGuidance(CaptureStatusKind.paused), isNull);
       expect(captureGuidance(CaptureStatusKind.finishing), isNull);
       expect(captureGuidance(CaptureStatusKind.error), isNull);

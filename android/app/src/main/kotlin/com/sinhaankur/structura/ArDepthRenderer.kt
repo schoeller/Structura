@@ -180,13 +180,18 @@ class ArDepthRenderer(
     }
   }
 
-  private var lastStatus: String? = null
+  private var lastStatusKey: String? = null
 
-  /** Emit a state string to the HUD only when it changes. */
-  private fun status(s: String) {
-    if (s == lastStatus) return
-    lastStatus = s
-    plugin.emitStatus(s)
+  /**
+   * Emit a state line + typed [CaptureState] to the HUD only when the PAIR
+   * changes. Deduplicating on the string alone would swallow a genuine state
+   * change (e.g. paused → recording) that happens to reuse identical words.
+   */
+  private fun status(s: String, state: String) {
+    val key = "$state\n$s"
+    if (key == lastStatusKey) return
+    lastStatusKey = key
+    plugin.emitStatus(s, state)
   }
 
   private fun drawFrame() {
@@ -206,16 +211,21 @@ class ArDepthRenderer(
     val frame: Frame = try {
       session.update()
     } catch (_: CameraNotAvailableException) {
-      status("Camera unavailable — check permissions, then reopen the scan.")
+      status("Camera unavailable — check permissions, then reopen the scan.",
+          CaptureState.ERROR)
       return
     } catch (e: Exception) {
-      status("AR update failed: ${e.message ?: e.javaClass.simpleName}")
+      status("AR update failed: ${e.message ?: e.javaClass.simpleName}",
+          CaptureState.ERROR)
       return
     }
 
     when (frame.camera.trackingState) {
-      TrackingState.TRACKING -> if (!depthSeen) status("Tracking ✓ — waiting for depth…")
-      else -> status("Waiting for motion tracking — point the camera at a surface and move slowly.")
+      TrackingState.TRACKING -> if (!depthSeen) status(
+          "Tracking ✓ — waiting for depth…", CaptureState.WAITING_FOR_DEPTH)
+      else -> status(
+          "Waiting for motion tracking — point the camera at a surface and move slowly.",
+          CaptureState.TRACKING_LOST)
     }
 
     drawCameraBackground(frame)
@@ -272,7 +282,19 @@ class ArDepthRenderer(
     }
     plugin.glConsumePauseResume()?.let { resume ->
       try {
-        if (resume) plugin.glSession?.resume() else plugin.glSession?.pause()
+        if (resume) {
+          plugin.glSession?.resume()
+          // No status here: the next tracking/depth frame re-announces
+          // recording/waitingForDepth on its own (the dedup key includes the
+          // typed state, so the identical words are still re-emitted).
+        } else {
+          plugin.glSession?.pause()
+          // ARCore's update() blocks while the session is paused, so no
+          // per-frame status runs — announce the user pause here, typed, and
+          // let resume restore the normal state from the tracking loop.
+          status("Session paused — geometry kept. Resume to continue.",
+              CaptureState.PAUSED)
+        }
       } catch (_: Exception) {
         // Session already down — nothing to pause/resume.
       }
@@ -291,6 +313,10 @@ class ArDepthRenderer(
     loopNotified = false
     loggedAppliedConfig = false
     appliedCameraConfigJson = null
+    // …nor its last status: the fresh generation's first line ("AR session
+    // starting…") must not be swallowed by the previous generation's identical
+    // last key.
+    lastStatusKey = null
     try {
       val s = Session(activity)
       // Depth precision: restrict camera configs to depth-capable ones
@@ -333,11 +359,13 @@ class ArDepthRenderer(
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
-      status("AR session starting — move the phone to wake tracking…")
+      status("AR session starting — move the phone to wake tracking…",
+          CaptureState.STARTING)
     } catch (e: Exception) {
       // Camera permission revoked mid-session, ARCore paused, etc. — the status
       // channel surfaces it on the HUD; Dart already gates on permission.
-      status("AR session failed: ${e.message ?: e.javaClass.simpleName}")
+      status("AR session failed: ${e.message ?: e.javaClass.simpleName}",
+          CaptureState.ERROR)
     }
   }
 
@@ -434,7 +462,9 @@ class ArDepthRenderer(
     if (ptCount == 0) return
     if (!previewAnnounced) {
       previewAnnounced = true
-      status("Preview ✓ — bottom-left shows the scan so far; circle the object to fill all sides.")
+      status(
+          "Preview ✓ — bottom-left shows the scan so far; circle the object to fill all sides.",
+          CaptureState.BUSY)
     }
 
     // Auto-orbit camera around the cloud centre: every side of the object
@@ -582,7 +612,9 @@ class ArDepthRenderer(
       // The packet/fusion/record format is DEPTH16 with two-byte samples.
       // Do not reinterpret an interleaved or otherwise unsupported layout.
       if (plane.pixelStride != 2) {
-        status("Depth pixelStride=${plane.pixelStride} is unsupported; no frame was fused.")
+        status(
+            "Depth pixelStride=${plane.pixelStride} is unsupported; no frame was fused.",
+            CaptureState.ERROR)
         return
       }
       val depthBytes = AcquisitionPlaneIO.requiredBytes(
@@ -754,9 +786,10 @@ class ArDepthRenderer(
         owned = false // ownership transferred in both branches
         if (accepted) {
           depthSeen = true
-          status("Depth ✓ — scanning…")
+          status("Depth ✓ — scanning…", CaptureState.RECORDING)
         } else {
-          status("Worker behind — frame dropped (scan stays consistent).")
+          status("Worker behind — frame dropped (scan stays consistent).",
+              CaptureState.BUSY)
         }
       } finally {
         // On ANY exit path where the packet did NOT take ownership, return
@@ -776,7 +809,8 @@ class ArDepthRenderer(
 
   private fun dropNoBuffer(confImage: android.media.Image?, camImage: android.media.Image?) {
     plugin.fusion.counters.droppedNoBuffer.incrementAndGet()
-    status("Buffer pool exhausted — frame dropped before copy.")
+    status("Buffer pool exhausted — frame dropped before copy.",
+        CaptureState.BUSY)
     confImage?.close()
     camImage?.close()
   }

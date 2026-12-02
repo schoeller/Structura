@@ -45,19 +45,27 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
    lambert, solid/wireframe/points/confidence modes, FOV-fit framing, auto
    points-fallback above 60k tris. `renderScanToPng()` gives the Photos render
    (`ui.PictureRecorder → toImage`). Camera math in `camera_math.dart`, tested.
-2. ⬜ **iOS capture wiring** — AR camera platform view; register plugin in
-   `AppDelegate`; sample camera colors onto mesh verts (COLOR_0).
-3. 🟡 **Android capture wiring** — live depth→cloud fusion shipped (v0.1.2);
-   TSDF-style weighted voxel fusion + Surface-Nets mesh extraction implemented
-   on `feat/meshing` (v0.2.0) — on-device validation pending. Marching cubes
-   can replace Surface Nets later if edge quality demands it.
+2. 🟡 **iOS capture wiring** — real ARKit capture in
+   `ios/Runner/StructuraCapturePlugin.swift` (ARSessionDelegate; `ARMeshAnchor`
+   fusion into STM1/STC1 at finish; keyframe-based vertex colouring), and
+   `StructuraArPlugin.swift` presents scans via AR Quick Look. Honest caveats:
+   not yet device-validated, and the plugin emits only
+   coverage/frameCount/vertexCount/keyframes events — no status or
+   diagnostics — so the live capture loop is still Android-only in practice.
+3. ✅ **Android capture wiring** — live TSDF + Surface-Nets meshing shipped
+   (v0.2.1) and user-validated on a Pixel 7a: "geometry seems usable, needs
+   slow movement". v0.3.1 added camera-config and capture-throughput
+   diagnostics to the HUD. Marching cubes can replace Surface Nets later if
+   edge quality demands it.
 4. ⬜ **USDZ exporters** — iOS Model I/O (`MDLAsset`); Android converter.
-5. ⬜ **Measure tool** — tap-two-points distance; bounding-box readout in-viewport.
+5. ✅ **Measure tool** — tap-two-points distance; bounding-box readout
+   in-viewport. Shipped in v0.2.1.
 6. ⬜ **Editing** — crop-to-box, delete region, set ground plane / re-orient.
 7. ⬜ **Isolate the heavy mesh ops** (`compute()`), progress UI.
-8. 🟡 **Scan library** — persistence + geotagging + home grid in progress
-   (auto-save, thumbnails, rename/delete, opt-in GPS with ARCore-world →
-   East-North-Up alignment stored per scan — no VPS, no network).
+8. ✅ **Scan library** — persistence (`lib/storage/scan_store.dart`: scan.json +
+   stm1/stc1 + thumbnail + geojson), home grid with thumbnails, rename/delete
+   and a visible overflow menu (`lib/ui/home_screen.dart`), opt-in GPS with
+   ARCore-world → East-North-Up alignment stored per scan — no VPS, no network.
 9. ⬜ **Install/landing page** (GitHub Pages) once a device build runs.
 10. ⬜ **Tighter outdoor georeferencing** — queued. The v0.1.3 geotag records a
    single compass reading at session start, and magnetometer heading is ±3–8°
@@ -66,11 +74,21 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
    the scan as an honesty metric, and optionally re-read the heading at
    `finish()` to detect rotation drift between start and end. Still sensor-only:
    no VPS, no network, ARCore-world → East-North-Up convention unchanged.
+11. 🟡 **Capture UX, Phases 2–3** — Phase 1 is implemented on branch
+    `feat/capture-ux-phase1` (commit `fcce4d4`, not yet merged): setup sheet
+    from "New Scan", explicit capture state machine with Pause/Resume, discard
+    confirmation and empty-scan guard, HUD with vertex count + elapsed time
+    (no coverage percentage), light theme following the system. Open from the
+    plan: typed telemetry beyond the status chip, a post-capture 3D/Report
+    review screen, saved/unsaved state (Done / Scan Again / Discard), iOS
+    status/diagnostics events; then spatial coverage instead of the
+    voxel-count budget, gap direction in the camera frame, native
+    checkpoint/resume before any "Continue Scanning", expandable live preview.
 
 ## Known limitations
-- Android `finish()` returns a coloured point cloud + empty mesh until the
-  fuse+march step lands (viewer renders points mode; PLY-cloud export works).
-- iOS capture is still the ARKit stub — the live capture loop exists on Android
-  only.
+- iOS capture is a real ARKit implementation (`StructuraCapturePlugin.swift`,
+  LiDAR Scene Reconstruction), but it has not been device-validated yet, and
+  it emits only coverage/frameCount/vertexCount/keyframes events — no status,
+  typed state or diagnostics.
 - `.gltf` currently emits a self-contained GLB under the name; split gltf+bin later.
 - Heavy ops run on the UI isolate for now (fine for small meshes).

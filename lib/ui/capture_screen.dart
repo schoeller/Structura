@@ -148,15 +148,35 @@ CapturePhase capturePhaseTransition(
 
 /// The HUD status chip states. Icon and text always travel together — the
 /// chip never relies on colour alone.
+///
+/// [trackingLost] is the typed-native name for the same condition the legacy
+/// string mapping calls [limitedTracking] ("Waiting for motion tracking…");
+/// both render identically — see [_StatusChip._visuals].
 enum CaptureStatusKind {
   starting,
   recording,
   limitedTracking,
+  trackingLost,
   waitingForDepth,
   paused,
   finishing,
   error,
 }
+
+/// Pure mapping from the TYPED native capture state (the `state` field on the
+/// event, a [CaptureState] name from the Android plugin) to a chip state.
+/// Returns null for "busy" (non-fatal worker/preview notices that must never
+/// move the chip), and for null/unknown names (older native builds, iOS) —
+/// the caller then falls back to [captureStatusKindFromNative].
+CaptureStatusKind? captureStatusKindFromState(String? state) => switch (state) {
+      'starting' => CaptureStatusKind.starting,
+      'recording' => CaptureStatusKind.recording,
+      'waitingForDepth' => CaptureStatusKind.waitingForDepth,
+      'trackingLost' => CaptureStatusKind.trackingLost,
+      'paused' => CaptureStatusKind.paused,
+      'error' => CaptureStatusKind.error,
+      _ => null, // "busy", null, or a name this build doesn't know
+    };
 
 /// Pure mapping from a raw native status line (the `status(...)` strings in
 /// ArDepthRenderer) to a chip state. Case-insensitive; anything unknown falls
@@ -177,9 +197,11 @@ CaptureStatusKind captureStatusKindFromNative(String? nativeStatus) {
 
 /// The chip state for the whole HUD: UI phases win (paused/finishing/error/
 /// starting are OUR states, not native lines); while recording the native
-/// line decides what to surface.
+/// TYPED state decides what to surface, falling back to the raw native line
+/// only when no typed state is present or it doesn't parse ("busy", unknown).
 CaptureStatusKind captureStatusKind(
   String? nativeStatus, {
+  String? state,
   required CapturePhase phase,
 }) =>
     switch (phase) {
@@ -187,7 +209,8 @@ CaptureStatusKind captureStatusKind(
       CapturePhase.paused => CaptureStatusKind.paused,
       CapturePhase.finishing => CaptureStatusKind.finishing,
       CapturePhase.error => CaptureStatusKind.error,
-      _ => captureStatusKindFromNative(nativeStatus),
+      _ => captureStatusKindFromState(state) ??
+          captureStatusKindFromNative(nativeStatus),
     };
 
 /// One stable, actionable guidance line for a chip state (null: say nothing).
@@ -197,7 +220,8 @@ String? captureGuidance(CaptureStatusKind kind) => switch (kind) {
       CaptureStatusKind.starting => 'Point at a surface and move slowly',
       CaptureStatusKind.waitingForDepth =>
         'Move slowly sideways until depth starts',
-      CaptureStatusKind.limitedTracking =>
+      CaptureStatusKind.limitedTracking ||
+      CaptureStatusKind.trackingLost =>
         'Move slowly sideways to keep tracking',
       CaptureStatusKind.recording =>
         'Move slowly sideways to cover every surface',
@@ -257,6 +281,12 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// Close / Finish confirmation threshold).
   int _integratedCount = 0;
   String? _status;
+
+  /// The typed native capture state from the latest event (`CaptureEvent.state`
+  /// — a CaptureState name). Preferred over [_status] for the chip; cleared on
+  /// resume and on a fresh generation so a stale "paused" can never outlive the
+  /// resume that ended it.
+  String? _statusState;
   String? _appliedConfig;
   String? _counters;
 
@@ -355,6 +385,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     _vertexCount = 0;
     _integratedCount = 0;
     _status = null;
+    _statusState = null;
     _appliedConfig = null;
     _counters = null;
     _loopDrift = null;
@@ -454,6 +485,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       _vertexCount = e.vertexCount;
       if (e.integrated != null) _integratedCount = e.integrated!;
       if (e.status != null) _status = e.status;
+      if (e.state != null) _statusState = e.state;
       if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
       if (e.loopClosed) _loopDrift = e.driftMeters;
       // live acquisition counters — drops and failures are visible, not hidden
@@ -531,6 +563,10 @@ class _CaptureScreenState extends State<CaptureScreen>
     if (_phase != CapturePhase.paused) return;
     setState(() {
       _phase = capturePhaseTransition(_phase, CaptureAction.resume);
+      // Drop the typed state with the pause: native may not emit anything
+      // until tracking/depth re-announce, and a stale "paused" must never
+      // outlive the resume. The next event (typed or string) decides the chip.
+      _statusState = null;
     });
     _startElapsedTicker();
     try {
@@ -734,7 +770,11 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   @override
   Widget build(BuildContext context) {
-    final chip = captureStatusKind(_status, phase: _phase);
+    final chip = captureStatusKind(
+      _status,
+      state: _statusState,
+      phase: _phase,
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -1090,7 +1130,8 @@ class _StatusChip extends StatelessWidget {
             Icons.radio_button_checked,
             _hudGreen,
           ),
-        CaptureStatusKind.limitedTracking => (
+        CaptureStatusKind.limitedTracking ||
+        CaptureStatusKind.trackingLost => (
             'Limited tracking',
             Icons.location_searching,
             _hudAmber,
