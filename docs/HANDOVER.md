@@ -78,15 +78,20 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 
 ```bash
 flutter analyze   # 0 errors; issue count at baseline parity (127)
-flutter test      # 95 passing (pipeline invariants, native→Dart fixture contract, dedrift opt-in)
-cd android && ./gradlew :app:testDebugUnitTest   # 30 passing: back-projection, TSDF
-#   convergence, Surface-Nets topology, packet immutability, replay determinism
+flutter test      # 99 passing (invariants, store, native→Dart fixture contract, dedrift opt-in)
+cd android && ./gradlew :app:testDebugUnitTest   # 40 passing: back-projection (5 mm +
+#   30 mm-class scenes), projective integration, TSDF convergence, Surface-Nets
+#   topology, packet ownership, recording health, replay determinism
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
-# Regenerate the native→Dart test fixtures after engine changes:
+# Regenerate the native→Dart test fixtures after engine changes (scene.json
+# carries the SHA-256 digests the Dart contract test verifies):
 STRUCTURA_FIXTURES_DIR=$PWD/test/fixtures \
   ./gradlew :app:testDebugUnitTest --tests '*ReplayDeterminismTest*'
 ```
+
+Both suites are HARD GATES in `.github/workflows/android-apk.yml` (Dart tests
+and the JVM suite run before the APK build on every push/PR/tag).
 
 ## 5. Release history
 
@@ -100,18 +105,19 @@ STRUCTURA_FIXTURES_DIR=$PWD/test/fixtures \
 
 ## 6. Open work (priority order)
 
-1. **Real-session evaluation (top)** — the correctness milestone ships an
-   opt-in STR1 frame recording + deterministic replay. What remains: record
-   real capture sessions on a Pixel 7a (known-size textured box, measured
-   room corner), replay them through the production pipeline, and measure
-   wall residual/thickness, known-span error, completeness, components,
-   dropped frames, and raw-vs-processed/exported consistency. Until that runs,
-   no hardware claim is proven — and synthetic passes prove only ideal-input
-   correctness.
-2. **Measured ablations on real recordings** — `CaptureSettings` now exposes
-   `integrationMode` (ray-band vs voxel-center projective TSDF),
-   `minConfidence`, `minIncidenceCos` and `edgePolicy`; run them as A/B
-   ablations over recordings and pick defaults from the numbers.
+1. **Real-session evaluation (top)** — the recording/replay tooling is
+   complete and usable from Diagnostics (list, replay, baseline-vs-variant,
+   share, delete). What remains: record the real capture sessions listed in
+   `docs/EVALUATION-PLAN.md` on a Pixel 7a, replay them, and report the
+   measured metrics. **Recordings are explicitly requested — no quality
+   verdict (good or bad) exists until they run**, and synthetic passes prove
+   only ideal-input correctness.
+2. **Measured ablations on real recordings** — Diagnostics supports baseline
+   vs one changed setting; `CaptureSettings`/`ReplayOverrides` expose
+   `integrationMode` (ray-band vs projective voxel-center),
+   `minConfidence`, `minIncidenceCos`, `edgePolicy`/`edgeWeight`, depth range
+   and voxel size. Defaults change only from the numbers
+   (`docs/EVALUATION-PLAN.md` §4 decision record).
 3. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
    (analysis always reported, viewer banner is the explicit path); re-enable
    automatically only when a measured registration improvement is shown.

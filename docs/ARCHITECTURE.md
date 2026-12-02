@@ -59,10 +59,12 @@ The channel only works if the native plugin is **registered**. That happens in:
 The capture screen embeds `structura/ar_view` — a `GLSurfaceView` platform
 view (hybrid composition; SurfaceView-class views need it) whose renderer owns
 **all** ARCore session calls on the GL thread (channel calls hand off via
-volatile flags; `finish` synchronizes on a latch):
+volatile flags; `finish` is single-flight through finalization with a 60 s
+watchdog):
 
 1. **Camera background** — ARCore camera texture drawn full-screen
-   (`transformCoordinates2d` keeps UVs display-correct).
+   (`transformCoordinates2d` keeps UVs display-correct). Plane finding runs
+   `HORIZONTAL_AND_VERTICAL` (walls are the structural product).
 2. **Acquisition → immutable packets** (every 2nd frame) — `acquireRawDepthImage16Bits()`,
    `acquireRawDepthConfidenceImage()` and the CPU camera image are copied into
    buffers from an **owned pool** (`FrameBufferPool`) and sealed into an
@@ -88,23 +90,49 @@ volatile flags; `finish` synchronizes on a latch):
    capped incremental weighted average (clamped growth, bounded EMA at the
    cap; colour carries its own weight) run as measured, configurable
    ablations (`CaptureSettings`: `minConfidence`, `minIncidenceCos`,
-   `edgePolicy`, `integrationMode` RAY_BAND | VOXEL_CENTER).
-4. **Extraction** — Surface Nets emits quads ONLY for sign-changing shared
-   primal edges (no interior sheets), with OUTWARD normals (−∇sdf) and CCW
-   winding (positive signed volume); missing gradients fall back to the
-   cell's crossing-edge average — normals are always finite and unit.
-   `pack()` emits a **surface-only** cloud (voxels adjacent to a sign
-   change), not the whole TSDF band.
+   `edgePolicy`/`edgeWeight`, `integrationMode` RAY_BAND | VOXEL_CENTER).
+   The two models share the cleaned semantics: no 0.5 weight floor, the cap
+   gates only NEW allocations (existing voxels keep refining at the cap),
+   edge pixels weigh `edgeWeight` (0.5) instead of the maximum, the
+   forward/backward depth-neighbour fallback uses the ACTUAL neighbour
+   coordinates, and missing-confidence frames are counted explicitly.
+   `VOXEL_CENTER` walks the truncation region with a 3D DDA (Amanatides–Woo —
+   off-axis rays cannot skip voxels), evaluates sdf AT THE TRUE VOXEL CENTRE
+   by world→camera reprojection (depth AND confidence sampled at the
+   projected pixel), rejects invalid/outside/over-truncated observations with
+   NO t−z fallback, and updates each voxel at most once per packet.
+4. **Finalization (ONE coherent result)** — `SurfaceExtractor.extractAll`
+   returns the mesh AND its cloud, and the cloud IS the mesh's vertex set
+   (interpolated zero crossings with fused colours) — never a second
+   voxel-centre layer. Sparse: candidate cells and sign-changing primal edges
+   come from OCCUPIED voxels (work scales with geometry, not the bounding
+   volume; `visitedCells`/`visitedEdges` instrumented). Quads emit only for
+   sign-changing SHARED primal edges (no interior sheets); winding derives
+   deterministically from each edge's axis + endpoint sdf signs; outward
+   normals (−∇sdf) with a deterministic crossing-edge fallback — unit and
+   finite always; χ = 2 and positive signed volume pinned by tests.
+   `snapshotSurface` remains a clearly-labelled lightweight live-preview
+   pass, never the production result.
 5. **Finish** — single-flight with a 60 s watchdog and TYPED failures
-   (`no-frames`, `extract-empty`, `extract-failed`, `pack-failed`,
-   `finish-timeout`, `cancelled`) that the Dart side maps to
-   `CaptureFailure` with honest explanations. `finish` returns the raw wire
-   blobs too; ScanStore archives them as `raw_mesh.stm1`/`raw_cloud.stc1`
-   next to the processed geometry for raw-vs-processed comparison.
-6. **Replay** — `replayRecording(path)` re-integrates a recording through the
-   production grid/extractors/encoders; the JVM suite pins replay ≡ live
-   integration byte-for-byte. ARCore MP4 recording can supplement
-   acquisition debugging but is NOT a deterministic geometry golden.
+   (`no-frames`, `extract-empty`, `extract-failed`, `finish-timeout`,
+   `cancelled`, `finish-in-progress`) that the Dart side maps to
+   `CaptureFailure`; a failed finish ENDS the session and the capture UI
+   performs a clean restart. `finish` returns the raw wire blobs too;
+   ScanStore archives them as `raw_mesh.stm1`/`raw_cloud.stc1` next to the
+   processed geometry, and reference-distance calibration scales mesh, cloud
+   AND plane polygons together.
+6. **Recording + replay** — opt-in STR1 recording (per-frame CRC32) streams
+   to `.str1.partial` and atomically renames only on full success; the
+   `.meta.json` sidecar carries health/linkage; cancel ABORTS to flagged
+   salvage. Replay goes through the SHARED `FusionReplay` path (same
+   integration + finalization as live), streams one packet at a time (memory
+   bounded by grid + frame), applies ablation overrides to the grid AND every
+   packet while keeping the recording's settings as provenance, and reports
+   SHA-256 mesh/cloud digests. Deterministic sequential replay is the named
+   mode. ARCore MP4 recording can supplement acquisition debugging but is NOT
+   a deterministic geometry golden. Recordings persistently store full-colour
+   frames, depth and poses — opt-in, deletable from Diagnostics, and deleted
+   with their linked scan.
 7. **Progress + status** — events carry the acquisition counters
    (acquired/fresh/stale/submitted/integrated/dropped/failed), queue latency
    and per-stage timings; the diagnostics screen states plainly that a
@@ -112,10 +140,12 @@ volatile flags; `finish` synchronizes on a latch):
    real ARCore input is good or bad.
 
 `ScanProcessor` preserves loop/geo/calibration/planes through processing,
-measures weld/island/decimate before→after (`ProcessMetrics`, persisted), and
-automatic `DeDrift.merge` is **off by default** — the doubling analysis is
-always reported; merging is an explicit opt-in or a viewer action until a
-measured registration improvement is demonstrated.
+measures weld/island/decimate before→after (`ProcessMetrics`, persisted), is
+non-destructive (input buffers never written — pinned), and automatic
+`DeDrift.merge` is **off by default** — the doubling analysis is always
+reported; merging is an explicit opt-in or a viewer action until a measured
+registration improvement is demonstrated. Real-room evaluation follows
+`docs/EVALUATION-PLAN.md`.
 
 ### Device-free testing (simulate mode)
 

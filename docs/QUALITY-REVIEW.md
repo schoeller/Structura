@@ -61,8 +61,12 @@ captured. Three scan iterations confirm the ceiling.
 
 ## 4. Verdict
 
-- The **fusion/extract pipeline is validated** at its quantization floor by
-  the harness and is retained as an explicitly **"approximate mesh"** mode.
+- The **fusion/extract pipeline was validated** at its quantization floor by
+  that harness **on synthetic input** — that statement covers ideal-input
+  correctness ONLY (see the revised interpretation above): it does not
+  establish real-capture accuracy, and real recordings are still required
+  (`docs/EVALUATION-PLAN.md`). It is retained as an explicitly
+  **"approximate mesh"** mode.
 - **Precision scanning on this hardware is not achievable by further tuning.**
 - The app's viable, ARCore-aligned future is the **recognition +
   registration** architecture (see `structura-precision-architecture.md` in
