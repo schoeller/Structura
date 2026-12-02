@@ -25,11 +25,20 @@ ARCore Depth API (full → raw after Tier 1) + confidence image
   renderer/replica Z-depth mismatch and grid-key collisions were found and
   fixed by it)
 
-**Interpretation**: the algorithm chain extracts geometry at its information
-limit. The synthetic path — ideal tracking, zero noise, perfect poses —
-already sits at the quantization floor. Any remaining on-device
-"worse-than-this" behavior comes from *real-world* inputs, not from the
-extraction maths.
+**Interpretation (revised by the 2026-12 correctness milestone):** the
+synthetic harness proves the extraction maths reach their information limit
+**on ideal input only**. It does NOT prove that real ARCore input is the
+remaining problem — and a synthetic pass must never be quoted that way. The
+milestone found real pipeline defects the symmetric self-consistency test
+could not see (a vertically mirrored back-projection convention, TSDF
+averaging that never converged at the weight cap, Surface Nets stitching
+interior sheets, buffer reuse that let a delayed worker read overwritten
+frames, TSDF-band clouds exported as the "surface"). Those were fixed and are
+now pinned by JVM + Dart contract tests (see the milestone report).
+Real-input quality is measured with opt-in STR1 frame recordings replayed
+through the production pipeline, plus a known-size textured box and a
+measured room corner; that on-device evaluation is the next step and its
+absence is an explicit open limitation, not a verdict about the hardware.
 
 ## 3. Why on-device results still fail the bar
 

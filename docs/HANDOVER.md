@@ -77,14 +77,16 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ## 4. Verification commands
 
 ```bash
-flutter analyze   # 0 errors (132 lint infos/warnings pre-existing)
-flutter test      # 49 passing; 11 known failures = mesh-op stubs (see §7)
+flutter analyze   # 0 errors; issue count at baseline parity (127)
+flutter test      # 95 passing (pipeline invariants, native→Dart fixture contract, dedrift opt-in)
+cd android && ./gradlew :app:testDebugUnitTest   # 30 passing: back-projection, TSDF
+#   convergence, Surface-Nets topology, packet immutability, replay determinism
 flutter build apk --release
-dart run tool/calibration/main.dart --selftest   # fusion accuracy vs analytic cube
+dart run tool/calibration/main.dart --selftest   # harness maths check
+# Regenerate the native→Dart test fixtures after engine changes:
+STRUCTURA_FIXTURES_DIR=$PWD/test/fixtures \
+  ./gradlew :app:testDebugUnitTest --tests '*ReplayDeterminismTest*'
 ```
-
-Selftest validated floor (5 mm voxels): **RMS 5.2 mm, p95 7.5 mm,
-completeness@1cm 70.6%** — that is the quantization limit; the gate encodes it.
 
 ## 5. Release history
 
@@ -98,30 +100,33 @@ completeness@1cm 70.6%** — that is the quantization limit; the gate encodes it
 
 ## 6. Open work (priority order)
 
-1. **Self-test UI wiring** — `ScanFusionSelfTest.kt` engine is implemented and
-   compiles but is **not reachable from the app**: needs a `runSelfTest`
-   channel method + a diagnostics screen (device checks + staged results
-   table). This is the top task: it converts "unusable, unknown why" into
-   "named failing stage".
-2. **Loop closure** — 360° scans drift; seams at start/end. Anchor
-   re-localization + `dedrift.dart` (exists, unwired) after fusion.
-3. **Marker/reference calibration** — image-tracked targets or known
-   distances → provable scale (dot3d-style reference measurements).
-4. **Plane geometry CAD export** — planes persist as metadata; next step is
-   real outline geometry (polygon → DXF polylines/3DFACE with world coords).
-5. **On-device element recognition** — MediaPipe/TFLite detector
+1. **Real-session evaluation (top)** — the correctness milestone ships an
+   opt-in STR1 frame recording + deterministic replay. What remains: record
+   real capture sessions on a Pixel 7a (known-size textured box, measured
+   room corner), replay them through the production pipeline, and measure
+   wall residual/thickness, known-span error, completeness, components,
+   dropped frames, and raw-vs-processed/exported consistency. Until that runs,
+   no hardware claim is proven — and synthetic passes prove only ideal-input
+   correctness.
+2. **Measured ablations on real recordings** — `CaptureSettings` now exposes
+   `integrationMode` (ray-band vs voxel-center projective TSDF),
+   `minConfidence`, `minIncidenceCos` and `edgePolicy`; run them as A/B
+   ablations over recordings and pick defaults from the numbers.
+3. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
+   (analysis always reported, viewer banner is the explicit path); re-enable
+   automatically only when a measured registration improvement is shown.
+   Anchor re-localization + `dedrift.dart` remains the real fix.
+4. **Marker/reference calibration** — image-tracked targets or known
+   distances → provable scale (done as manual §6.3 flow; automation next).
+5. **Plane geometry CAD export** — shipped as real DXF polylines (§6.4).
+6. **On-device element recognition** — MediaPipe/TFLite detector
    (pipes/beams/columns) anchored to planes. Note: ARCore Scene Semantics is
    **outdoor-only** — indoor recognition needs the detector.
-6. **Geospatial/VPS outdoor module** — Streetscape building meshes + terrain
+7. **Geospatial/VPS outdoor module** — Streetscape building meshes + terrain
    (LOD1/LOD2), opt-in network. Design settled, not started.
-7. **Mesh-op stubs** — `decimate`/`autoClean`/splat tests still fail (11
-   known failures). Investigate `test/mesh_test.dart` expectations vs the
-   vertex-clustering implementation.
 8. **Minors** — viewer/home `TextEditingController` disposal; temp export
-   filename collisions; `provider` dep unused; `archive` only used by
-   tools (→ dev_deps); ARCore `required` meta-data vs "simulated scan
-   everywhere" story; doc drift in `docs/ARCHITECTURE.md` (raw depth, TSDF,
-   DXF, planes).
+   filename collisions; `provider` dep unused; ARCore `required` meta-data vs
+   "simulated scan everywhere" story.
 
 ## 7. Honest limits (do not regress these expectations)
 

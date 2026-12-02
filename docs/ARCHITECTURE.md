@@ -54,7 +54,7 @@ The channel only works if the native plugin is **registered**. That happens in:
   and registers the `structura/ar_view` platform view through the plugin
   binding.
 
-### Android capture pipeline (shipped, v0.1.2)
+### Android capture pipeline (shipped, v0.3 correctness milestone)
 
 The capture screen embeds `structura/ar_view` — a `GLSurfaceView` platform
 view (hybrid composition; SurfaceView-class views need it) whose renderer owns
@@ -63,28 +63,59 @@ volatile flags; `finish` synchronizes on a latch):
 
 1. **Camera background** — ARCore camera texture drawn full-screen
    (`transformCoordinates2d` keeps UVs display-correct).
-2. **Depth acquisition** (every 2nd frame) — `acquireDepthImage16Bits()` is
-   copied (plane buffers hold `rowStride*(h-1)+pixelStride*w` bytes — clamp!)
-   together with the CPU camera image (`YUV_420_888` planes) and handed to
-   `ScanFusion` on a worker thread. Frames are dropped when the worker is
-   behind — real-time coverage beats completeness.
-3. **Fusion** — each valid pixel is back-projected through the camera
-   intrinsics (scaled to the depth image) and the camera pose into world
-   space, then voxel-hashed (default 3 cm). First-write-wins per voxel; the
-   colour comes from projecting the point back into the camera image and
-   converting YUV→RGB. v1 has no TSDF weighting yet.
-4. **Preview** — the renderer draws the fused coloured cloud in a bottom-left
-   inset with an auto-orbit camera, so scan coverage is directly visible.
-5. **Progress + status** — `ScanFusion` reports coverage/vertex counts over
-   the events channel; the renderer publishes state transitions (session
-   starting / tracking / depth acquired / failures) that the capture HUD
-   displays verbatim. Exceptions on the GL thread are contained (they would
-   otherwise kill the process).
+2. **Acquisition → immutable packets** (every 2nd frame) — `acquireRawDepthImage16Bits()`,
+   `acquireRawDepthConfidenceImage()` and the CPU camera image are copied into
+   buffers from an **owned pool** (`FrameBufferPool`) and sealed into an
+   **immutable `RawFramePacket`**: packet ID, frame/depth/camera timestamps,
+   tracking state, physical pose (plain quaternion), texture AND CPU
+   intrinsics, dimensions/strides, the ARCore-built depth→CPU-image pixel map
+   (`Frame.transformCoordinates2d(TEXTURE_NORMALIZED → IMAGE_PIXELS)` — crop,
+   rotation and aspect handled by ARCore), and the exact `CaptureSettings` the
+   user chose. If the pool is exhausted the frame is dropped **before** any
+   copy; the worker returns buffers exactly once (double-release is rejected
+   atomically), so a delayed worker can never observe mutated data. Freshness
+   is gated on OUR last-seen depth timestamp (stale reprojections add nothing).
+   Room vs Object is an EXPLICIT pre-capture choice; the applied values are
+   logged (Logcat + `startInfo`/`appliedConfig` HUD event). Opt-in STR1 frame
+   recording (`frames.str1`, per-frame CRC32) is appended on the worker BEFORE
+   integration, so a replay fuses exactly what was fused.
+3. **Fusion (pure Kotlin, JVM-testable)** — `TsdfGrid` back-projects each
+   depth pixel with the camera's **texture intrinsics** scaled to the depth
+   image and the corrected convention — image rows are top-origin, the ARCore
+   camera frame is +Y up with −Z forward: `dy = (cy − v − 0.5)/fy` (the
+   shipped `(v − cy)` mirrored the world). Pixels march a ±2-voxel TSDF band
+   (`sdf = t − z`: negative = free space); confidence/incidence gates and the
+   capped incremental weighted average (clamped growth, bounded EMA at the
+   cap; colour carries its own weight) run as measured, configurable
+   ablations (`CaptureSettings`: `minConfidence`, `minIncidenceCos`,
+   `edgePolicy`, `integrationMode` RAY_BAND | VOXEL_CENTER).
+4. **Extraction** — Surface Nets emits quads ONLY for sign-changing shared
+   primal edges (no interior sheets), with OUTWARD normals (−∇sdf) and CCW
+   winding (positive signed volume); missing gradients fall back to the
+   cell's crossing-edge average — normals are always finite and unit.
+   `pack()` emits a **surface-only** cloud (voxels adjacent to a sign
+   change), not the whole TSDF band.
+5. **Finish** — single-flight with a 60 s watchdog and TYPED failures
+   (`no-frames`, `extract-empty`, `extract-failed`, `pack-failed`,
+   `finish-timeout`, `cancelled`) that the Dart side maps to
+   `CaptureFailure` with honest explanations. `finish` returns the raw wire
+   blobs too; ScanStore archives them as `raw_mesh.stm1`/`raw_cloud.stc1`
+   next to the processed geometry for raw-vs-processed comparison.
+6. **Replay** — `replayRecording(path)` re-integrates a recording through the
+   production grid/extractors/encoders; the JVM suite pins replay ≡ live
+   integration byte-for-byte. ARCore MP4 recording can supplement
+   acquisition debugging but is NOT a deterministic geometry golden.
+7. **Progress + status** — events carry the acquisition counters
+   (acquired/fresh/stale/submitted/integrated/dropped/failed), queue latency
+   and per-stage timings; the diagnostics screen states plainly that a
+   synthetic self-test pass proves the pipeline on ideal input — never that
+   real ARCore input is good or bad.
 
-`finish()` packs the fused cloud (positions + RGBA) into an **STC1** blob plus
-an **empty STM1** mesh — triangulation (marching cubes over the voxel grid) is
-the next capture milestone. `ScanProcessor` passes empty meshes through
-untouched, and the viewer renders the cloud in points mode with real colours.
+`ScanProcessor` preserves loop/geo/calibration/planes through processing,
+measures weld/island/decimate before→after (`ProcessMetrics`, persisted), and
+automatic `DeDrift.merge` is **off by default** — the doubling analysis is
+always reported; merging is an explicit opt-in or a viewer action until a
+measured registration improvement is demonstrated.
 
 ### Device-free testing (simulate mode)
 
