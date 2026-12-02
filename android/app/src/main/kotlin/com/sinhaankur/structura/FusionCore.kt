@@ -700,6 +700,135 @@ class FusionCounters {
     }
 }
 
+/**
+ * Capture-session quality timings — ARCore-free, so it lives in the pure
+ * engine and is JVM-tested.
+ *
+ * The GL renderer samples ONCE PER RENDERED FRAME via [onFrame], passing the
+ * camera's tracking state, whether a genuinely fresh raw-depth frame has been
+ * seen, and the sample time. Each call closes the interval since the previous
+ * sample and classifies it by the state at its END:
+ *
+ *  - [durationMs] — time the AR session was ACTIVE (resumed → finish/cancel),
+ *    EXCLUDING user-paused spans ([onPause] stops the accumulation, [onResume]
+ *    restarts it and re-anchors so the pause is never billed);
+ *  - [trackingMs] — of that, the time `trackingState == TRACKING`;
+ *  - [trackingLostTransitions] — TRACKING → not-tracking transitions observed
+ *    at an active interval's end;
+ *  - [depthMs] — of [trackingMs], the time after the FIRST genuinely fresh
+ *    raw-depth frame was seen (depth available from that point on, minus
+ *    later non-tracking gaps);
+ *  - [freshDepthFrames] — fresh raw-depth frames, counted beside the fusion
+ *    counter this total mirrors ([onFreshDepthFrame]).
+ *
+ * Accumulation happens in nanoseconds; reported values are whole milliseconds,
+ * truncated — truncation can never invert `depth ≤ tracking ≤ duration` — and
+ * the getters clamp defensively on top, so a finish during a pause or a
+ * tracking loss can never produce negative or inverted values. Every method
+ * synchronizes on one lock: written from the GL thread, read by the fusion
+ * worker (finish diagnostics) and the main thread (progress events).
+ */
+class SessionStats {
+    private val lock = Any()
+    private var armed = false          // false until the first sample anchors an active span
+    private var paused = false         // user pause: nothing accumulates
+    private var lastNanos = 0L         // previous sample time
+    private var lastTracking = false   // tracking state at the previous sample
+    private var depthEverSeen = false  // a genuinely fresh depth frame has been seen
+    private var durationNs = 0L
+    private var trackingNs = 0L
+    private var depthNs = 0L
+    private var lostTransitions = 0L
+    private var freshFrames = 0L
+
+    /**
+     * Close and classify the interval since the previous sample by the state
+     * at its END ([tracking]/[depthSeen] as of [nowNanos]). Before the first
+     * sample, and while paused, the sample only re-anchors: paused spans are
+     * excluded from every total, and a clock hiccup can never bill negative
+     * time.
+     */
+    fun onFrame(tracking: Boolean, depthSeen: Boolean, nowNanos: Long) {
+        synchronized(lock) {
+            if (armed && !paused) {
+                val delta = (nowNanos - lastNanos).coerceAtLeast(0L)
+                durationNs += delta
+                if (tracking) {
+                    trackingNs += delta
+                    if (depthEverSeen) depthNs += delta
+                } else if (lastTracking) {
+                    lostTransitions++
+                }
+            }
+            armed = true
+            lastNanos = nowNanos
+            lastTracking = tracking
+            if (depthSeen) depthEverSeen = true
+        }
+    }
+
+    /** User pause: stop accumulating until [onResume]. */
+    fun onPause() {
+        synchronized(lock) { paused = true }
+    }
+
+    /** Resume from a user pause: re-anchor so the paused span is never billed. */
+    fun onResume(nowNanos: Long) {
+        synchronized(lock) {
+            paused = false
+            armed = true
+            lastNanos = nowNanos
+        }
+    }
+
+    /**
+     * One genuinely fresh raw-depth frame was acquired — called on the GL
+     * thread directly beside the fusion counter this total mirrors.
+     */
+    fun onFreshDepthFrame() {
+        synchronized(lock) { freshFrames++ }
+    }
+
+    /** Zero every accumulator (equivalent to a fresh instance). */
+    fun reset() {
+        synchronized(lock) {
+            armed = false; paused = false; lastNanos = 0L
+            lastTracking = false; depthEverSeen = false
+            durationNs = 0L; trackingNs = 0L; depthNs = 0L
+            lostTransitions = 0L; freshFrames = 0L
+        }
+    }
+
+    val durationMs: Long get() = snapshotMs()[0]
+    val trackingMs: Long get() = snapshotMs()[1]
+    val depthMs: Long get() = snapshotMs()[2]
+    val trackingLostTransitions: Long get() = synchronized(lock) { lostTransitions }
+    val freshDepthFrames: Long get() = synchronized(lock) { freshFrames }
+
+    /** Clamped, truncated-millisecond view: 0 ≤ depthMs ≤ trackingMs ≤ durationMs. */
+    private fun snapshotMs(): LongArray = synchronized(lock) {
+        val duration = durationNs.coerceAtLeast(0L)
+        val tracking = trackingNs.coerceIn(0L, duration)
+        val depth = depthNs.coerceIn(0L, tracking)
+        longArrayOf(duration / 1_000_000L, tracking / 1_000_000L, depth / 1_000_000L)
+    }
+
+    /**
+     * The exact top-level `"sessionStats"` diagnostics object: the five
+     * contract values as whole-millisecond JSON numbers, in contract order.
+     */
+    fun toJson(): String = synchronized(lock) {
+        val duration = durationNs.coerceAtLeast(0L)
+        val tracking = trackingNs.coerceIn(0L, duration)
+        val depth = depthNs.coerceIn(0L, tracking)
+        "{\"durationMs\":${duration / 1_000_000L}," +
+            "\"trackingMs\":${tracking / 1_000_000L}," +
+            "\"trackingLostTransitions\":$lostTransitions," +
+            "\"depthMs\":${depth / 1_000_000L}," +
+            "\"freshDepthFrames\":$freshFrames}"
+    }
+}
+
 /** Per-integrated-frame depth/confidence statistics (worker thread only). */
 class DepthStatsAccumulator {
     var frames = 0; var validPixels = 0L; var confGated = 0L

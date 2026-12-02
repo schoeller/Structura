@@ -1,0 +1,459 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vector_math/vector_math_64.dart' show Vector3;
+
+import 'package:structura/model/capture_report.dart';
+import 'package:structura/model/scan.dart';
+
+/// The typed capture report: parses the scan's diagnostics JSON tolerantly
+/// (old scan.json files have none), computes mesh dimensions, and derives
+/// recommendations strictly from measured triggers — each rule fires exactly
+/// when its measurement is present, never on invented scores.
+void main() {
+  /// A unit cube 0..1 m: 8 vertices, 12 indices.
+  MeshData unitCube() => MeshData(
+        positions: Float32List.fromList(const [
+          0, 0, 0, // 0
+          1, 0, 0, // 1
+          0, 1, 0, // 2
+          1, 1, 0, // 3
+          0, 0, 1, // 4
+          1, 0, 1, // 5
+          0, 1, 1, // 6
+          1, 1, 1, // 7
+        ]),
+        indices: Uint32List.fromList(const [
+          0, 1, 2, 1, 3, 2, // back
+          4, 6, 5, 5, 6, 7, // front
+          0, 4, 1, 1, 4, 5, // bottom
+          2, 3, 6, 3, 7, 6, // top
+          0, 2, 4, 2, 6, 4, // left
+          1, 5, 3, 3, 5, 7, // right
+        ]),
+      );
+
+  Map<String, dynamic> fullDiagnostics() => {
+        'sessionStats': {
+          'durationMs': 65000,
+          'trackingMs': 10000,
+          'trackingLostTransitions': 2,
+          'depthMs': 2000,
+          'freshDepthFrames': 123,
+        },
+        'counters': {
+          'acquired': 1234,
+          'fresh': 1000,
+          'submitted': 900,
+          'integrated': 880,
+          'droppedQueueFull': 12,
+          'droppedNoBuffer': 3,
+          'failedFrames': 5,
+        },
+        'depthStats': {
+          'meanDepthMeters': 2.3456,
+          'maxDepthMeters': 7.89,
+          'confidenceGated': 4200,
+          'framesNoConfidence': 7,
+        },
+        'cameraConfig': {
+          'cameraId': 0,
+          'facing': 'BACK',
+          'cpuWidth': 640,
+          'cpuHeight': 480,
+        },
+      };
+
+  Scan makeScan({
+    CaptureQuality quality = CaptureQuality.lidar,
+    Map<String, dynamic>? diagnostics,
+    MeshData? mesh,
+    List<ScanPlaneInfo> planes = const [],
+    ScanGeo? geo,
+    String id = 'scan-1',
+  }) =>
+      Scan(
+        id: id,
+        createdAt: DateTime(2026, 1, 1),
+        quality: quality,
+        mesh: mesh ?? unitCube(),
+        planes: planes,
+        geo: geo,
+        diagnosticsJson:
+            diagnostics == null ? null : jsonEncode(diagnostics),
+      );
+
+  group('parsing a full diagnostics payload', () {
+    final report = CaptureReport.fromScan(
+      makeScan(
+        diagnostics: fullDiagnostics(),
+        planes: [
+          const ScanPlaneInfo(
+            type: 'VERTICAL',
+            cx: 0, cy: 1, cz: 0,
+            nx: 0, ny: 0, nz: 1,
+            extentX: 4, extentZ: 2.5,
+            polygonVertices: 4,
+          ),
+          const ScanPlaneInfo(
+            type: 'HORIZONTAL_UPWARD',
+            cx: 0, cy: 0, cz: 0,
+            nx: 0, ny: 1, nz: 0,
+            extentX: 4, extentZ: 3,
+            polygonVertices: 4,
+          ),
+        ],
+        geo: ScanGeo(
+          latitude: 48.2,
+          longitude: 16.3,
+          altitude: 170,
+          horizontalAccuracy: 3.5,
+          headingDegrees: 90,
+          worldYawOffsetDegrees: 90,
+          capturedAt: DateTime(2026, 1, 1),
+        ),
+      ),
+    );
+
+    test('technology from quality, camera from diagnostics', () {
+      expect(report.quality, CaptureQuality.lidar);
+      expect(report.simulated, isFalse);
+      expect(report.technologyLabel, 'LiDAR');
+      expect(report.camera?.cpuWidth, 640);
+      expect(report.camera?.cpuHeight, 480);
+      expect(report.camera?.cameraId, '0');
+      expect(report.camera?.summary, '640×480 · camera 0');
+    });
+
+    test('session stats travel through', () {
+      expect(report.session?.durationMs, 65000);
+      expect(report.session?.trackingMs, 10000);
+      expect(report.session?.trackingLostTransitions, 2);
+      expect(report.session?.depthMs, 2000);
+      expect(report.session?.freshDepthFrames, 123);
+    });
+
+    test('frame counters travel through', () {
+      expect(report.frames?.acquired, 1234);
+      expect(report.frames?.fresh, 1000);
+      expect(report.frames?.submitted, 900);
+      expect(report.frames?.integrated, 880);
+      expect(report.frames?.droppedQueueFull, 12);
+      expect(report.frames?.droppedNoBuffer, 3);
+      expect(report.frames?.failedFrames, 5);
+    });
+
+    test('depth statistics travel through', () {
+      expect(report.depth?.meanDepthMeters, closeTo(2.3456, 1e-9));
+      expect(report.depth?.maxDepthMeters, closeTo(7.89, 1e-9));
+      expect(report.depth?.confidenceGated, 4200);
+      expect(report.depth?.framesNoConfidence, 7);
+    });
+
+    test('geometry measured from the mesh and planes', () {
+      expect(report.pointCount, 8);
+      expect(report.triangleCount, 12);
+      expect(report.planeCount, 2);
+      expect(report.dimensionsMeters?.x, 1);
+      expect(report.dimensionsMeters?.y, 1);
+      expect(report.dimensionsMeters?.z, 1);
+      expect(report.approximateDimensions, isFalse); // lidar
+      expect(report.keyframeCount, isNull); // field not on Scan yet
+    });
+
+    test('geotag summary uses horizontal accuracy', () {
+      expect(report.geoSummary, 'GPS · ±3.5 m');
+    });
+
+    test('every triggered recommendation fires', () {
+      // triggers: 2 tracking losses, depth 20% of tracked, 15 dropped, 5 failed
+      expect(report.recommendations, hasLength(4));
+      expect(
+        report.recommendations.any(
+          (r) => r.contains('Tracking was lost 2 times'),
+        ),
+        isTrue,
+      );
+      expect(
+        report.recommendations.any(
+          (r) => r.contains('Depth was available for only 20%'),
+        ),
+        isTrue,
+      );
+      expect(
+        report.recommendations.any((r) => r.contains('dropped 15 frames')),
+        isTrue,
+      );
+      expect(
+        report.recommendations.any(
+          (r) => r.contains('5 frames failed to integrate'),
+        ),
+        isTrue,
+      );
+      expect(
+        report.recommendations.contains(CaptureReport.allClearMessage),
+        isFalse,
+      );
+    });
+  });
+
+  group('tolerating scans without usable diagnostics', () {
+    test('null diagnostics: all nulls, no throw, sane recommendations', () {
+      final report = CaptureReport.fromScan(
+        makeScan(quality: CaptureQuality.depthFromMotion),
+      );
+      expect(report.camera, isNull);
+      expect(report.session, isNull);
+      expect(report.frames, isNull);
+      expect(report.depth, isNull);
+      expect(report.keyframeCount, isNull);
+      expect(
+        report.technologyLabel,
+        'Depth from motion — approximate geometry',
+      );
+      expect(report.triangleCount, 12);
+      expect(report.planeCount, 0);
+      expect(report.approximateDimensions, isTrue);
+      expect(report.geoSummary, 'No geotag');
+      expect(report.recommendations, [CaptureReport.allClearMessage]);
+    });
+
+    test('corrupt diagnostics JSON degrades to a geometry-only report', () {
+      final scan = makeScan()..diagnosticsJson = '{"counters": not json';
+      final report = CaptureReport.fromScan(scan);
+      expect(report.frames, isNull);
+      expect(report.triangleCount, 12);
+      expect(report.recommendations, [CaptureReport.allClearMessage]);
+    });
+
+    test('wrong-typed fields become null instead of throwing', () {
+      final report = CaptureReport.fromJson(const {
+        'counters': 'garbage',
+        'sessionStats': [1, 2, 3],
+        'depthStats': null,
+        'cameraConfig': {'cpuWidth': 'wide', 'cameraId': true},
+      });
+      expect(report.frames, isNull);
+      expect(report.session, isNull);
+      expect(report.depth, isNull);
+      expect(report.camera, isNotNull);
+      expect(report.camera?.cpuWidth, isNull);
+      expect(report.camera?.summary, isNull);
+    });
+
+    test('empty map: nothing measured, technology unknown', () {
+      final report = CaptureReport.fromJson(const {});
+      expect(report.camera, isNull);
+      expect(report.session, isNull);
+      expect(report.frames, isNull);
+      expect(report.depth, isNull);
+      expect(report.technologyLabel, 'Unknown');
+    });
+
+    test('simulated scans are labelled from their id convention', () {
+      final report =
+          CaptureReport.fromScan(makeScan(id: 'sim-1700000000000'));
+      expect(report.simulated, isTrue);
+      expect(report.technologyLabel, 'Simulated');
+    });
+  });
+
+  group('recommendations fire exactly when their trigger is measured', () {
+    CaptureReport reportWith({
+      Map<String, dynamic>? sessionStats,
+      Map<String, dynamic>? counters,
+      bool emptyMesh = false,
+    }) {
+      final diag = <String, dynamic>{
+        if (sessionStats != null) 'sessionStats': sessionStats,
+        if (counters != null) 'counters': counters,
+      };
+      return CaptureReport.fromScan(
+        makeScan(
+          diagnostics: diag,
+          mesh: emptyMesh
+              ? MeshData(
+                  positions: Float32List(0),
+                  indices: Uint32List(0),
+                )
+              : null,
+        ),
+      );
+    }
+
+    test('tracking losses', () {
+      expect(
+        reportWith(
+          sessionStats: {'trackingLostTransitions': 3},
+        ).recommendations.single,
+        contains('Tracking was lost 3 times'),
+      );
+      expect(
+        reportWith(
+          sessionStats: {'trackingLostTransitions': 0},
+        ).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+      expect(
+        reportWith(
+          sessionStats: {'durationMs': 1000},
+        ).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+    });
+
+    test('depth availability relative to tracked time', () {
+      expect(
+        reportWith(
+          sessionStats: {'trackingMs': 10000, 'depthMs': 2000},
+        ).recommendations.single,
+        contains('Depth was available for only 20%'),
+      );
+      // Depth for most of the tracked time — no complaint.
+      expect(
+        reportWith(
+          sessionStats: {'trackingMs': 10000, 'depthMs': 8000},
+        ).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+      // Tracked time unknown — the ratio is not measured, so no claim.
+      expect(
+        reportWith(sessionStats: {'depthMs': 2000}).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+    });
+
+    test('dropped frames (queue full + no buffer)', () {
+      expect(
+        reportWith(
+          counters: {'droppedQueueFull': 2, 'droppedNoBuffer': 3},
+        ).recommendations.single,
+        contains('The device dropped 5 frames'),
+      );
+      expect(
+        reportWith(
+          counters: {
+            'droppedQueueFull': 0,
+            'droppedNoBuffer': 0,
+          },
+        ).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+    });
+
+    test('failed frames', () {
+      expect(
+        reportWith(counters: {'failedFrames': 1}).recommendations.single,
+        contains('1 frame failed to integrate'),
+      );
+      expect(
+        reportWith(counters: {'failedFrames': 0}).recommendations,
+        [CaptureReport.allClearMessage],
+      );
+    });
+
+    test('empty mesh (no surface produced)', () {
+      expect(
+        reportWith(emptyMesh: true).recommendations.single,
+        contains('produced no surface'),
+      );
+    });
+
+    test('clean session yields exactly the all-clear line', () {
+      final report = reportWith(
+        sessionStats: {'durationMs': 30000, 'depthMs': 9000},
+        counters: {
+          'acquired': 500,
+          'fresh': 400,
+          'submitted': 400,
+          'integrated': 400,
+        },
+      );
+      expect(report.recommendations, [CaptureReport.allClearMessage]);
+    });
+  });
+
+  group('dimensions on a mesh', () {
+    test('unit cube is 1×1×1; offset cube measured from its bounds', () {
+      final unit = CaptureReport.fromScan(makeScan());
+      expect(unit.dimensionsMeters, isNotNull);
+      expect(unit.dimensionsMeters!.x, 1);
+      expect(unit.dimensionsMeters!.y, 1);
+      expect(unit.dimensionsMeters!.z, 1);
+
+      final positions = Float32List(8 * 3);
+      var i = 0;
+      for (final c in [
+        Vector3(-1, -1, -1),
+        Vector3(1, 1, 1),
+        Vector3(-1, 1, -1),
+        Vector3(1, -1, -1),
+        Vector3(-1, -1, 1),
+        Vector3(1, 1, -1),
+        Vector3(-1, 1, 1),
+        Vector3(1, -1, 1),
+      ]) {
+        positions[i++] = c.x;
+        positions[i++] = c.y;
+        positions[i++] = c.z;
+      }
+      final cube2 = CaptureReport.fromScan(
+        makeScan(
+          mesh: MeshData(
+            positions: positions,
+            indices: Uint32List.fromList(const [
+              0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3,
+            ]),
+          ),
+        ),
+      );
+      expect(cube2.dimensionsMeters!.x, 2);
+      expect(cube2.dimensionsMeters!.y, 2);
+      expect(cube2.dimensionsMeters!.z, 2);
+      expect(
+        CaptureReport.formatDimensions(cube2.dimensionsMeters),
+        '2.00 × 2.00 × 2.00 m',
+      );
+    });
+
+    test('no geometry at all: dimensions are null, shown as "—"', () {
+      final report = CaptureReport.fromScan(
+        makeScan(
+          mesh: MeshData(
+            positions: Float32List(0),
+            indices: Uint32List(0),
+          ),
+        ),
+      );
+      expect(report.dimensionsMeters, isNull);
+      expect(CaptureReport.formatDimensions(null), '—');
+    });
+  });
+
+  group('formatting helpers', () {
+    test('durations', () {
+      expect(CaptureReport.formatClock(null), '—');
+      expect(CaptureReport.formatClock(0), '0:00');
+      expect(CaptureReport.formatClock(65000), '1:05');
+      expect(CaptureReport.formatClock(30000), '0:30');
+      expect(CaptureReport.formatSeconds(null), '—');
+      expect(CaptureReport.formatSeconds(12300), '12.3 s');
+      expect(CaptureReport.formatSeconds(480), '480 ms');
+    });
+
+    test('counts with thousands separators', () {
+      expect(CaptureReport.formatCount(null), '—');
+      expect(CaptureReport.formatCount(0), '0');
+      expect(CaptureReport.formatCount(999), '999');
+      expect(CaptureReport.formatCount(1234), '1,234');
+      expect(CaptureReport.formatCount(1234567), '1,234,567');
+    });
+
+    test('metres with two decimals', () {
+      expect(CaptureReport.formatMeters(null), '—');
+      expect(CaptureReport.formatMeters(2.5), '2.50 m');
+      expect(CaptureReport.formatMeters(0.123), '0.12 m');
+    });
+  });
+}

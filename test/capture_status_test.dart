@@ -223,6 +223,12 @@ void main() {
         captureStatusKindFromState('trackingLost'),
         CaptureStatusKind.trackingLost,
       );
+      // iOS ARKit's LIMITED tracking state — Android never reports it; same
+      // chip as trackingLost.
+      expect(
+        captureStatusKindFromState('limitedTracking'),
+        CaptureStatusKind.limitedTracking,
+      );
       expect(
         captureStatusKindFromState('paused'),
         CaptureStatusKind.paused,

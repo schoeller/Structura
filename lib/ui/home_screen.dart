@@ -324,24 +324,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   /// Opens the pre-capture setup sheet (mode, capability, geotag, recording),
   /// then starts a real capture with the chosen preset. A dismissed sheet pops
-  /// null — no capture starts at all.
-  Future<void> _startCapture() async {
-    CaptureChannel.instance.simulate = false;
-    final CapturePreset? preset = await CaptureSetupSheet.show(context);
-    if (!mounted || preset == null) return;
-    await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => CaptureScreen(preset: preset)));
-    _loadRecent(); // new auto-saved scan appears
-  }
+  /// null — no capture starts at all. A "Scan Again" review outcome loops the
+  /// flow so the sheet reopens immediately for the next capture.
+  Future<void> _startCapture() => _runCaptureFlow(simulated: false);
 
-  /// Same setup sheet, then the simulated (sensorless) capture path — honestly
-  /// labelled, demonstrable on devices without a depth sensor.
-  Future<void> _startSimulatedCapture() async {
-    CaptureChannel.instance.simulate = true;
-    final CapturePreset? preset = await CaptureSetupSheet.show(context);
-    if (!mounted || preset == null) return;
-    await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => CaptureScreen(preset: preset)));
+  /// Same setup-sheet flow, then the simulated (sensorless) capture path —
+  /// honestly labelled, demonstrable on devices without a depth sensor.
+  Future<void> _startSimulatedCapture() => _runCaptureFlow(simulated: true);
+
+  /// One capture round: setup sheet → capture screen. A "Scan Again" review
+  /// outcome loops straight back to the sheet — the same real or simulated
+  /// path as the original entry, so the `simulate` flag stays as this entry
+  /// last set it.
+  Future<void> _runCaptureFlow({required bool simulated}) async {
+    var again = true;
+    while (again) {
+      again = false;
+      if (!mounted) return;
+      CaptureChannel.instance.simulate = simulated;
+      final CapturePreset? preset = await CaptureSetupSheet.show(context);
+      if (!mounted || preset == null) return;
+      final CaptureScreenResult? result = await Navigator.of(context).push(
+        MaterialPageRoute<CaptureScreenResult>(
+          builder: (_) => CaptureScreen(preset: preset),
+        ),
+      );
+      _loadRecent(); // new auto-saved scan appears
+      if (result == CaptureScreenResult.scanAgain && mounted) {
+        again = true; // "Scan Again" — straight back to setup
+      }
+    }
   }
 }
 
