@@ -101,6 +101,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.1.3 | scan persistence (auto-save, grid, rename/delete) + opt-in GPS geotagging (ARCore-world → ENU, no VPS) |
 | v0.2.1 | TSDF + Surface-Nets meshing, Raw Depth + confidence gating + normal-angle weighting, depth-capable camera config, plane recognition layer, measure tool, DXF, review-batch fixes |
 | v0.2.2 | depth-freshness-gate fix (inverted comparison dropped 100% of frames), depth-capable config filter hardening, presets end-to-end |
+| v0.3.1 | capture geometry/replay correctness fixes, tolerant + strict ARCore image-plane layouts, camera-config and capture-throughput diagnostics (HUD + saved with each scan) |
 
 ## 6. Open work (priority order)
 
