@@ -49,11 +49,20 @@ jobs:
         run: flutter pub get
 
       - name: Run Dart tests
-        # Hard-failing on purpose: the suite is fully green (71 tests) and
-        # there is no tolerated-failure list left. A regression here must stop
-        # the pipeline — the old || echo tolerance masked real bugs (the empty
+        # Hard-failing on purpose: the suite is fully green and there is no
+        # tolerated-failure list left. A regression here must stop the
+        # pipeline — the old || echo tolerance masked real bugs (the empty
         # simulated-scan processing shipped unnoticed for several releases).
         run: flutter test
+
+      - name: Run JVM fusion tests
+        # Gates the PURE-KOTLIN fusion core: back-projection (both operating
+        # points), projective integration, TSDF convergence, Surface-Nets
+        # topology, packet immutability/ownership, recording health, replay
+        # determinism. Same hard-fail contract as the Dart suite — these run
+        # in a plain JVM (no device needed) via the Gradle unit-test task.
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest
 
       - name: Restore CI signing key
         # Forks without the secret skip this step — the build falls back to
