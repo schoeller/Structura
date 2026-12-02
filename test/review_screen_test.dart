@@ -184,7 +184,7 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       switch (call.method) {
-        case 'export':
+        case 'exportReviewBundle':
           if (exportThrows != null) throw exportThrows();
           return exportResult;
         case 'appInfo':

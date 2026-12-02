@@ -204,6 +204,12 @@ class CaptureChannel {
           'Native fusion did not answer within ${timeout.inSeconds}s.',
         ),
       ))! as Map<Object?, Object?>;
+    } on MissingPluginException {
+      // A platform without checkpoint support (iOS): ending the session is
+      // the honest fallback — the scan is kept, "Continue scanning" is not
+      // offered because resume() reports no live session there.
+      if (method == 'checkpoint') return _finalize('finish', timeout);
+      rethrow;
     } on PlatformException catch (e) {
       throw CaptureFailure.fromPlatform(e);
     }

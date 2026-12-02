@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.5.0** (capture-UX Phase 2 + review bundles, not yet device-validated)
+Date: 2026-12-02 · Branch: `main` · Release: **v0.6.0** (capture-UX Phase 3, not yet device-validated)
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -30,7 +30,9 @@ lib/
   storage/scan_store.dart        persistence (scan.json + stm1/stc1 + thumb + geojson),
                                  geotag settings, root injectable for tests
   mesh/                          ScanProcessor (cleanup pipeline), MeshOptimizer,
-                                 dedrift (not yet wired), splat/coverage/summary
+                                 dedrift (wired into ScanProcessor; auto-merge
+                                 OFF by default, analysis always reported),
+                                 splat/coverage/summary
   ui/                            home (scan grid, geotag toggle), capture
                                  (presets, HUD, status line), viewer (shade modes,
                                  measure tool, planes list, export sheet)
@@ -78,7 +80,7 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 
 ```bash
 flutter analyze   # 0 errors; issue count at baseline parity (68)
-flutter test      # 157 passing (invariants, store, capture UX, native→Dart fixtures, recording UX)
+flutter test      # 268 passing (invariants, store, capture UX, native→Dart fixtures, recording UX)
 # Gradle needs the toolchain env vars from §3:
 export JAVA_HOME=$PWD/.toolchains/jdk17 ANDROID_HOME=$PWD/.toolchains/android-sdk
 (cd android && ./gradlew :app:testDebugUnitTest)  # 75 passing: geometry/DDA/projective,
@@ -106,6 +108,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.3.1 | capture geometry/replay correctness fixes, tolerant + strict ARCore image-plane layouts, camera-config and capture-throughput diagnostics (HUD + saved with each scan) |
 | v0.4.0 | capture UX Phase 1: setup sheet from New Scan, explicit capture state machine with Pause/Resume, discard confirmation and empty-scan guard, HUD with point count + elapsed time (coverage percentage removed), typed capture status from Android, light theme following the system, scan-card overflow menu |
 | v0.5.0 | capture UX Phase 2: post-capture 3D/Report review screen with Done / Scan Again / Discard, unsaved-scan state with Retry / Export / Discard, Android session statistics (duration, tracking, depth availability), iOS status events (uncompiled), local review bundle export (folder picker each time; no camera recordings; GPS only by opt-in) |
+| v0.6.0 | capture UX Phase 3: spatial coverage compass with relative guidance (budget-based coverage number removed), checkpoint-based Continue scanning (session kept open until Done/Discard), lifecycle fixes (camera paused in background, no Continue after session close, recording closed on exit), review-bundle export fix, iOS finish fallback and plugin registration order (uncompiled) |
 
 ## 6. Open work (priority order)
 
@@ -136,10 +139,12 @@ and the JVM suite run before the APK build on every push/PR/tag).
    Phase 2 shipped in v0.5.0: post-capture 3D/Report review screen, saved/
    unsaved state (Done / Scan Again / Discard), Android session statistics
    (duration, tracking time, tracking losses, depth availability), iOS status
-   events (not compiled or device-tested). Phase 3 stays open: spatial
-   coverage instead of the voxel-count budget, gap direction in the camera
-   frame, native checkpoint/resume before "Continue Scanning", expandable
-   live preview.
+   events (not compiled or device-tested). Phase 3 is implemented on branch
+   v0.6.0 (not device-validated): spatial
+   coverage instead of the voxel-count budget (coverage compass + gap
+   direction in the camera frame), native checkpoint/resume behind
+   "Continue scanning". Still open from Phase 3: expandable live preview
+   (and scan annotations).
 3. **Measured real-room evaluation** — implement and run the reference/metric
    collection in `docs/EVALUATION-PLAN.md`: current diagnostics report counts,
    timings and digests, not wall RMS/p95/thickness, known-span error, right

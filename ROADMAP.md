@@ -48,10 +48,11 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 2. 🟡 **iOS capture wiring** — real ARKit capture in
    `ios/Runner/StructuraCapturePlugin.swift` (ARSessionDelegate; `ARMeshAnchor`
    fusion into STM1/STC1 at finish; keyframe-based vertex colouring), and
-   `StructuraArPlugin.swift` presents scans via AR Quick Look. Honest caveats:
-   not yet device-validated, and the plugin emits only
-   coverage/frameCount/vertexCount/keyframes events — no status or
-   diagnostics — so the live capture loop is still Android-only in practice.
+   `StructuraArPlugin.swift` presents scans via AR Quick Look. The plugin now
+   emits coverage/frameCount/vertexCount/keyframes events plus status and
+   typed capture-state events. Honest caveats: still not device-validated,
+   and it emits no finish diagnostics — so the device-validated live capture
+   loop remains Android-only in practice.
 3. ✅ **Android capture wiring** — live TSDF + Surface-Nets meshing shipped
    (v0.2.1) and user-validated on a Pixel 7a: "geometry seems usable, needs
    slow movement". v0.3.1 added camera-config and capture-throughput
@@ -74,21 +75,22 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
    the scan as an honesty metric, and optionally re-read the heading at
    `finish()` to detect rotation drift between start and end. Still sensor-only:
    no VPS, no network, ARCore-world → East-North-Up convention unchanged.
-11. 🟡 **Capture UX, Phases 2–3** — Phase 1 is implemented on branch
-    `feat/capture-ux-phase1` (commit `fcce4d4`, not yet merged): setup sheet
-    from "New Scan", explicit capture state machine with Pause/Resume, discard
-    confirmation and empty-scan guard, HUD with vertex count + elapsed time
-    (no coverage percentage), light theme following the system. Open from the
-    plan: typed telemetry beyond the status chip, a post-capture 3D/Report
-    review screen, saved/unsaved state (Done / Scan Again / Discard), iOS
-    status/diagnostics events; then spatial coverage instead of the
-    voxel-count budget, gap direction in the camera frame, native
-    checkpoint/resume before any "Continue Scanning", expandable live preview.
+11. 🟡 **Capture UX, Phase 3** — Phase 1 shipped in v0.4.0 (setup sheet from
+    "New Scan", explicit capture state machine with Pause/Resume, discard
+    confirmation and empty-scan guard, HUD with vertex count + elapsed time —
+    no coverage percentage — light theme following the system) and Phase 2 in
+    v0.5.0 (post-capture 3D/Report review with Done / Scan Again / Discard,
+    saved/unsaved state, Android session statistics, iOS status + typed-state
+    events, local review bundles). Phase 3 is implemented on branch
+    v0.6.0 (not device-validated): spatial
+    coverage instead of the voxel-count budget, gap direction in the camera
+    frame, native checkpoint/resume behind "Continue scanning". Still open:
+    expandable live preview and scan annotations.
 
 ## Known limitations
 - iOS capture is a real ARKit implementation (`StructuraCapturePlugin.swift`,
-  LiDAR Scene Reconstruction), but it has not been device-validated yet, and
-  it emits only coverage/frameCount/vertexCount/keyframes events — no status,
-  typed state or diagnostics.
+  LiDAR Scene Reconstruction) emitting coverage/frameCount/vertexCount/
+  keyframes events plus status and typed capture-state events, but it has
+  not been device-validated yet, and it emits no finish diagnostics.
 - `.gltf` currently emits a self-contained GLB under the name; split gltf+bin later.
 - Heavy ops run on the UI isolate for now (fine for small meshes).

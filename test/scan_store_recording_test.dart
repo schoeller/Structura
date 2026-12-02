@@ -83,4 +83,46 @@ void main() {
     await ScanStore.delete('rec-test');
     expect(Directory('${root.path}/rec-test').existsSync(), false);
   });
+
+  test('deleteOrphanRecording removes a session recording no scan links',
+      () async {
+    final recDir = Directory('${root.path}/recordings/42')
+      ..createSync(recursive: true);
+    File('${recDir.path}/frames.str1').writeAsBytesSync([1, 2, 3]);
+
+    await ScanStore.deleteOrphanRecording(
+      '${recDir.path}/frames.str1',
+    );
+
+    expect(
+      recDir.existsSync(),
+      false,
+      reason: 'a cancelled session must not leave the recording orphaned',
+    );
+  });
+
+  test('deleteOrphanRecording keeps a recording a saved scan links to',
+      () async {
+    final recDir = Directory('${root.path}/recordings/42')
+      ..createSync(recursive: true);
+    File('${recDir.path}/frames.str1').writeAsBytesSync([1, 2, 3]);
+    await ScanStore.save(scanWithRecording()); // links recordings/42
+
+    await ScanStore.deleteOrphanRecording(
+      '${recDir.path}/frames.str1',
+    );
+
+    expect(
+      recDir.existsSync(),
+      true,
+      reason: 'a saved scan still needs its linked recording',
+    );
+  });
+
+  test('deleteOrphanRecording is a no-op for null or missing paths', () async {
+    await ScanStore.deleteOrphanRecording(null);
+    await ScanStore.deleteOrphanRecording(
+      '${root.path}/recordings/does-not-exist/frames.str1',
+    );
+  });
 }

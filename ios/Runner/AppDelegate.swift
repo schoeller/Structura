@@ -21,8 +21,17 @@ import UIKit
     // Register any auto-discovered Flutter plugins (share_plus, gal, etc.).
     GeneratedPluginRegistrant.register(with: self)
 
-    // Register OUR native plugins against the root Flutter engine's messenger.
+    // FlutterAppDelegate creates `window` (and the root FlutterViewController)
+    // INSIDE this super call — reading window?.rootViewController before it
+    // sees nil, so the registration below silently never ran and every channel
+    // call from Dart failed with MissingPluginException. Launch first, then wire.
+    let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)
+
+    // Register OUR native plugins against the root Flutter engine's messenger —
+    // only possible now that the window/root controller above exist.
     if let controller = window?.rootViewController as? FlutterViewController {
+      // StructuraCapturePlugin is @available(iOS 13.4, *) (ARKit scene
+      // reconstruction) — reaching its register(with:) needs the same guard.
       if #available(iOS 13.4, *) {
         StructuraCapturePlugin.register(
           with: registrar(forPlugin: "StructuraCapturePlugin")!
@@ -37,6 +46,6 @@ import UIKit
       }
     }
 
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    return launched
   }
 }

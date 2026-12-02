@@ -9,6 +9,7 @@ import 'package:structura/capture/capture_preset.dart';
 import 'package:structura/capture/synthetic_scan.dart';
 import 'package:structura/storage/scan_store.dart';
 import 'package:structura/ui/capture_screen.dart';
+import 'package:structura/ui/coverage_compass.dart';
 import 'package:structura/ui/review_screen.dart';
 import 'package:structura/ui/viewer_screen.dart';
 
@@ -301,7 +302,9 @@ void main() {
     expect(find.text('Scan could not be saved'), findsOneWidget);
 
     // Open the dialog again; its Discard (not the panel's) confirms → pops
-    // back, nothing saved.
+    // back, nothing saved. The discard now also cleans up any half-written
+    // scan directory (real disk I/O), so — like every disk-bound wait in
+    // this file — alternate event-loop windows and pumps until the pop.
     await tester.tap(find.text('Discard'));
     await tester.pumpAndSettle();
     await tester.tap(
@@ -310,7 +313,14 @@ void main() {
         matching: find.text('Discard'),
       ),
     );
-    await tester.pumpAndSettle();
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
     expect(find.byType(CaptureScreen), findsNothing);
     expect(find.text('open'), findsOneWidget); // back at the base route
     expect(good.listSync(), isEmpty); // nothing was persisted
@@ -547,5 +557,136 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 100));
     expect(calls['cancel'], 1);
+  });
+
+  testWidgets(
+      'backgrounding with the discard dialog open exits capture entirely — '
+      'the dialog must not eat the pop and leave a dead Recording HUD',
+      (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget); // geometry → Close confirms
+
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump(); // the confirmation dialog is pushed
+    expect(find.text('Discard scanned geometry?'), findsOneWidget);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+
+    // The defect: the lifecycle cancel popped the TOPMOST route — the
+    // dialog — leaving the capture screen (a dead "Recording" HUD) up.
+    // The exit must pop until the capture route itself is gone. The
+    // teardown awaits real platform-channel round trips (subscription +
+    // native cancel), so alternate event-loop windows and pumps, like the
+    // other mocked-channel paths in this file.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    for (var i = 0;
+        i < 16 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget); // back at the library
+    expect(calls['cancel'], 1); // the native session was still cancelled
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  });
+
+  testWidgets(
+      'Retry starts a fresh generation: no compass (and no stale point '
+      'count) until a new event arrives', (tester) async {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{};
+    MockStreamHandlerEventSink? sink;
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      switch (call.method) {
+        case 'pause':
+          // The first pause throws → the error panel with Retry.
+          throw PlatformException(code: 'pauseFailed', message: 'boom');
+        case 'resume':
+          return false;
+      }
+      return null; // start / cancel succeed
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(onListen: (arguments, events) {
+        sink = events;
+        // Only the FIRST session delivers coverage; a retried generation
+        // shows nothing until genuinely new values arrive.
+        if ((calls['start'] ?? 0) == 1) {
+          events.success(<Object?, Object?>{
+            'vertexCount': 900,
+            'integrated': 12,
+            'sectorCoverage': List<Object?>.filled(8, 0.5),
+            'floorCoverage': 0.5,
+            'ceilingCoverage': 0.5,
+            'cameraYawDeg': 0.0,
+          });
+        }
+      },),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget);
+    expect(find.byType(CoverageCompass), findsOneWidget); // live coverage
+
+    // Pause → the (mocked) channel throws → the error panel with Retry.
+    await tester.tap(find.text('Pause'));
+    for (var i = 0;
+        i < 8 && find.text('Capture failed').evaluate().isEmpty;
+        i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(find.text('Capture failed'), findsOneWidget);
+
+    // Retry: a fresh start generation (real-disk geotag check inside, so
+    // alternate event-loop windows and pumps, like pumpRecording).
+    await tester.tap(find.text('Retry'));
+    for (var i = 0;
+        i < 16 && find.text('Recording').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(find.byType(CoverageCompass), findsNothing); // sectors were reset
+    expect(find.text('0 pts'), findsOneWidget);
+
+    // A new event WITHOUT coverage: points return, still no compass.
+    sink!.success(<Object?, Object?>{'vertexCount': 700, 'integrated': 3});
+    await tester.pump();
+    expect(find.text('700 pts'), findsOneWidget);
+    expect(find.byType(CoverageCompass), findsNothing);
+
+    // Coverage arrives: the compass is back.
+    sink!.success(<Object?, Object?>{
+      'vertexCount': 700,
+      'sectorCoverage': List<Object?>.filled(8, 0.5),
+      'floorCoverage': 0.5,
+      'ceilingCoverage': 0.5,
+      'cameraYawDeg': 0.0,
+    });
+    await tester.pump();
+    expect(find.byType(CoverageCompass), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 100));
   });
 }

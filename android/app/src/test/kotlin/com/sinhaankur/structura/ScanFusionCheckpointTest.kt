@@ -246,4 +246,101 @@ class ScanFusionCheckpointTest {
         queue.drain()
         assertEquals("a filled grid now checkpoints cleanly", 1, again.ready)
     }
+
+    // ── dispose without finish/cancel: the open recording is ABORTED, the
+    //    `.partial` stays as flagged salvage (never deleted) ─────────────────
+
+    @Test
+    fun disposeAbortsAnOpenRecordingWithoutLeakingTheWriterOrDeletingSalvage() {
+        val queue = InlineQueue()
+        val fusion = newFusion(queue)
+        fusion.configure(fusion.settings)
+        queue.drain()
+        val file = File.createTempFile("structura-dispose-recording", ".str1")
+        val partial = File(file.absolutePath + Recording.PARTIAL_EXTENSION)
+        try {
+            fusion.beginRecording(file.absolutePath)
+            queue.drain()
+            submit(fusion, queue, 3, firstIndex = 1)
+            queue.drain()
+
+            // What renderer.shutdown() now runs on dispose (start with
+            // record:true → checkpoint → user leaves without finish/cancel):
+            fusion.abortRecording()
+            queue.drain()
+            assertNull("the writer is detached — its fd cannot leak past dispose",
+                fusion.recordingStats())
+            assertTrue("the .partial stays as flagged salvage, never deleted",
+                partial.exists())
+            assertFalse("an aborted recording never claims the final name",
+                file.exists())
+
+            // …and aborting with NO recording open is safe (idempotent).
+            fusion.abortRecording()
+            queue.drain()
+            assertNull(fusion.recordingStats())
+
+            // The salvage evidence stays readable as INCOMPLETE — and must
+            // fail a strict (complete-session) read.
+            val salvage = RecordingReader.readRecovering(partial.absolutePath)
+            assertEquals("every recorded frame survives the abort", 3,
+                salvage.packets.size)
+            assertTrue(salvage.truncated)
+        } finally {
+            file.delete()
+            partial.delete()
+            File(file.parent, file.name + ".meta.json").delete()
+        }
+    }
+
+    // ── `start` superseding a live checkpointed session (fusion level) ──────
+
+    @Test
+    fun configureSupersedesALiveCheckpointSessionAndDropsItsStaleFrames() {
+        val queue = InlineQueue()
+        val fusion = newFusion(queue)
+        fusion.configure(fusion.settings)
+        queue.drain()
+        val file = File.createTempFile("structura-superseded-recording", ".str1")
+        val partial = File(file.absolutePath + Recording.PARTIAL_EXTENSION)
+        try {
+            fusion.beginRecording(file.absolutePath)
+            queue.drain()
+            submit(fusion, queue, 3, firstIndex = 1)
+            queue.drain()
+            val checkpoint = Capture()
+            fusion.checkpoint(checkpoint.callback)
+            queue.drain()
+            assertEquals("the live checkpoint session exists", 1, checkpoint.ready)
+            assertTrue("its recording is still open",
+                fusion.recordingStats() != null)
+            val oldGeneration = fusion.generation
+
+            // A fresh start configures a NEW session (cancel mechanics ran on
+            // the plugin side first): grid, counters and the open recording
+            // are superseded.
+            fusion.configure(CaptureSettings(modeLabel = "superseded",
+                voxelSizeMeters = 0.01f))
+            // …and a frame still in flight from the OLD generation is dropped,
+            // stamped before the worker ran the configure body (exactly the
+            // race a start-after-checkpoint produces on the real queue).
+            assertTrue(fusion.submit(scenePacket(fusion, 5)))
+            queue.drain()
+
+            assertEquals("the new session is a new generation",
+                oldGeneration + 1, fusion.generation)
+            assertEquals("the superseded grid is gone", 0,
+                fusion.counters.integrated.get())
+            assertEquals("the stale frame never integrated into the new scan",
+                1, fusion.counters.droppedQueueFull.get())
+            assertNull("the checkpoint's open recording was aborted, not leaked",
+                fusion.recordingStats())
+            assertTrue("the aborted salvage is kept for the recordings panel",
+                partial.exists())
+        } finally {
+            file.delete()
+            partial.delete()
+            File(file.parent, file.name + ".meta.json").delete()
+        }
+    }
 }

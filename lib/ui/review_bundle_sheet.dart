@@ -44,10 +44,14 @@ Future<String?> runReviewBundleExport(
   try {
     // Best-effort: app version etc. for the diagnostics sidecar. A platform
     // without the native implementation (or a failing query) just exports
-    // without it.
+    // without it. Bounded: a wedged native appInfo call must not hold the
+    // export spinner forever — after 5 s the bundle exports without it.
     Map<String, String> appInfo = const {};
     try {
-      appInfo = await ReviewBundleExporter.appInfo();
+      appInfo = await ReviewBundleExporter.appInfo().timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => <String, String>{},
+      );
     } catch (_) {
       appInfo = const {};
     }
