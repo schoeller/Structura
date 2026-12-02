@@ -51,7 +51,8 @@ object CaptureState {
  *
  * Threading contract: ARCore session calls happen ONLY on the GL render thread.
  * Channel calls arrive on the platform thread and communicate through volatile
- * flags ([glStartRequested], [glCancelRequested], [finishRequest]) the renderer
+ * flags ([glStartRequested], [glCancelRequested], the finish/checkpoint
+ * request in [finishSlot]) the renderer
  * consumes each frame; `finish` replies asynchronously (extraction can take
  * seconds — the platform thread is never blocked).
  */
@@ -71,8 +72,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile private var glPauseRequested = false
   @Volatile private var glResumeRequested = false
   @Volatile private var cancelRequested = false
-  @Volatile private var finishRequest: FinishRequest? = null
-  private val finishLock = Any()
+  /** Mirror of the GL thread's ARCore session running state (set by the
+   *  gl* ack/consume methods, which the renderer calls exactly at the
+   *  open/pause/resume/close transitions). Read from the platform thread for
+   *  the resume gate — volatile, never assigned off the GL thread's logic. */
+  @Volatile var glSessionRunning = false
+    private set
+
+  /**
+   * Single-flight slot for finish AND checkpoint requests (see [FinishSlot]).
+   */
+  private val finishSlot = FinishSlot()
+
+  /** Whether a live checkpointed session exists that the user could still
+   *  continue — the honest gate behind the Dart `resume()` probe. */
+  private val checkpointLiveness = CheckpointLiveness()
 
   fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
     MethodChannel(messenger, "structura/capture").setMethodCallHandler(this)
@@ -107,8 +121,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
         result.success(null)
       }
       "pause" -> { glPauseRequested = true; result.success(null) }
-      "resume" -> { glResumeRequested = true; result.success(null) }
+      "resume" -> {
+        // Two jobs, honestly separated: still resumes a PAUSED session
+        // (unchanged pause/resume lifecycle), and answers the Dart
+        // "Continue scanning" gate — true only when a live checkpoint session
+        // exists AND the ARCore session is currently running. A liveness
+        // probe on a running checkpointed session must not touch the session
+        // (a redundant resume would re-anchor the session stats), so the
+        // unpause request is raised only when the gate is not already open.
+        val live = checkpointLiveness.canContinue(glSessionRunning)
+        if (!live) glResumeRequested = true
+        result.success(live)
+      }
       "finish" -> finish(result)
+      "checkpoint" -> checkpoint(result)
       "cancel" -> cancel(result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
@@ -170,21 +196,88 @@ class StructuraCapturePlugin(private val activity: Activity) :
       fusion.beginRecording(java.io.File(dir, "frames.str1").absolutePath)
     }
     frameCount = 0
+    // A brand-new session is never a continuation of a checkpointed one.
+    checkpointLiveness.onNewSession()
     glStartRequested = true
   }
 
-  // ── finish/cancel: single-flight, timeout, typed failures ────────────────
+  // ── finish/checkpoint: single-flight, timeout, typed failures ────────────
 
   /**
-   * ONE finish at a time — and the request is retained for the WHOLE
-   * extraction/packing/finalization window: the GL thread only PEEKS at it
-   * (never removes it), so a second `finish` while finalization is running is
-   * a typed `finish-in-progress` error, not a queued duplicate. The field is
-   * cleared the moment the request settles (success, typed failure, cancel or
-   * watchdog), which also keeps `cancel` connected to the active request.
+   * ONE finish-or-checkpoint extraction at a time — the request is retained
+   * for the WHOLE extraction/packing/finalization window: the GL thread only
+   * PEEKS at it (never removes it), so a second `finish`/`checkpoint` while
+   * finalization is running is a typed `finish-in-progress` error, not a
+   * queued duplicate. The slot is cleared the moment the request settles
+   * (success, typed failure, cancel or watchdog), which also keeps `cancel`
+   * connected to the active request.
    */
-  private fun finish(result: MethodChannel.Result) {
-    val req = FinishRequest()
+  class FinishSlot {
+    private val lock = Any()
+    private var current: FinishRequest? = null
+
+    /** Publishes [req] unless an unsettled request is already in flight. */
+    fun publish(req: FinishRequest): Boolean = synchronized(lock) {
+      val existing = current
+      if (existing != null && !existing.isSettled) return false
+      current = req
+      true
+    }
+
+    /** Atomically claim the in-flight request once; it remains owned by the
+     *  slot (visible to [unsettled]) until it settles. */
+    fun takeForGl(): FinishRequest? = synchronized(lock) {
+      current?.takeIf { it.tryClaim() }
+    }
+
+    /** The unsettled request, for `cancel` to supersede. */
+    fun unsettled(): FinishRequest? = synchronized(lock) {
+      current?.takeIf { !it.isSettled }
+    }
+
+    /** Clears [req] once it has settled (order-safe with [publish]). */
+    fun clear(req: FinishRequest) = synchronized(lock) {
+      if (current === req) current = null
+    }
+  }
+
+  /**
+   * Pure liveness state behind the `resume` gate: is there a checkpointed
+   * capture session the user could still continue? JVM-tested — the plugin
+   * itself needs an Activity to construct. `finish`/`cancel` close the
+   * session (→ [onSessionClosed]); a fresh `start` opens a session that is
+   * NOT a continuation (→ [onNewSession]).
+   */
+  class CheckpointLiveness {
+    @Volatile private var live = false
+
+    /** A checkpoint was accepted: the session stays open for continuation,
+     *  regardless of how the checkpoint extraction itself settles. */
+    fun onCheckpointRequested() { live = true }
+
+    /** The session closed (finish/cancel) — nothing left to continue. */
+    fun onSessionClosed() { live = false }
+
+    /** A new (non-continuation) session started. */
+    fun onNewSession() { live = false }
+
+    /** True when a live checkpoint session exists AND the ARCore session is
+     *  currently running (not paused). */
+    fun canContinue(sessionRunning: Boolean): Boolean = live && sessionRunning
+  }
+
+  /**
+   * Wire one finish-or-checkpoint request: deliver to Dart on settle, guard
+   * with the watchdog, and clear the single-flight slot on first settlement.
+   * Returns false (and replies nothing further here) when the single-flight
+   * slot rejected the request — the caller answers the typed
+   * `finish-in-progress` error itself.
+   */
+  private fun wireAndPublish(
+      req: FinishRequest,
+      result: MethodChannel.Result,
+      onAccepted: () -> Unit,
+  ): Boolean {
     req.onComplete = { payload -> mainHandler.post { result.success(payload) } }
     req.onFail = { code, message ->
       mainHandler.post { result.error(code, message, null) }
@@ -193,20 +286,59 @@ class StructuraCapturePlugin(private val activity: Activity) :
         "Native fusion did not complete within ${FINISH_TIMEOUT_MS / 1000}s.") }
     req.onFirstSettle = {
       mainHandler.removeCallbacks(watchdog)
-      synchronized(finishLock) { if (finishRequest === req) finishRequest = null }
+      finishSlot.clear(req)
     }
     // Publish only after callbacks are installed: an immediate empty extraction
     // must still reach Dart and remove the watchdog exactly once.
-    synchronized(finishLock) {
-      val existing = finishRequest
-      if (existing != null && !existing.isSettled) {
-        result.error("finish-in-progress",
-            "A finish is already running — wait for it to settle.", null)
-        return
-      }
-      finishRequest = req
-    }
+    if (!finishSlot.publish(req)) return false
+    onAccepted()
     mainHandler.postDelayed(watchdog, FINISH_TIMEOUT_MS)
+    return true
+  }
+
+  /**
+   * Finish closes the whole capture: extract, close the recording, close the
+   * ARCore session. See [checkpoint] for the keep-alive variant.
+   */
+  private fun finish(result: MethodChannel.Result) {
+    val accepted = wireAndPublish(FinishRequest(), result) {
+      // A settle-bound session is no longer a live checkpoint session: the
+      // Continue gate goes dark the moment a finish is accepted.
+      checkpointLiveness.onSessionClosed()
+    }
+    if (!accepted) {
+      result.error("finish-in-progress",
+          "A finish is already running — wait for it to settle.", null)
+    }
+  }
+
+  /**
+   * CHECKPOINT — extract and deliver the current scan exactly like [finish],
+   * but the ARCore session, the recording and the voxel grid all stay alive:
+   * new frames keep integrating into the SAME scan (ARCore sessions each own
+   * their world frame, so this is the only honest way to offer "Continue
+   * scanning"). The GL thread consumes the request like a finish but skips
+   * the session close; the fusion runs the extraction WITHOUT the recording
+   * close and without any grid/counter teardown, so the eventual finish or
+   * cancel still closes everything exactly once.
+   *
+   * Shares the finish single-flight slot: a checkpoint while a finish (or
+   * another checkpoint) is unsettled is the typed `finish-in-progress`
+   * error, and a finish racing an unsettled checkpoint is rejected the same
+   * way — Dart retries when the first one settles. `cancel` supersedes the
+   * in-flight checkpoint exactly as it supersedes a finish.
+   */
+  private fun checkpoint(result: MethodChannel.Result) {
+    val accepted = wireAndPublish(FinishRequest(isCheckpoint = true), result) {
+      // Live from acceptance — the session is kept open regardless of how
+      // the extraction settles (a typed empty-grid failure still leaves a
+      // scannable session that more frames can fill).
+      checkpointLiveness.onCheckpointRequested()
+    }
+    if (!accepted) {
+      result.error("finish-in-progress",
+          "A finish is already running — wait for it to settle.", null)
+    }
   }
 
   /**
@@ -216,13 +348,15 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * leave a `.partial` silently claiming to be a session artifact.
    */
   private fun cancel(result: MethodChannel.Result) {
-    val req = synchronized(finishLock) {
-      finishRequest?.takeIf { !it.isSettled }
-    }
-    // Never hold finishLock while settling: the request callback also clears
-    // finishRequest, so nesting these locks would invert the worker lock order.
+    val req = finishSlot.unsettled()
+    // Never hold the slot lock while settling: the request callback also
+    // clears the slot, so nesting these locks would invert the worker lock
+    // order.
     req?.fail("cancelled", "Capture cancelled.")
     fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
+    // Whether or not a request was in flight, the session is on its way down:
+    // nothing is left to continue.
+    checkpointLiveness.onSessionClosed()
     cancelRequested = true
     result.success(null)
   }
@@ -437,7 +571,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── finish: fuse handshake with the GL thread ────────────────────────────
 
-  class FinishRequest {
+  class FinishRequest(val isCheckpoint: Boolean = false) {
     val latch = CountDownLatch(1)
     private var claimed = false
     /** GL may dispatch this request once; it remains visible until settled. */
@@ -508,9 +642,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
   // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
 
   /** Atomically claim once; the request remains owned here until settlement. */
-  fun glTakeFinishRequest(): FinishRequest? = synchronized(finishLock) {
-    finishRequest?.takeIf { it.tryClaim() }
-  }
+  fun glTakeFinishRequest(): FinishRequest? = finishSlot.takeForGl()
 
   /**
    * Structural recognition layer: all fully-tracked ARCore planes as JSON.
@@ -563,15 +695,30 @@ class StructuraCapturePlugin(private val activity: Activity) :
   fun glAckCancel() {
     cancelRequested = false
     glStartRequested = false
+    glSessionRunning = false
   }
 
   fun glAckFinishSessionClosed() {
     glStartRequested = false
+    glSessionRunning = false
+  }
+
+  /** GL thread confirms a freshly opened session is up and running. */
+  fun glAckSessionOpened() {
+    glSessionRunning = true
   }
 
   fun glConsumePauseResume(): Boolean? = when {
-    glPauseRequested -> { glPauseRequested = false; false }
-    glResumeRequested -> { glResumeRequested = false; true }
+    glPauseRequested -> {
+      glPauseRequested = false
+      glSessionRunning = false
+      false
+    }
+    glResumeRequested -> {
+      glResumeRequested = false
+      glSessionRunning = true
+      true
+    }
     else -> null
   }
 
@@ -615,6 +762,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "recordMs" to c.recordMsAvg.get() / 100.0,
             "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
             "voxels" to vertexCount,
+            // Spatial coverage — which directions around the scan have been
+            // observed (scores RELATIVE to the scan itself, not % of the room)
+            // plus where the camera points, so the HUD can draw gaps relative
+            // to the user. Read from the worker-published volatile snapshots.
+            "sectorCoverage" to fusion.lastSpatialCoverage.sectors.map { it.toDouble() },
+            "floorCoverage" to fusion.lastSpatialCoverage.floor.toDouble(),
+            "ceilingCoverage" to fusion.lastSpatialCoverage.ceiling.toDouble(),
+            "cameraYawDeg" to fusion.lastCameraYawDeg,
             // Live session-quality stats — read from the SAME SessionStats the
             // finish diagnostics serialize as "sessionStats", so the HUD and
             // the persisted report can never disagree.

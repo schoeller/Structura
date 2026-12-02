@@ -13,8 +13,9 @@ import 'package:structura/ui/review_screen.dart';
 import 'package:structura/ui/viewer_screen.dart';
 
 /// Widget tests for the rebuilt capture HUD, driven fully in simulate mode:
-/// `CaptureChannel.instance.simulate = true` makes start/pause/resume/cancel
-/// no-ops and the event stream synthetic, so no platform plugin is needed.
+/// `CaptureChannel.instance.simulate = true` makes start/pause/cancel
+/// no-ops, resume a false probe, and the event stream synthetic, so no
+/// platform plugin is needed.
 /// Two platform channels are mocked instead: the camera-permission channel
 /// (permission_handler — `_prepare()` requests it before anything else can
 /// happen) and `flutter/platform_views` (the AR surface's Android view).
@@ -164,10 +165,12 @@ void main() {
   /// Drive a NON-simulate capture into the unsaved state: the store root is
   /// an existing FILE (every `ScanStore.save` throws with a real
   /// FileSystemException — no mocks involved), the mocked native channel
-  /// answers start/finish like a real plugin (finish hands back the same
-  /// realistic wire scan simulate mode produces), and the mocked event
-  /// stream delivers one integrated frame so Finish is enabled. Returns
-  /// without asserting; callers check the unsaved panel.
+  /// answers start/checkpoint/finish like a real plugin (checkpoint hands
+  /// back the same realistic wire scan simulate mode produces), and the
+  /// mocked event stream delivers one integrated frame so Finish is enabled.
+  /// `resume` stays unanswered → the probe reads false → the review (after a
+  /// Retry) offers no Continue. Returns without asserting; callers check the
+  /// unsaved panel.
   Future<void> pumpUnsavedSaveFailure(WidgetTester tester) async {
     final blocker = File('${tmp.path}/blocker')..createSync();
     ScanStore.setOverrideRoot(Directory(blocker.path));
@@ -179,6 +182,7 @@ void main() {
         case 'start':
         case 'cancel':
           return null;
+        case 'checkpoint':
         case 'finish':
           final raw = SyntheticScan.room();
           return <Object?, Object?>{
@@ -212,8 +216,7 @@ void main() {
     // finish (mocked, immediate) → process on a compute isolate (needs real
     // event-loop windows, like the disk I/O below) → save throws → unsaved.
     for (var attempt = 0;
-        attempt < 40 &&
-            find.text('Scan could not be saved').evaluate().isEmpty;
+        attempt < 40 && find.text('Scan could not be saved').evaluate().isEmpty;
         attempt++) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 25)),
@@ -279,8 +282,7 @@ void main() {
     expect(find.text('Scan could not be saved'), findsOneWidget);
   });
 
-  testWidgets(
-      'Discard on the unsaved panel confirms and pops without saving',
+  testWidgets('Discard on the unsaved panel confirms and pops without saving',
       (tester) async {
     await pumpUnsavedSaveFailure(tester);
 
@@ -318,7 +320,9 @@ void main() {
       'simulate finish opens the review screen (not the viewer); Done '
       'returns to the library', (tester) async {
     await pumpRecording(tester);
-    await tester.pump(const Duration(milliseconds: 200)); // one synthetic tick → geometry
+    await tester.pump(
+      const Duration(milliseconds: 200),
+    ); // one synthetic tick → geometry
 
     await tester.tap(find.text('Finish'));
     await tester.pump(); // finishing phase
@@ -341,6 +345,15 @@ void main() {
     expect(find.text('Report'), findsOneWidget);
     expect(find.byType(ViewerScreen), findsNothing);
 
+    // The simulate flow is UNCHANGED by the checkpoint feature: resume()
+    // answers false in simulate mode, so the review offers no "Continue
+    // scanning" action and no checkpoint line at all.
+    expect(find.text('Continue scanning'), findsNothing);
+    expect(
+      find.text('The camera stays on until you choose Done or Discard.'),
+      findsNothing,
+    );
+
     // Done closes review, then the capture route itself — the library is
     // back, having received a plain done result. (Two "Done" texts are up:
     // the review button and the capture screen's finished processing stage
@@ -356,5 +369,183 @@ void main() {
     expect(find.byType(ReviewScreen), findsNothing);
     expect(find.byType(CaptureScreen), findsNothing);
     expect(find.text('open'), findsOneWidget);
+
+    // Simulated scans never persist — exactly as before the checkpoint
+    // feature. (The mocked real-channel test below is where "the continued
+    // scan replaces the checkpoint" is proven against the real ScanStore.)
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), isEmpty);
+    });
+  });
+
+  /// Real-time wait helper: alternate real event-loop windows with pumped
+  /// frames until [condition] holds — processing runs on a compute isolate
+  /// and saves do real disk I/O, and neither completes while the fake-clock
+  /// test loop owns the event loop (same pattern as pumpRecording).
+  Future<void> pumpUntil(WidgetTester tester, bool Function() condition) async {
+    for (var attempt = 0; attempt < 80 && !condition(); attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+  }
+
+  /// Mocks the real (non-simulate) capture plugin for checkpoint-flow tests:
+  /// flips simulate OFF, makes start/pause/cancel no-ops, `checkpoint` /
+  /// `finish` hand back the same realistic wire scan simulate produces (id
+  /// `cp-first` on the first checkpoint, `cp-second` afterwards), `resume`
+  /// answers true — a live checkpoint session — and the event channel
+  /// delivers one integrated frame per subscription, so Finish is enabled
+  /// right after start and again after a continue. Every call is counted in
+  /// the returned map so tests can assert exactly which channel methods ran.
+  Map<String, int> mockRealCheckpointChannel() {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{
+      'start': 0,
+      'checkpoint': 0,
+      'resume': 0,
+      'finish': 0,
+      'cancel': 0,
+    };
+    const captureMethod = MethodChannel('structura/capture');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      switch (call.method) {
+        case 'checkpoint':
+        case 'finish':
+          final raw = SyntheticScan.room();
+          return <Object?, Object?>{
+            'id': calls['checkpoint'] == 1 ? 'cp-first' : 'cp-second',
+            'quality': raw.quality.name,
+            'mesh': MeshCodec.encodeMesh(raw.mesh),
+          };
+        case 'resume':
+          return true;
+      }
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      const EventChannel('structura/capture/events'),
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) => sink.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+        }),
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(
+        const EventChannel('structura/capture/events'),
+        null,
+      );
+    });
+    return calls;
+  }
+
+  testWidgets(
+      'continue scanning returns to recording on the SAME session (no new '
+      'start) and the next checkpoint replaces the saved scan; Done '
+      'finalizes exactly once', (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget); // the event landed
+    expect(calls['start'], 1);
+
+    // Finish #1 → checkpoint #1 → auto-saved and reviewed, with the honest
+    // Continue offer (resume() answered true).
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Review scan'), findsOneWidget);
+    expect(find.text('Continue scanning'), findsOneWidget);
+    expect(
+      find.text('The camera stays on until you choose Done or Discard.'),
+      findsOneWidget,
+    );
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1)); // auto-saved checkpoint
+    });
+
+    // Continue → back to recording on the SAME session.
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // pop finishes
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('Recording'), findsOneWidget); // chip — not re-starting
+    expect(find.text('900 pts'), findsOneWidget); // live metrics survive
+    expect(find.text('Pause'), findsOneWidget);
+    expect(calls['start'], 1); // NO new start generation
+
+    // Finish #2 → checkpoint #2: the saved scan is REPLACED, not duplicated.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Continue scanning'), findsOneWidget);
+    await tester.runAsync(() async {
+      final scans = await ScanStore.list();
+      expect(scans, hasLength(1)); // one library entry, not two
+      expect(scans.single.id, 'cp-first'); // the FIRST checkpoint's id reused
+    });
+    expect(
+      File(p.join(tmp.path, 'cp-second')).existsSync(),
+      isFalse, // no second directory was ever created
+    );
+    expect(calls['checkpoint'], 2);
+    expect(calls['resume'], 3); // after each checkpoint + the continue re-probe
+
+    // Done → native finish finalizes ONCE, then the library.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['start'], 1);
+    expect(calls['finish'], 1); // the finalization, exactly once
+    expect(calls['cancel'], 0); // nothing was discarded
+  });
+
+  testWidgets(
+      'a capture screen disposed while a checkpoint is live closes the '
+      'native session (dispose guard)', (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget);
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(calls['cancel'], 0);
+
+    // Tearing the whole tree down with the review undecided — the
+    // pathological path the review's PopScope normally prevents — must not
+    // leak a live native session: dispose cancels, fire-and-forget.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(calls['cancel'], 1);
   });
 }

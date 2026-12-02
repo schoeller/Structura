@@ -3,8 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart'
-    show PlatformViewHitTestBehavior;
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +12,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
+import 'coverage_compass.dart';
 import '../export/export_service.dart';
 import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
 import '../mesh/scan_processor.dart';
@@ -56,6 +56,17 @@ const Color _hudPanel = Color(0xF00A0C10);
 /// navigates nowhere until the save succeeds (→ review) or the user
 /// discards, so one failed write can never lose a finished scan.
 ///
+/// Finish is a CHECKPOINT, not an end: the channel call extracts the mesh
+/// and auto-saves it while the native session, camera and voxel grid stay
+/// alive, and the review opens on top. From the review the user can go back
+/// to `recording` on the SAME session (`checkpointContinued` — no new start
+/// generation; clock, counters and status survive), and only Done /
+/// Scan again (native `finish` finalizes) or Discard (native `cancel`)
+/// actually close it. Whether the offer exists at all is decided by a
+/// `resume()` probe after each saved checkpoint: simulate mode and a
+/// session that died under the review both answer false, so the review
+/// never promises a continuation that is not actually possible.
+///
 /// On success the finished scan opens [ReviewScreen] ON TOP of this route;
 /// the review outcome is popped back to the library as a
 /// [CaptureScreenResult] (`scanAgain` → the home screen reopens the setup
@@ -80,8 +91,11 @@ enum CapturePhase {
   /// Live session paused by the user; geometry and the elapsed clock freeze.
   paused,
 
-  /// `CaptureChannel.finish` + processing in flight; from here the session
-  /// ends one way or the other — navigation on success, [error] on failure.
+  /// `CaptureChannel.checkpoint` (extract + save + review) in flight; from
+  /// here the session ends one way or the other — review navigation on
+  /// success, [error] on failure. The ONE way back is a live checkpoint:
+  /// [CaptureAction.checkpointContinued] returns to [recording] on the same
+  /// session when the review offered Continue scanning and the user took it.
   finishing,
 
   /// A channel call threw (start, pause, resume or finish). Offers Retry
@@ -92,9 +106,10 @@ enum CapturePhase {
 /// What the capture screen hands back to the route that pushed it (the home
 /// library) when the session ends. The value travels as this route's pop
 /// result. After a successful save the user first moves through
-/// [ReviewScreen], whose outcome is translated 1:1: `done`/`discarded`
-/// simply return to the library, while `scanAgain` makes the home screen
-/// reopen the capture setup sheet straight away.
+/// [ReviewScreen]: `done`/`discarded` simply return to the library, while
+/// `scanAgain` makes the home screen reopen the capture setup sheet straight
+/// away. The review's `continueScanning` outcome never leaves this screen —
+/// it returns to the recording phase on the same live checkpoint session.
 enum CaptureScreenResult {
   /// Reviewed and kept — back at the library.
   done,
@@ -130,6 +145,11 @@ enum CaptureAction {
   /// Finish requested — only honoured from recording/paused with geometry on
   /// the field.
   finishRequested,
+
+  /// The user chose "Continue scanning" on the review of a saved checkpoint:
+  /// back to [CapturePhase.recording] on the SAME native session — no new
+  /// start generation. Only honoured from [CapturePhase.finishing].
+  checkpointContinued,
 }
 
 /// The pure capture-phase transition table. Unsupported (current, action)
@@ -157,12 +177,10 @@ CapturePhase capturePhaseTransition(
   };
   const finishable = {CapturePhase.recording, CapturePhase.paused};
   return switch (action) {
-    CaptureAction.choose => current == CapturePhase.preparing
-        ? CapturePhase.choosing
-        : current,
-    CaptureAction.startRequested => startable.contains(current)
-        ? CapturePhase.starting
-        : current,
+    CaptureAction.choose =>
+      current == CapturePhase.preparing ? CapturePhase.choosing : current,
+    CaptureAction.startRequested =>
+      startable.contains(current) ? CapturePhase.starting : current,
     CaptureAction.started =>
       current == CapturePhase.starting ? CapturePhase.recording : current,
     CaptureAction.failed =>
@@ -171,10 +189,11 @@ CapturePhase capturePhaseTransition(
       current == CapturePhase.recording ? CapturePhase.paused : current,
     CaptureAction.resume =>
       current == CapturePhase.paused ? CapturePhase.recording : current,
-    CaptureAction.finishRequested =>
-      finishable.contains(current) && hasGeometry
-          ? CapturePhase.finishing
-          : current,
+    CaptureAction.finishRequested => finishable.contains(current) && hasGeometry
+        ? CapturePhase.finishing
+        : current,
+    CaptureAction.checkpointContinued =>
+      current == CapturePhase.finishing ? CapturePhase.recording : current,
   };
 }
 
@@ -323,6 +342,13 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// resume that ended it.
   String? _statusState;
   String? _appliedConfig;
+
+  /// Spatial coverage for the compass: eight relative wall-sector scores in
+  /// the world frame, floor/ceiling scores, and where the camera points.
+  List<double> _sectors = const [];
+  double _floorCoverage = 0;
+  double _ceilingCoverage = 0;
+  double _cameraYawDeg = 0;
   String? _counters;
 
   /// Loop-closure seam offset (metres) once the walk returned to its start —
@@ -357,6 +383,22 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// True while an unsaved-scan save (first attempt or Retry) is in flight —
   /// the unsaved panel shows progress instead of a second tappable Retry.
   bool _saveBusy = false;
+
+  /// The saved checkpoint scan while a checkpoint session is live. Its ID is
+  /// what keeps a continued scan ONE library entry: [ScanStore.save] writes
+  /// into `<root>/<id>/`, so the NEXT checkpoint re-attaches this id
+  /// ([_withId] — `Scan.id` is final) and overwrites the previous
+  /// checkpoint's entry in place instead of creating a second one. Cleared
+  /// when the session is finalized (Done / Scan again) or discarded.
+  Scan? _checkpointScan;
+
+  /// True while the native side holds a LIVE checkpoint session (camera,
+  /// ARCore session and voxel grid still running behind a saved scan).
+  /// Probed with `CaptureChannel.resume()` after each saved checkpoint and
+  /// re-probed before honouring Continue scanning; false in simulate mode
+  /// and whenever the session is gone. Drives the review's "Continue
+  /// scanning" offer and the dispose guard that never leaks a live session.
+  bool _checkpointLive = false;
 
   /// The same share/export pipeline the viewer screen uses, driven directly
   /// from the in-memory scan when persistence failed.
@@ -541,6 +583,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (e.status != null) _status = e.status;
       if (e.state != null) _statusState = e.state;
       if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
+      if (e.sectorCoverage != null) _sectors = e.sectorCoverage!;
+      if (e.floorCoverage != null) _floorCoverage = e.floorCoverage!;
+      if (e.ceilingCoverage != null) _ceilingCoverage = e.ceilingCoverage!;
+      if (e.cameraYawDeg != null) _cameraYawDeg = e.cameraYawDeg!;
       if (e.loopClosed) _loopDrift = e.driftMeters;
       // live acquisition counters — drops and failures are visible, not hidden
       if (e.acquired != null) {
@@ -636,13 +682,15 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// Finish + process + save + review. An empty field never reaches the
   /// channel: the user is asked whether to keep scanning or discard (a silent
-  /// empty archive is the worst outcome). Typed native failures land in the
-  /// error state with Retry/Close — the native side has already torn the
-  /// session down, so the honest UI never claims a live scan afterwards. A
-  /// failed SAVE is different: the session is over and the processed scan is
-  /// real, so the screen stays put in the explicit unsaved state (Retry /
-  /// Export / Discard) instead of navigating away — one failed write must
-  /// never lose a finished capture.
+  /// empty archive is the worst outcome). The channel call is a CHECKPOINT,
+  /// not a teardown: the mesh is extracted exactly like `finish` did, but the
+  /// native session, camera and voxel grid stay alive so the SAME scan can be
+  /// continued after review. Typed native failures land in the error state
+  /// with Retry/Close — the honest UI never claims a live scan afterwards. A
+  /// failed SAVE is different: the processed scan is real, so the screen
+  /// stays put in the explicit unsaved state (Retry / Export / Discard)
+  /// instead of navigating away — one failed write must never lose a finished
+  /// capture.
   Future<void> _finish() async {
     if (!_geometryExists) {
       await _confirmEmptyFinish();
@@ -653,18 +701,27 @@ class _CaptureScreenState extends State<CaptureScreen>
     });
     _elapsedTicker?.cancel();
     await _sub?.cancel();
+    _sub = null;
     final CaptureFinish raw;
     final Scan scan;
     try {
-      // 1. Native fuses + returns the RAW scan (and its exact wire blobs).
-      raw = await _channel.finish();
+      // 1. Native fuses + returns the RAW scan (and its exact wire blobs) —
+      //    as a checkpoint: everything behind the HUD keeps running.
+      raw = await _channel.checkpoint();
+      //    A continued scan must REPLACE its previous checkpoint's library
+      //    entry, not sit next to it: re-attach the first checkpoint's id
+      //    (ScanStore.save derives the scan directory from it) before
+      //    processing copies the scan.
+      final previous = _checkpointScan;
+      final rawScan =
+          previous == null ? raw.scan : _withId(raw.scan, previous.id);
       // 2. Process it — raw depth fusion is dense and noisy; ScanProcessor
       //    welds, de-speckles, decimates, and rebuilds normals on a background
       //    isolate before review sees it. Automatic de-drift merging stays
       //    OFF (measured, reported — the viewer banner is the explicit path
       //    until a merge is proven to help).
       scan = await ScanProcessor.process(
-        raw.scan,
+        rawScan,
         onStage: (stage) {
           if (mounted) setState(() => _processStage = stage);
         },
@@ -755,32 +812,173 @@ class _CaptureScreenState extends State<CaptureScreen>
           _unsavedScan = scan;
           _unsavedRawMeshBlob = raw.rawMeshBlob;
           _unsavedRawCloudBlob = raw.rawCloudBlob;
+          // The checkpoint session is live even though the save failed: the
+          // Retry's save — and any later continued checkpoint — must reuse
+          // this scan's id so the library keeps ONE entry (see
+          // _checkpointScan).
+          _checkpointScan = scan;
         });
         return;
       }
     }
+    _checkpointScan = scan;
     await _openReview(scan);
   }
 
   /// The scan is processed and persisted (or simulated, which never
-  /// persists): open the review screen. The review route opens ON TOP of
-  /// this one rather than replacing it — this route must still exist when
-  /// review closes, so its outcome can be popped onward to the library as a
+  /// persists): probe whether the checkpoint session can actually be
+  /// continued, then open the review screen. The probe is what keeps the
+  /// offer honest — `resume()` answers false in simulate mode and whenever
+  /// the native session is gone, and the review then simply never shows a
+  /// Continue action. The review route opens ON TOP of this one rather than
+  /// replacing it — this route must still exist when review closes, so its
+  /// outcome can be acted on here and popped onward to the library as a
   /// [CaptureScreenResult] (`scanAgain` → the home screen immediately
   /// reopens the setup sheet).
   Future<void> _openReview(Scan scan) async {
+    if (!mounted) return;
+    var canContinue = false;
+    try {
+      canContinue = await _channel.resume();
+    } catch (_) {
+      canContinue = false; // a failed probe can never promise a session
+    }
+    if (!mounted) return;
+    setState(() => _checkpointLive = canContinue);
     final ReviewResult? review = await Navigator.of(context).push(
-      MaterialPageRoute<ReviewResult>(builder: (_) => ReviewScreen(scan: scan)),
+      MaterialPageRoute<ReviewResult>(
+        builder: (_) => ReviewScreen(scan: scan, canContinue: canContinue),
+      ),
     );
     if (!mounted) return;
-    Navigator.of(context).pop(
-      switch (review ?? ReviewResult.done) {
-        ReviewResult.done => CaptureScreenResult.done,
-        ReviewResult.discarded => CaptureScreenResult.discarded,
-        ReviewResult.scanAgain => CaptureScreenResult.scanAgain,
-      },
-    );
+    await _handleReviewResult(review ?? ReviewResult.done);
   }
+
+  /// The review's outcome, on a route that may still hold a live checkpoint:
+  ///
+  /// - `continueScanning` → back to `recording` on the SAME session (after
+  ///   one re-probe: a session that died under the review — backgrounding
+  ///   tears ARCore down — is never "continued"; the saved scan stands);
+  /// - `done` / `scanAgain` → native `finish` finalizes and CLOSES the
+  ///   session, camera and grid; its mesh result is ignored, because the
+  ///   on-disk checkpoint is already the latest scan. Then pop onward;
+  /// - `discarded` → native `cancel` closes everything without a result
+  ///   (the review already deleted the saved scan), then pop.
+  Future<void> _handleReviewResult(ReviewResult review) async {
+    switch (review) {
+      case ReviewResult.continueScanning:
+        var alive = false;
+        try {
+          alive = await _channel.resume();
+        } catch (_) {
+          alive = false;
+        }
+        if (!mounted) return;
+        if (!alive) {
+          setState(() {
+            _checkpointLive = false;
+            _checkpointScan = null;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'The capture session has ended — the saved scan is in your '
+                'library.',
+              ),
+            ),
+          );
+          Navigator.of(context).pop(CaptureScreenResult.done);
+          return;
+        }
+        await _continueScanning();
+
+      case ReviewResult.done || ReviewResult.scanAgain:
+        final result = review == ReviewResult.done
+            ? CaptureScreenResult.done
+            : CaptureScreenResult.scanAgain;
+        setState(() {
+          _checkpointLive = false;
+          _checkpointScan = null;
+          // The finishing indicator must not show the last checkpoint's
+          // completed stage while the finalizing finish runs.
+          _processStage = null;
+        });
+        try {
+          await _channel.finish();
+        } catch (e) {
+          // The user chose Done: the scan is saved, so a failed
+          // finalization must still pop — reported, not swallowed.
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Could not close the capture session: $e'),
+            ),
+          );
+        }
+        if (mounted) Navigator.of(context).pop(result);
+
+      case ReviewResult.discarded:
+        setState(() {
+          _checkpointLive = false;
+          _checkpointScan = null;
+        });
+        try {
+          await _channel.cancel();
+        } catch (_) {
+          // The scan is already deleted; a failed cancel must not trap the
+          // user on a session that is going away regardless.
+        }
+        if (mounted) Navigator.of(context).pop(CaptureScreenResult.discarded);
+    }
+  }
+
+  /// Back to `recording` on the SAME checkpoint session: no new start
+  /// generation, so every live metric deliberately survives — the elapsed
+  /// clock resumes from where it stopped, and vertex count, loop info and
+  /// status stay on the HUD. What resets is the per-finish UI: the
+  /// processing stage/metrics and (defensively) the unsaved panel. The event
+  /// subscription was cancelled before the checkpoint, so it is
+  /// re-established here for the continued capture.
+  Future<void> _continueScanning() async {
+    if (!mounted) return;
+    setState(() {
+      _phase = capturePhaseTransition(
+        _phase,
+        CaptureAction.checkpointContinued,
+        hasGeometry: _geometryExists,
+      );
+      _processStage = null;
+      _processMetrics = null;
+      _unsavedScan = null;
+      _unsavedRawMeshBlob = null;
+      _unsavedRawCloudBlob = null;
+      _saveBusy = false;
+    });
+    _sub = _channel.events().listen(_onEvent);
+    _startElapsedTicker();
+  }
+
+  /// A copy of [s] carrying [id] — everything else identical. `Scan.id` is
+  /// final, and this is the one place that needs to vary it: a continued
+  /// scan's next checkpoint must overwrite the previous checkpoint's library
+  /// entry ([ScanStore.save] derives the scan directory from the id), so the
+  /// first checkpoint's id is re-attached before processing copies the scan.
+  static Scan _withId(Scan s, String id) => Scan(
+        id: id,
+        createdAt: s.createdAt,
+        quality: s.quality,
+        mesh: s.mesh,
+        pointCloud: s.pointCloud,
+        name: s.name,
+        gravityAligned: s.gravityAligned,
+        geo: s.geo,
+        planes: s.planes,
+        loop: s.loop,
+        calibration: s.calibration,
+        diagnosticsJson: s.diagnosticsJson,
+        recordingPath: s.recordingPath,
+        processMetricsJson: s.processMetricsJson,
+      );
 
   /// Re-attempt persisting the unsaved scan (its raw artifacts travel with
   /// it, exactly as the first save would have written them). Success →
@@ -840,11 +1038,21 @@ class _CaptureScreenState extends State<CaptureScreen>
       ),
     );
     if (!(discard ?? false)) return;
+    // The checkpoint session (if any) is being thrown away with the scan:
+    // close it explicitly — a discard must never leave a live session
+    // behind the popping route.
     setState(() {
       _unsavedScan = null;
       _unsavedRawMeshBlob = null;
       _unsavedRawCloudBlob = null;
+      _checkpointLive = false;
+      _checkpointScan = null;
     });
+    try {
+      await _channel.cancel();
+    } catch (_) {
+      // Nothing was saved; a failed cancel must not block the discard.
+    }
     if (mounted) {
       Navigator.of(context).pop(CaptureScreenResult.discarded);
     }
@@ -860,8 +1068,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     final theme = Theme.of(context);
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor:
-          theme.bottomSheetTheme.modalBackgroundColor ??
+      backgroundColor: theme.bottomSheetTheme.modalBackgroundColor ??
           theme.colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -889,7 +1096,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                       style: TextStyle(
                         color: cloudOnly && ExportService.formatNeedsMesh(f)
                             ? sheetTheme.colorScheme.onSurface
-                                  .withValues(alpha: 0.38)
+                                .withValues(alpha: 0.38)
                             : null,
                       ),
                     ),
@@ -970,8 +1177,11 @@ class _CaptureScreenState extends State<CaptureScreen>
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('Discard scanned geometry?'),
-          content: const Text(
-            'Closing now discards everything captured in this session.',
+          content: Text(
+            _checkpointLive
+                ? "Closing now discards this session's new geometry. The "
+                    'saved checkpoint scan stays in your library.'
+                : 'Closing now discards everything captured in this session.',
           ),
           actions: [
             TextButton(
@@ -992,6 +1202,8 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// Tear the session down and leave the screen.
   Future<void> _cancel() async {
+    _checkpointLive = false;
+    _checkpointScan = null;
     _elapsedTicker?.cancel();
     await _sub?.cancel();
     await _channel.cancel();
@@ -1003,6 +1215,15 @@ class _CaptureScreenState extends State<CaptureScreen>
     WidgetsBinding.instance.removeObserver(this);
     _elapsedTicker?.cancel();
     _sub?.cancel();
+    // A live checkpoint must never outlive this screen without the user's
+    // decision. The normal paths close it explicitly (finish on Done/Scan
+    // again, cancel on Discard/Close), but if this route is torn down anyway
+    // — e.g. the navigator itself is disposed while the review is on top —
+    // close the native session here, fire-and-forget: dispose cannot await.
+    if (_checkpointLive) {
+      _checkpointLive = false;
+      unawaited(_channel.cancel());
+    }
     super.dispose();
   }
 
@@ -1056,8 +1277,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                         tooltip: 'Close',
                         // Disabled mid-finish; live again in the unsaved
                         // state, where it routes to the confirmed discard.
-                        onPressed:
-                            _phase == CapturePhase.finishing &&
+                        onPressed: _phase == CapturePhase.finishing &&
                                 _unsavedScan == null
                             ? null
                             : _onCloseTapped,
@@ -1069,8 +1289,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                       ),
                       if (_live)
                         _HudIconButton(
-                          icon:
-                              _detailsOpen ? Icons.info : Icons.info_outline,
+                          icon: _detailsOpen ? Icons.info : Icons.info_outline,
                           tooltip:
                               _detailsOpen ? 'Hide details' : 'Show details',
                           onPressed: () =>
@@ -1134,6 +1353,10 @@ class _CaptureScreenState extends State<CaptureScreen>
                     kind: chip,
                     vertexCount: _vertexCount,
                     elapsedSeconds: _elapsedSeconds,
+                    sectors: _live ? _sectors : const [],
+                    floorCoverage: _floorCoverage,
+                    ceilingCoverage: _ceilingCoverage,
+                    cameraYawDeg: _cameraYawDeg,
                     processStage: _processStage,
                     errorDetail: _errorDetail,
                     unsaved: _unsavedScan != null,
@@ -1170,6 +1393,10 @@ class _BottomHud extends StatelessWidget {
     required this.kind,
     required this.vertexCount,
     required this.elapsedSeconds,
+    this.sectors = const [],
+    this.floorCoverage = 0,
+    this.ceilingCoverage = 0,
+    this.cameraYawDeg = 0,
     this.processStage,
     this.errorDetail,
     this.unsaved = false,
@@ -1188,6 +1415,13 @@ class _BottomHud extends StatelessWidget {
   final CaptureStatusKind kind;
   final int vertexCount;
   final int elapsedSeconds;
+
+  /// Spatial coverage for the compass (see [CaptureEvent.sectorCoverage]).
+  /// Empty list: nothing observed yet → no compass, no coverage guidance.
+  final List<double> sectors;
+  final double floorCoverage;
+  final double ceilingCoverage;
+  final double cameraYawDeg;
   final ProcessStage? processStage;
   final String? errorDetail;
 
@@ -1209,7 +1443,14 @@ class _BottomHud extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final guidance = captureGuidance(kind);
+    final guidance = phase == CapturePhase.recording
+        ? coverageGuidance(
+            sectors: sectors,
+            cameraYawDeg: cameraYawDeg,
+            floorCoverage: floorCoverage,
+            ceilingCoverage: ceilingCoverage,
+          ) ?? captureGuidance(kind)
+        : captureGuidance(kind);
     final sessionActive =
         phase == CapturePhase.recording || phase == CapturePhase.paused;
     return Column(
@@ -1220,9 +1461,17 @@ class _BottomHud extends StatelessWidget {
         if (phase != CapturePhase.error)
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
             children: [
+              // Compass: observed sectors relative to where the phone points
+              // now (forward = up). Shows only once something is observed.
+              if (sectors.isNotEmpty)
+                CoverageCompass(
+                  sectors: sectors,
+                  cameraYawDeg: cameraYawDeg,
+                  floorCoverage: floorCoverage,
+                  ceilingCoverage: ceilingCoverage,
+                ),
+              if (sectors.isNotEmpty) const SizedBox(width: Insets.m),
               Text(
                 '${_fmt(vertexCount)} pts',
                 style: const TextStyle(
@@ -1281,8 +1530,7 @@ class _BottomHud extends StatelessWidget {
                 _HudButton(
                   label: 'Pause',
                   icon: Icons.pause,
-                  onPressed:
-                      phase == CapturePhase.recording ? onPause : null,
+                  onPressed: phase == CapturePhase.recording ? onPause : null,
                 ),
               const SizedBox(width: Insets.m),
               _HudButton(
@@ -1324,8 +1572,7 @@ class _HudButton extends StatelessWidget {
             prominent ? _hudGreen : Colors.white.withValues(alpha: 0.16),
         foregroundColor: prominent ? Colors.black : Colors.white,
         disabledBackgroundColor: Colors.white.withValues(alpha: 0.10),
-        disabledForegroundColor:
-            prominent ? Colors.black38 : Colors.white38,
+        disabledForegroundColor: prominent ? Colors.black38 : Colors.white38,
         padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
         textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
       ),
@@ -1405,8 +1652,7 @@ class _StatusChip extends StatelessWidget {
             Icons.radio_button_checked,
             _hudGreen,
           ),
-        CaptureStatusKind.limitedTracking ||
-        CaptureStatusKind.trackingLost => (
+        CaptureStatusKind.limitedTracking || CaptureStatusKind.trackingLost => (
             'Limited tracking',
             Icons.location_searching,
             _hudAmber,

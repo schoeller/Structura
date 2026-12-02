@@ -25,6 +25,8 @@ class ScanFusion(
     @Volatile var settings: CaptureSettings = CaptureSettings(),
     /** Shared across sessions; the GL thread acquires, the worker releases. */
     val pool: FrameBufferPool = FrameBufferPool(DEFAULT_POOL_BUFFERS),
+    /** Worker-queue seam — production uses the dedicated HandlerThread. */
+    private val queue: WorkerQueue = HandlerThreadQueue(),
 ) {
 
     interface ProgressListener {
@@ -39,11 +41,31 @@ class ScanFusion(
         fun onFailed(code: String, message: String)
     }
 
+    /**
+     * FIFO worker queue behind ALL grid-mutating work (integrate, record,
+     * extract, reset). Production backs it with the dedicated HandlerThread;
+     * JVM tests inject an inline queue so the whole session lifecycle
+     * (configure → submit → checkpoint → finish) stays testable without
+     * android.os.
+     */
+    interface WorkerQueue {
+        /** Post FIFO work; false when the queue no longer accepts work. */
+        fun post(r: Runnable): Boolean
+
+        /** Release the backing thread (production only; a test queue is a no-op). */
+        fun quit() {}
+    }
+
+    private class HandlerThreadQueue : WorkerQueue {
+        private val thread = HandlerThread("structura-fusion").apply { start() }
+        private val handler = Handler(thread.looper)
+        override fun post(r: Runnable): Boolean = handler.post(r)
+        override fun quit() { thread.quitSafely() }
+    }
+
     @Volatile private var listener: ProgressListener? = null
     @Volatile private var snapshotListener: ((FloatArray, Int) -> Unit)? = null
 
-    private val thread = HandlerThread("structura-fusion").apply { start() }
-    private val handler = Handler(thread.looper)
     private val pending = AtomicInteger(0)
 
     /**
@@ -111,7 +133,7 @@ class ScanFusion(
      */
     fun configure(settings: CaptureSettings) {
         this.settings = settings
-        handler.post {
+        queue.post {
             // Configuring a new session abandons any old writer; never append
             // new-session packets to the previous session's recording.
             recording?.abort()
@@ -139,7 +161,7 @@ class ScanFusion(
     /** Opt-in deterministic frame recording for this session. */
     fun beginRecording(path: String) {
         recordingRequested = true
-        handler.post {
+        queue.post {
             recordingRequested = true
             try {
                 endRecordingLocked()
@@ -187,7 +209,7 @@ class ScanFusion(
     }
 
     fun endRecording(onClosed: ((String?) -> Unit)? = null) {
-        handler.post { onClosed?.invoke(endRecordingLocked()) }
+        queue.post { onClosed?.invoke(endRecordingLocked()) }
     }
 
     /**
@@ -195,7 +217,7 @@ class ScanFusion(
      * worker. Only a healthy recording is linked to a successful capture.
      */
     fun finalizeCapture(cb: ExtractCallback) {
-        handler.post {
+        queue.post {
             val healthyRecording = endRecordingLocked()
             if (recordingFailed || recordingRequested && healthyRecording == null) {
                 cb.onFailed("recording-failed",
@@ -230,6 +252,26 @@ class ScanFusion(
     }
 
     /**
+     * CHECKPOINT — the "Continue scanning" finalization: extract and deliver
+     * exactly like [finalizeCapture], but NOTHING is torn down. The voxel
+     * grid, the recording, the counters and the generation all stay exactly
+     * as they are, so frames submitted after the checkpoint keep integrating
+     * into the SAME scan, and the eventual finish ([finalizeCapture]) or
+     * cancel still closes everything exactly once. Runs on the worker FIFO
+     * after any queued frames (the extraction itself only READS the grid).
+     *
+     * The recording is deliberately NOT closed here — it stays an open
+     * `.partial` — so the checkpoint result carries no recordingPath: only
+     * the closing finish can produce the healthy, strictly-replayable file.
+     * Failures use the same typed codes as finish ("no-frames" /
+     * "extract-empty" / "extract-failed") and leave the session alive: more
+     * frames fix an empty grid.
+     */
+    fun checkpoint(cb: ExtractCallback) {
+        queue.post { finalizeNow(cb, recordingPath = null) }
+    }
+
+    /**
      * Explicit recording ABORT (cancel/teardown): the `.partial` stays as
      * flagged salvage evidence — it is never renamed into a file that would
      * pass a strict (exact-oracle) replay read.
@@ -237,7 +279,7 @@ class ScanFusion(
     fun abortRecording() {
         recordingRequested = false
         recordingFailed = false
-        handler.post {
+        queue.post {
             recording?.abort()
             recording = null
             recordingPath = null
@@ -274,7 +316,7 @@ class ScanFusion(
         packet.generation = generation
         pending.incrementAndGet()
         packet.enqueuedAtNanos = System.nanoTime()
-        val posted = handler.post { process(packet) }
+        val posted = queue.post { process(packet) }
         if (!posted) {
             // Worker thread quit (engine teardown racing a submission):
             // release the buffers and restore the queue counter.
@@ -318,6 +360,7 @@ class ScanFusion(
                 }
             }
             grid.integrate(packet)
+            lastForwardXZ = SpatialCoverageMath.cameraForward(packet.pose)
             val ms = grid.lastIntegrateMs
             avgIntegrateMs = if (avgIntegrateMs == 0f) ms else avgIntegrateMs + 0.2f * (ms - avgIntegrateMs)
             if (ms > maxIntegrateMs) maxIntegrateMs = ms
@@ -334,11 +377,39 @@ class ScanFusion(
         maybeEmitSnapshot()
     }
 
+    // ── spatial coverage (worker-written, main-thread-read) ──────────────────
+
+    /**
+     * Latest spatial coverage + camera yaw, recomputed every 12 integrated
+     * frames by [maybeEmitProgress] (see [SpatialCoverageMath]). Both are
+     * replaced WHOLESALE — never mutated in place — so a volatile read always
+     * sees one coherent snapshot.
+     */
+    @Volatile var lastSpatialCoverage: SpatialCoverage = SpatialCoverage(FloatArray(8), 0f, 0f)
+        private set
+    @Volatile var lastCameraYawDeg: Double = 0.0
+        private set
+
+    /** World-space forward of the most recently integrated packet's camera,
+     *  captured in [process] right after integration (the packet's buffers are
+     *  released before [maybeEmitProgress] runs, so the pose must be copied
+     *  out there). Replaced wholesale. */
+    @Volatile private var lastForwardXZ = floatArrayOf(0f, 0f, -1f)
+
     private fun maybeEmitProgress() {
         if (++framesSinceProgress < 12) return
         framesSinceProgress = 0
         val l = listener ?: return
         val n = grid.voxels.size
+        // Spatial coverage is computed HERE on the worker (the grid is
+        // thread-confined) from a cheap band sample — never Surface-Nets — and
+        // published through the volatile fields the plugin's progress event
+        // reads on the main thread.
+        val coverage = SpatialCoverageMath.compute(
+            SpatialCoverageMath.sampleBandSurfacePoints(grid, SpatialCoverageMath.MAX_SURFACE_SAMPLES))
+        val fwd = lastForwardXZ
+        lastSpatialCoverage = coverage
+        lastCameraYawDeg = SpatialCoverageMath.cameraYawDeg(fwd[0], fwd[2])
         Handler(android.os.Looper.getMainLooper()).post {
             l.onProgress(
                 (n.toDouble() / coverageBudget).coerceAtMost(1.0), n,
@@ -366,7 +437,7 @@ class ScanFusion(
      * only — not part of the capture path.
      */
     fun sdfFieldSnapshot(onField: (LongArray, FloatArray, FloatArray) -> Unit) {
-        handler.post {
+        queue.post {
             try {
                 val voxels = grid.voxels
                 val n = voxels.size
@@ -392,7 +463,7 @@ class ScanFusion(
      * counters, depth statistics, voxel bounds/cap state, timings.
      */
     fun diagnostics(onReady: (String) -> Unit) {
-        handler.post {
+        queue.post {
             onReady(diagnosticsJsonLocked())
         }
     }
@@ -423,7 +494,7 @@ class ScanFusion(
     }
 
     fun reset() {
-        handler.post {
+        queue.post {
             generation++
             endRecordingLocked()
             recordingPath = null
@@ -446,8 +517,8 @@ class ScanFusion(
 
     fun shutdown() {
         stopped = true
-        handler.post { endRecordingLocked() }
-        thread.quitSafely()
+        queue.post { endRecordingLocked() }
+        queue.quit()
     }
 
     @Volatile private var stopped = false
