@@ -311,7 +311,7 @@ class ReviewBundleExporter {
   }) async {
     final Object? r;
     try {
-      r = await channel.invokeMethod<Object?>('export', {
+      r = await channel.invokeMethod<Object?>('exportReviewBundle', {
         'bytes': bytes,
         'suggestedName': suggestedName,
       });

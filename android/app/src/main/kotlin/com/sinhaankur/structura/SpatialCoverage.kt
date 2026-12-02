@@ -216,6 +216,14 @@ object SpatialCoverageMath {
      * is deliberately NOT the extractor's sign-change surface test — no
      * neighbour probes, one field read per voxel — and it is strided so at
      * most [maxSamples] points come back. Never runs Surface-Nets.
+     *
+     * COST, stated honestly: the stride bounds the OUTPUT, not the work —
+     * the voxel map is a HashMap with no random access, so every entry is
+     * visited to keep the sample uniform (early exit would bias toward the
+     * map's head). One pass is O(voxels); at the hard voxel cap that is tens
+     * of ms on the fusion worker. The caller paces this ([ScanFusion]
+     * `maybeEmitProgress` runs it every 36th integrated frame) instead of
+     * pretending the iteration itself is bounded.
      */
     fun sampleBandSurfacePoints(grid: TsdfGrid, maxSamples: Int): FloatArray {
         val voxels = grid.voxels

@@ -13,8 +13,11 @@ import ARKit
 ///     with per-point confidence,
 /// both decoded by the Dart `MeshCodec` and then cleaned by `ScanProcessor`.
 ///
-/// Wiring: register in AppDelegate:
-///   StructuraCapturePlugin.register(with: registrar(forPlugin: "Structura")!)
+/// Wiring: register in AppDelegate AFTER super.application(...) launches (the
+/// window/root FlutterViewController only exist then):
+///   if #available(iOS 13.4, *) {
+///     StructuraCapturePlugin.register(with: registrar(forPlugin: "StructuraCapturePlugin")!)
+///   }
 @available(iOS 13.4, *)
 final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
@@ -83,11 +86,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                  state: CaptureState.paused)
       result(nil)
     case "resume":
+      // Dart treats this reply as "is there a live checkpoint session to
+      // continue?" — iOS has none (`checkpoint` isn't implemented here, so a
+      // Finish always closed the session) — the answer is always false. The
+      // run() below still raises the ordinary unpause request for the
+      // pre-checkpoint pause/resume flow.
       if let cfg = makeConfig() { session?.run(cfg) }
       // ARKit needs a moment to re-localise after run(); the next didUpdate
       // frame re-announces the real tracking state.
       emitStatus("Resuming tracking…", state: CaptureState.starting)
-      result(nil)
+      result(false)
     case "finish":
       result(finish())
     case "cancel":

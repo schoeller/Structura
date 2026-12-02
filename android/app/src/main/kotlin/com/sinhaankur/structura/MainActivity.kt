@@ -20,6 +20,10 @@ class MainActivity : FlutterActivity() {
     /// [ReviewBundlePlugin.REQUEST_OPEN_DOCUMENT_TREE] is owned by it).
     private var reviewBundlePlugin: ReviewBundlePlugin? = null
 
+    /// Kept for the Activity lifecycle: nothing else pauses/resumes the ARCore
+    /// session when the app is backgrounded/foregrounded.
+    private var capturePlugin: StructuraCapturePlugin? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Register auto-discovered plugins (share_plus, gal, etc.).
@@ -28,6 +32,7 @@ class MainActivity : FlutterActivity() {
         // Wire OUR capture plugin to the engine's messenger.
         val plugin = StructuraCapturePlugin(this)
         plugin.register(flutterEngine.dartExecutor.binaryMessenger)
+        capturePlugin = plugin
 
         // Wire the review-bundle plugin: app/device info + SAF zip export.
         reviewBundlePlugin = ReviewBundlePlugin(this).also {
@@ -58,8 +63,25 @@ class MainActivity : FlutterActivity() {
         if (reviewBundlePlugin?.handleActivityResult(requestCode, resultCode, data) == true) return
     }
 
+    /// App backgrounded: pause the AR session through the plugin's lifecycle
+    /// seam — the same mechanism as a user pause, so an explicit user pause is
+    /// never overridden (see StructuraCapturePlugin.onHostActivityPaused).
+    override fun onPause() {
+        super.onPause()
+        capturePlugin?.onHostActivityPaused()
+    }
+
+    /// App foregrounded: the lifecycle resumes the session ONLY when it owns
+    /// the pause; a user pause stands until the user resumes (see
+    /// StructuraCapturePlugin.onHostActivityResumed).
+    override fun onResume() {
+        super.onResume()
+        capturePlugin?.onHostActivityResumed()
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         reviewBundlePlugin = null
+        capturePlugin = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

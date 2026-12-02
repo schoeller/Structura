@@ -285,6 +285,51 @@ String? captureGuidance(CaptureStatusKind kind) => switch (kind) {
         null,
     };
 
+/// Hysteresis for the HUD guidance line. [coverageGuidance] is pure and
+/// per-event: as sectors/yaw shift, its top-priority sentence can flip
+/// between candidates on consecutive progress events, which reads as
+/// flicker. The stabilizer delays a SWITCH: a candidate sentence is only
+/// adopted after it arrived identically twice in a row — the currently
+/// shown sentence stays until then. Null clears the line the same way
+/// (two consecutive nulls). [reset] forgets everything at a session
+/// restart so the previous scan's line can never leak into the next one.
+class GuidanceStabilizer {
+  String? _shown;
+  String? _pending;
+  int _pendingCount = 0;
+
+  /// The sentence currently shown (null: none yet).
+  String? get current => _shown;
+
+  /// Feed one freshly computed candidate; returns the sentence to display.
+  String? update(String? candidate) {
+    if (candidate == _shown) {
+      _pending = null;
+      _pendingCount = 0;
+      return _shown;
+    }
+    if (candidate == _pending) {
+      _pendingCount++;
+    } else {
+      _pending = candidate;
+      _pendingCount = 1;
+    }
+    if (_pendingCount >= 2) {
+      _shown = _pending;
+      _pending = null;
+      _pendingCount = 0;
+    }
+    return _shown;
+  }
+
+  /// Session restart: forget the shown and the pending sentence.
+  void reset() {
+    _shown = null;
+    _pending = null;
+    _pendingCount = 0;
+  }
+}
+
 /// Elapsed-session clock formatting as `m:ss` (e.g. `1:23`).
 String formatCaptureElapsed(Duration elapsed) {
   final minutes = elapsed.inMinutes;
@@ -349,6 +394,18 @@ class _CaptureScreenState extends State<CaptureScreen>
   double _floorCoverage = 0;
   double _ceilingCoverage = 0;
   double _cameraYawDeg = 0;
+
+  /// The directory this session's opt-in frame recording is written to
+  /// (`<docs>/recordings/<ts>/`, chosen in [_startCapture]) — needed at
+  /// cancel/discard time so a recording no saved scan links to can be
+  /// removed instead of orphaned.
+  String? _recordDir;
+
+  /// Guidance hysteresis (see [GuidanceStabilizer]): [_stableGuidance] is
+  /// the sentence actually on the HUD, switched only when a candidate
+  /// repeats across consecutive events.
+  final GuidanceStabilizer _guidanceStabilizer = GuidanceStabilizer();
+  String? _stableGuidance;
   String? _counters;
 
   /// Loop-closure seam offset (metres) once the walk returned to its start —
@@ -487,6 +544,14 @@ class _CaptureScreenState extends State<CaptureScreen>
     _loopDrift = null;
     _processStage = null;
     _errorDetail = null;
+    // A retry is a FRESH scan generation: the spatial-coverage compass and
+    // the guidance line must never show the dead session's numbers.
+    _sectors = const [];
+    _floorCoverage = 0;
+    _ceilingCoverage = 0;
+    _cameraYawDeg = 0;
+    _guidanceStabilizer.reset();
+    _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
 
     String? recordDir;
@@ -503,6 +568,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       }
       if (!mounted) return;
     }
+    _recordDir = recordDir;
     // Opt-in geotag: one position + heading fix taken BEFORE the camera
     // starts, while the phone is still held still — the heading is treated as
     // the device's initial facing for the ARCore-world → East-North-Up
@@ -608,6 +674,18 @@ class _CaptureScreenState extends State<CaptureScreen>
             '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}'
             '${timing.isEmpty ? '' : '\n${timing.join(' · ')} ms'}';
       }
+
+      // Guidance hysteresis: recompute AFTER this event's coverage values
+      // landed; [GuidanceStabilizer] only switches the displayed sentence
+      // when the same candidate repeats — no per-event flicker.
+      _stableGuidance = _guidanceStabilizer.update(
+        coverageGuidance(
+          sectors: _sectors,
+          cameraYawDeg: _cameraYawDeg,
+          floorCoverage: _floorCoverage,
+          ceilingCoverage: _ceilingCoverage,
+        ),
+      );
     });
     // Loop closure is a one-shot, worth saying out loud: the seam offset is
     // MEASURED and recorded with the scan metadata. Automatic de-drift is
@@ -1038,6 +1116,17 @@ class _CaptureScreenState extends State<CaptureScreen>
       ),
     );
     if (!(discard ?? false)) return;
+    if (!mounted) return;
+    // The save failed midway: ScanStore.save writes geometry BEFORE
+    // scan.json, so a half-written scan directory — and, when the failure
+    // came after recording.json, its linked recordings directory — can be
+    // stranded on disk (invisible to the library: list() skips directories
+    // without scan.json). Nothing was EVER persisted from this session, so
+    // delete the half-written directory and unlink this session's
+    // recording. A successfully saved checkpoint scan is never touched
+    // here: this path only runs while _unsavedScan != null.
+    final orphanId = _unsavedScan?.id;
+    final orphanRecording = _unsavedScan?.recordingPath;
     // The checkpoint session (if any) is being thrown away with the scan:
     // close it explicitly — a discard must never leave a live session
     // behind the popping route.
@@ -1053,6 +1142,14 @@ class _CaptureScreenState extends State<CaptureScreen>
     } catch (_) {
       // Nothing was saved; a failed cancel must not block the discard.
     }
+    if (orphanId != null) {
+      try {
+        await ScanStore.delete(orphanId);
+      } catch (_) {
+        // Best-effort cleanup — the discard itself must still go through.
+      }
+    }
+    await ScanStore.deleteOrphanRecording(orphanRecording);
     if (mounted) {
       Navigator.of(context).pop(CaptureScreenResult.discarded);
     }
@@ -1200,14 +1297,41 @@ class _CaptureScreenState extends State<CaptureScreen>
     await _cancel();
   }
 
-  /// Tear the session down and leave the screen.
+  /// Tear the session down and leave the screen — robustly. Whatever is
+  /// stacked above this route goes WITH it: popUntil on the ROOT navigator
+  /// removes the capture route and any open dialog above it, so a
+  /// backgrounding cancel can never pop just the Close/Discard dialog and
+  /// leave a dead "Recording" HUD behind. A thrown native cancel must not
+  /// trap the user on a dying session either.
   Future<void> _cancel() async {
     _checkpointLive = false;
+    final savedScan = _checkpointScan;
     _checkpointScan = null;
+    final recordingDir = _recordDir;
+    _recordDir = null;
     _elapsedTicker?.cancel();
     await _sub?.cancel();
-    await _channel.cancel();
-    if (mounted) Navigator.of(context).pop();
+    try {
+      await _channel.cancel();
+    } catch (_) {
+      // The exit must go through even if the native session is already gone.
+    }
+    // Recording with no scan ever saved from this session: the STR1
+    // directory would sit under recordings/<ts>/ forever — remove it. When
+    // a checkpoint WAS saved here, its scan links the recording, so it
+    // stays (deleteOrphanRecording refuses linked recordings anyway; the
+    // savedScan check skips the scan entirely).
+    if (savedScan == null) {
+      await ScanStore.deleteOrphanRecording(
+        recordingDir == null
+            ? null
+            : p.join(recordingDir, 'frames.str1'), // native Recording.kt name
+      );
+    }
+    if (mounted) {
+      Navigator.of(context, rootNavigator: true)
+          .popUntil((route) => route.isFirst);
+    }
   }
 
   @override
@@ -1357,6 +1481,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                     floorCoverage: _floorCoverage,
                     ceilingCoverage: _ceilingCoverage,
                     cameraYawDeg: _cameraYawDeg,
+                    stableCoverageGuidance: _stableGuidance,
                     processStage: _processStage,
                     errorDetail: _errorDetail,
                     unsaved: _unsavedScan != null,
@@ -1397,6 +1522,7 @@ class _BottomHud extends StatelessWidget {
     this.floorCoverage = 0,
     this.ceilingCoverage = 0,
     this.cameraYawDeg = 0,
+    this.stableCoverageGuidance,
     this.processStage,
     this.errorDetail,
     this.unsaved = false,
@@ -1422,6 +1548,11 @@ class _BottomHud extends StatelessWidget {
   final double floorCoverage;
   final double ceilingCoverage;
   final double cameraYawDeg;
+
+  /// The hysteresis-stabilized coverage guidance (see [GuidanceStabilizer]),
+  /// computed by the screen's state per event — NOT re-derived here per
+  /// build, or the raw per-event flip would read as flicker.
+  final String? stableCoverageGuidance;
   final ProcessStage? processStage;
   final String? errorDetail;
 
@@ -1444,12 +1575,7 @@ class _BottomHud extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final guidance = phase == CapturePhase.recording
-        ? coverageGuidance(
-            sectors: sectors,
-            cameraYawDeg: cameraYawDeg,
-            floorCoverage: floorCoverage,
-            ceilingCoverage: ceilingCoverage,
-          ) ?? captureGuidance(kind)
+        ? stableCoverageGuidance ?? captureGuidance(kind)
         : captureGuidance(kind);
     final sessionActive =
         phase == CapturePhase.recording || phase == CapturePhase.paused;

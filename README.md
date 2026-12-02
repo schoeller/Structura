@@ -31,8 +31,8 @@ never faked, on-device and private by default.
 | **View** | Orbit / pan / zoom the result in a real 3D viewer. Wireframe, solid, point-cloud, and confidence-heatmap shading. |
 | **Optimize** | Decimate (quadric edge-collapse), remove floating islands, fill small holes, weld duplicate verts, cap texture size — with a live triangle/size budget. |
 | **Measure** | Tap two points for a distance; area + bounding-box dimensions of the whole scan. |
-| **Edit** | Crop to a box, delete selected regions, re-orient / set the ground plane. |
-| **Export** | **USDZ · OBJ (+MTL) · glTF/GLB · PLY · STL.** Draco/meshopt compression for glTF; ASCII or binary PLY. |
+| **Review** | Post-capture 3D/Report review: inspect the mesh, read the measured capture report (session stats, frames, planes), and keep, re-scan, or discard. |
+| **Export** | **OBJ (+MTL) · glTF/GLB · binary PLY · STL · DXF** (planes as CAD 3DFACE), plus USDZ on iOS. |
 | **Share** | System share sheet to any app, **plus save a render or the USDZ straight to Photos.** |
 
 Everything runs **on-device and offline.** Nothing is uploaded.
@@ -71,9 +71,13 @@ capture-plugin contract.
 
 ## Status
 
-🚧 Early scaffold. The Dart architecture, plugin interface, data model, exporter
-specs, and platform stubs are in place. Native capture wiring + the mesh-ops
-implementations are the next build.
+Live capture is real and shipped: Android fuses ARCore Depth into a TSDF +
+Surface-Nets mesh on-device (device-validated), and iOS captures ARKit LiDAR
+scene reconstruction (implemented, not yet device-validated). Capture UX —
+setup presets, Pause/Resume, spatial-coverage compass, checkpoint/continue,
+and a post-capture review — is in active development on
+[`feat/capture-ux-phase3`](ROADMAP.md). Editing tools (crop-to-box, region
+delete, ground plane) and glTF compression are **planned, not built**.
 
 ## Build
 

@@ -418,7 +418,7 @@ void main() {
       suggestedName: 'x.zip',
     );
     expect(r, {'folderName': 'Download', 'fileName': 'x.zip'});
-    expect(call!.method, 'export');
+    expect(call!.method, 'exportReviewBundle');
     expect((call!.arguments as Map)['suggestedName'], 'x.zip');
   });
 

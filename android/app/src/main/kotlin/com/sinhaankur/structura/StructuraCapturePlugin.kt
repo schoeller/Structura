@@ -73,11 +73,19 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile private var glResumeRequested = false
   @Volatile private var cancelRequested = false
   /** Mirror of the GL thread's ARCore session running state (set by the
-   *  gl* ack/consume methods, which the renderer calls exactly at the
-   *  open/pause/resume/close transitions). Read from the platform thread for
-   *  the resume gate — volatile, never assigned off the GL thread's logic. */
+   *  renderer's gl* ACKS exactly at the verified open/pause/resume/close
+   *  transitions — never by the consumer of a request). Read from the
+   *  platform thread for the resume gate — volatile. */
   @Volatile var glSessionRunning = false
     private set
+
+  /** Who owns the current pause: an explicit user pause must NEVER be
+   *  overridden by the Activity lifecycle (backgrounding pauses the session,
+   *  foregrounding must not auto-resume a session the user paused). */
+  @Volatile private var pausedByUser = false
+
+  /** The host Activity is backgrounded (onPause seen, onResume not yet). */
+  @Volatile private var lifecyclePaused = false
 
   /**
    * Single-flight slot for finish AND checkpoint requests (see [FinishSlot]).
@@ -120,17 +128,28 @@ class StructuraCapturePlugin(private val activity: Activity) :
             call.argument<String>("recordDir"))
         result.success(null)
       }
-      "pause" -> { glPauseRequested = true; result.success(null) }
+      "pause" -> {
+        pausedByUser = true
+        glPauseRequested = true
+        result.success(null)
+      }
       "resume" -> {
         // Two jobs, honestly separated: still resumes a PAUSED session
         // (unchanged pause/resume lifecycle), and answers the Dart
         // "Continue scanning" gate — true only when a live checkpoint session
-        // exists AND the ARCore session is currently running. A liveness
-        // probe on a running checkpointed session must not touch the session
-        // (a redundant resume would re-anchor the session stats), so the
-        // unpause request is raised only when the gate is not already open.
-        val live = checkpointLiveness.canContinue(glSessionRunning)
-        if (!live) glResumeRequested = true
+        // exists AND the ARCore session is actually open and running right
+        // now. A closed session answers false (never a ghost continuation).
+        val live = glSession != null && checkpointLiveness.hasOpenSession() &&
+            checkpointLiveness.canContinue(glSessionRunning)
+        // The unpause request is raised ONLY for an actually-paused session:
+        // a probe on a live running session must not touch it (a redundant
+        // resume would re-anchor the session stats), and a lifecycle-paused
+        // session belongs to the Activity lifecycle, which un-pauses it on
+        // foreground itself.
+        if (!live && glSession != null && !glSessionRunning && !lifecyclePaused) {
+          glResumeRequested = true
+        }
+        pausedByUser = false
         result.success(live)
       }
       "finish" -> finish(result)
@@ -159,6 +178,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
     recordDir: String?,
   ) {
     require(mode == "room" || mode == "object") { "Unknown capture mode: $mode" }
+    // A fresh start SUPERSEDES any live capture first — a still-open
+    // checkpoint session, an in-flight finish/checkpoint and an open
+    // recording are torn down with the exact cancel mechanics before the new
+    // session is armed (the renderer consumes the cancel, closing the old
+    // ARCore session, then opens the new one).
+    cancelCaptureInternals()
     val room = mode == "room"
     val voxel = voxelSize ?: (if (room) 0.03f else 0.005f)
     val minD = minDepth ?: (if (room) 0.2f else 0.15f)
@@ -196,9 +221,33 @@ class StructuraCapturePlugin(private val activity: Activity) :
       fusion.beginRecording(java.io.File(dir, "frames.str1").absolutePath)
     }
     frameCount = 0
-    // A brand-new session is never a continuation of a checkpointed one.
+    // A brand-new session is never a continuation of a checkpointed one — and
+    // it is not (yet) an open session either: only the renderer's successful
+    // open ack publishes that.
     checkpointLiveness.onNewSession()
     glStartRequested = true
+  }
+
+  /**
+   * The shared cancel mechanics — used by `cancel` itself AND by `start`
+   * (a new scan supersedes the live capture exactly like a discard).
+   * Platform-thread only (start/cancel/finish are serialized there), so the
+   * synchronous `glStartRequested = false` cannot race a newer start: one
+   * issued AFTER this point simply re-arms the flag.
+   */
+  private fun cancelCaptureInternals() {
+    val req = finishSlot.unsettled()
+    // Never hold the slot lock while settling: the request callback also
+    // clears the slot, so nesting these locks would invert the worker lock
+    // order.
+    req?.fail("cancelled", "Capture cancelled.")
+    fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
+    // Whether or not a request was in flight, the session is on its way down:
+    // nothing is left to continue.
+    checkpointLiveness.onSessionClosed()
+    // A pending (not yet consumed) start dies with the capture it belonged to.
+    glStartRequested = false
+    cancelRequested = true
   }
 
   // ── finish/checkpoint: single-flight, timeout, typed failures ────────────
@@ -246,24 +295,56 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * capture session the user could still continue? JVM-tested — the plugin
    * itself needs an Activity to construct. `finish`/`cancel` close the
    * session (→ [onSessionClosed]); a fresh `start` opens a session that is
-   * NOT a continuation (→ [onNewSession]).
+   * NOT a continuation (→ [onNewSession]); the renderer publishes the real
+   * "ARCore session is open" state (→ [onSessionOpened] after a successful
+   * open, [onSessionClosed] on EVERY close path — finish handshake, cancel,
+   * dispose, failed open, resume-on-dead-session).
    */
   class CheckpointLiveness {
+    /** A checkpoint was accepted and its session is still continuable. */
     @Volatile private var live = false
 
-    /** A checkpoint was accepted: the session stays open for continuation,
-     *  regardless of how the checkpoint extraction itself settles. */
-    fun onCheckpointRequested() { live = true }
+    /** Renderer-published "an ARCore session is open" — the honest gate that
+     *  keeps a CLOSED capture from re-arming itself (a checkpoint or a resume
+     *  probe on a dead session must never pretend otherwise). */
+    @Volatile private var sessionOpen = false
 
-    /** The session closed (finish/cancel) — nothing left to continue. */
-    fun onSessionClosed() { live = false }
+    /** GL ack: openSession succeeded (Session.resume() returned) — a session
+     *  actually exists from this point on. */
+    fun onSessionOpened() { sessionOpen = true }
 
-    /** A new (non-continuation) session started. */
-    fun onNewSession() { live = false }
+    /** The session closed — EVERY close path lands here (finish handshake,
+     *  cancel, dispose/shutdown, session-failed-to-open, resume attempt on a
+     *  dead session): nothing is left to continue and the gate is shut. */
+    fun onSessionClosed() {
+      live = false
+      sessionOpen = false
+    }
 
-    /** True when a live checkpoint session exists AND the ARCore session is
-     *  currently running (not paused). */
-    fun canContinue(sessionRunning: Boolean): Boolean = live && sessionRunning
+    /** A new (non-continuation) session was requested: neither a checkpoint
+     *  continuation nor (yet) an open session. */
+    fun onNewSession() {
+      live = false
+      sessionOpen = false
+    }
+
+    /**
+     * A checkpoint was accepted: the session stays open for continuation,
+     * regardless of how the checkpoint extraction itself settles. WITHOUT an
+     * open session this is a no-op — a checkpoint on a closed capture is a
+     * typed failure, never a ghost continuation.
+     */
+    fun onCheckpointRequested() { if (sessionOpen) live = true }
+
+    /** True when a live checkpoint session exists, the ARCore session is
+     *  still open, and it is currently running (not paused). */
+    fun canContinue(sessionRunning: Boolean): Boolean =
+        live && sessionOpen && sessionRunning
+
+    /** Renderer-published "an ARCore session is open" — the gate behind the
+     *  checkpoint/finish acceptance (a finish or checkpoint with no open
+     *  session fails typed instead of extracting a ghost grid). */
+    fun hasOpenSession(): Boolean = sessionOpen
   }
 
   /**
@@ -301,10 +382,22 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * ARCore session. See [checkpoint] for the keep-alive variant.
    */
   private fun finish(result: MethodChannel.Result) {
+    // No open ARCore session — the capture is already over (finished,
+    // cancelled or disposed): fail typed instead of re-extracting a ghost
+    // grid from a dead capture. Dart maps 'no-frames' to captureEmpty.
+    if (!checkpointLiveness.hasOpenSession()) {
+      result.error("no-frames",
+          "No open ARCore session — the capture is over; start a new scan.", null)
+      return
+    }
     val accepted = wireAndPublish(FinishRequest(), result) {
       // A settle-bound session is no longer a live checkpoint session: the
-      // Continue gate goes dark the moment a finish is accepted.
+      // Continue gate goes dark the moment a finish is accepted …
       checkpointLiveness.onSessionClosed()
+      // … and a start requested but not yet consumed dies with it (a start
+      // issued after this acceptance re-arms the flag — platform thread is
+      // serialized).
+      glStartRequested = false
     }
     if (!accepted) {
       result.error("finish-in-progress",
@@ -329,10 +422,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * in-flight checkpoint exactly as it supersedes a finish.
    */
   private fun checkpoint(result: MethodChannel.Result) {
+    // A checkpoint without an open ARCore session is a ghost continuation —
+    // exactly the failure a checkpoint after a FAILED finish used to be (the
+    // session is closed even when the extraction failed). Fail with the same
+    // typed empty-capture code as finish and do NOT arm the liveness gate.
+    if (!checkpointLiveness.hasOpenSession()) {
+      result.error("no-frames",
+          "No open ARCore session — the capture is over; start a new scan.", null)
+      return
+    }
     val accepted = wireAndPublish(FinishRequest(isCheckpoint = true), result) {
       // Live from acceptance — the session is kept open regardless of how
       // the extraction settles (a typed empty-grid failure still leaves a
-      // scannable session that more frames can fill).
+      // scannable session that more frames can fill). CheckpointLiveness
+      // itself refuses to arm without an open session, so a checkpoint can
+      // never re-arm a closed capture.
       checkpointLiveness.onCheckpointRequested()
     }
     if (!accepted) {
@@ -348,16 +452,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * leave a `.partial` silently claiming to be a session artifact.
    */
   private fun cancel(result: MethodChannel.Result) {
-    val req = finishSlot.unsettled()
-    // Never hold the slot lock while settling: the request callback also
-    // clears the slot, so nesting these locks would invert the worker lock
-    // order.
-    req?.fail("cancelled", "Capture cancelled.")
-    fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
-    // Whether or not a request was in flight, the session is on its way down:
-    // nothing is left to continue.
-    checkpointLiveness.onSessionClosed()
-    cancelRequested = true
+    cancelCaptureInternals()
     result.success(null)
   }
 
@@ -692,34 +787,100 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   val glCancelRequested: Boolean get() = cancelRequested
 
+  /**
+   * GL thread consumed the cancel request. Session state was already
+   * published by [glAckSessionClosed] (closeSession runs first); a pending
+   * start was already dropped synchronously by [cancelCaptureInternals] on
+   * the platform thread — this ack deliberately does NOT clear
+   * `glStartRequested`, so a start issued after the cancel survives it.
+   */
   fun glAckCancel() {
     cancelRequested = false
-    glStartRequested = false
-    glSessionRunning = false
   }
 
-  fun glAckFinishSessionClosed() {
-    glStartRequested = false
+  /**
+   * GL thread closed the session (finish handshake, cancel, dispose). The
+   * Continue gate goes dark with it — and a start that was issued AFTER the
+   * finish/cancel was consumed must SURVIVE this ack (the renderer consumes
+   * start requests by opening sessions; see [glAckSessionOpened]).
+   */
+  fun glAckSessionClosed() {
     glSessionRunning = false
+    checkpointLiveness.onSessionClosed()
   }
 
-  /** GL thread confirms a freshly opened session is up and running. */
+  /**
+   * GL thread confirms a freshly opened session is up and running — this is
+   * also the ONLY place a start request is cleared by the GL thread: the
+   * request is consumed by the very session it opened, so a close-ack can
+   * never wipe a just-issued newer start.
+   */
   fun glAckSessionOpened() {
+    glStartRequested = false
+    checkpointLiveness.onSessionOpened()
     glSessionRunning = true
   }
 
+  /**
+   * GL thread paused the session (user pause or app lifecycle). The session
+   * still exists — the Continue gate returns once a resume is verified.
+   */
+  fun glAckSessionPaused() {
+    glSessionRunning = false
+  }
+
+  /**
+   * openSession failed: the start request is consumed HERE (otherwise the
+   * per-frame `Session()` retry loop would spin forever) and the failure is
+   * reported once. There is no session and nothing to continue.
+   */
+  fun glAckSessionOpenFailed() {
+    glStartRequested = false
+    checkpointLiveness.onSessionClosed()
+    glSessionRunning = false
+  }
+
+  /**
+   * Hands ONE pause/resume request to the renderer. Deliberately does NOT
+   * touch [glSessionRunning]: the flag mirrors REALITY, so only the
+   * renderer's verified acks ([glAckSessionPaused] / [glAckSessionOpened])
+   * flip it — a resume consumed on a null/failed session reports closed
+   * instead of pretending to run.
+   */
   fun glConsumePauseResume(): Boolean? = when {
     glPauseRequested -> {
       glPauseRequested = false
-      glSessionRunning = false
       false
     }
     glResumeRequested -> {
       glResumeRequested = false
-      glSessionRunning = true
       true
     }
     else -> null
+  }
+
+  // ── host Activity lifecycle (MainActivity.onPause/onResume) ──────────────
+
+  /**
+   * The app was backgrounded: pause the AR session through the SAME
+   * mechanism as a user pause — but only a RUNNING session needs it (an
+   * already-paused one stays paused), and an explicit user pause is never
+   * overridden.
+   */
+  fun onHostActivityPaused() {
+    lifecyclePaused = true
+    if (glSessionRunning && !pausedByUser) glPauseRequested = true
+  }
+
+  /**
+   * The app was foregrounded: request resume ONLY when the lifecycle owns
+   * the pause. A user pause stands (Done/Discard/cancel keep working).
+   */
+  fun onHostActivityResumed() {
+    lifecyclePaused = false
+    if (glSession != null && !glSessionRunning && !pausedByUser) {
+      glResumeRequested = true
+    }
   }
 
   // ── events ───────────────────────────────────────────────────────────────

@@ -201,6 +201,16 @@ class ArDepthRenderer(
       GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
       return
     }
+    // While paused (user pause OR app backgrounding) ARCore's update()
+    // BLOCKS — calling it would wedge the GL thread inside this frame and
+    // stall the very lifecycle handshake that must keep consuming
+    // finish/cancel (Done/Discard must work while paused). Keep the loop
+    // alive instead: a quiet clear plus the frozen point preview, and the
+    // next handleLifecycle() pass consumes whatever the user asked for.
+    if (sessionPaused) {
+      drawPausedFrame()
+      return
+    }
     try {
       val rotation = activity.windowManager.defaultDisplay.rotation
       session.setDisplayGeometry(rotation, width, height)
@@ -242,6 +252,21 @@ class ArDepthRenderer(
   }
 
   // ── session lifecycle (all on this thread) ───────────────────────────────
+
+  /**
+   * GL-thread truth about the ARCore session being paused (user pause or app
+   * backgrounding): while set, [android.opengl.GLSurfaceView] frames skip the
+   * blocking `session.update()` but keep drawing and keep the lifecycle
+   * handshake running. GL-thread confined.
+   */
+  private var sessionPaused = false
+
+  /** A paused-session frame: no ARCore update (it would block), just the
+   *  frozen scan preview over a cleared background. */
+  private fun drawPausedFrame() {
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    drawPointInset()
+  }
 
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
@@ -318,9 +343,21 @@ class ArDepthRenderer(
       return
     }
     plugin.glConsumePauseResume()?.let { resume ->
+      val s = plugin.glSession
+      if (s == null) {
+        // A resume/pause consumed with no session: report REALITY instead of
+        // pretending the session runs (the old code flipped the running flag
+        // unconditionally, which let a closed session answer `resume() == true`).
+        plugin.glAckSessionClosed()
+        return@let
+      }
       try {
         if (resume) {
-          plugin.glSession?.resume()
+          s.resume()
+          sessionPaused = false
+          // The running flag is set HERE, after a verified resume — not by
+          // whoever raised the request.
+          plugin.glAckSessionOpened()
           // Re-anchor the session stats so the paused span (update() blocked
           // here the whole time) is never billed.
           plugin.fusion.sessionStats.onResume(System.nanoTime())
@@ -328,17 +365,18 @@ class ArDepthRenderer(
           // recording/waitingForDepth on its own (the dedup key includes the
           // typed state, so the identical words are still re-emitted).
         } else {
-          plugin.glSession?.pause()
-          // ARCore's update() blocks while the session is paused, so no
-          // per-frame status runs — announce the user pause here, typed, and
-          // let resume restore the normal state from the tracking loop.
-          // The stats stop accumulating until the resume is consumed.
+          s.pause()
+          sessionPaused = true
+          plugin.glAckSessionPaused()
           plugin.fusion.sessionStats.onPause()
           status("Session paused — geometry kept. Resume to continue.",
               CaptureState.PAUSED)
         }
       } catch (_: Exception) {
-        // Session already down — nothing to pause/resume.
+        // Session already down (closed concurrently, camera lost): publish
+        // the closed state instead of flipping the flag blindly.
+        sessionPaused = false
+        plugin.glAckSessionClosed()
       }
     }
     if (plugin.glSession == null && plugin.glStartRequested) {
@@ -352,6 +390,7 @@ class ArDepthRenderer(
     lastRawDepthTs = 0L
     depthSeen = false
     freshDepthSeen = false
+    sessionPaused = false
     loopTracker.reset()
     loopNotified = false
     loggedAppliedConfig = false
@@ -405,12 +444,18 @@ class ArDepthRenderer(
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
+      // Consumes the start request that caused this open (the one GL path
+      // allowed to clear it) and publishes "session open + running".
       plugin.glAckSessionOpened()
       status("AR session starting — move the phone to wake tracking…",
           CaptureState.STARTING)
     } catch (e: Exception) {
       // Camera permission revoked mid-session, ARCore paused, etc. — the status
       // channel surfaces it on the HUD; Dart already gates on permission.
+      // The start request is consumed HERE: leaving it set would retry
+      // Session() construction every frame forever (item: no per-frame retry
+      // loop), and the failure is reported exactly once.
+      plugin.glAckSessionOpenFailed()
       status("AR session failed: ${e.message ?: e.javaClass.simpleName}",
           CaptureState.ERROR)
     }
@@ -419,7 +464,10 @@ class ArDepthRenderer(
   private fun closeSession() {
     plugin.glSession?.close()
     plugin.glSession = null
-    plugin.glAckFinishSessionClosed()
+    sessionPaused = false
+    // EVERY close path funnels through here (finish handshake, cancel,
+    // dispose): the Continue gate is cleared with the session it belonged to.
+    plugin.glAckSessionClosed()
   }
 
   /** Every depth-capable config the device offers, one log line each. */
@@ -890,6 +938,10 @@ class ArDepthRenderer(
   fun shutdown() {
     // Session teardown happens on the GL thread; the fusion HandlerThread is
     // plugin-lifetime and must NOT be killed here — later captures reuse it.
+    // An OPEN recording is aborted on the fusion worker first: a dispose
+    // without finish/cancel must not leak the `.partial` writer's fd. The
+    // files are kept — flagged salvage evidence the recordings panel manages.
+    plugin.fusion.abortRecording()
     glView.queueEvent { closeSession() }
     glView.onPause()
   }

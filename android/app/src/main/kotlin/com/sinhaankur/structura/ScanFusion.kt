@@ -80,25 +80,35 @@ class ScanFusion(
      * Real capture-session quality timings (duration/tracking/depth, lost
      * transitions — see [SessionStats]). The GL renderer samples once per
      * rendered frame; [configure]/[reset] — and the renderer's own session
-     * reopen via [resetSessionStats] — install a fresh zeroed instance, and
-     * the finish diagnostics serialize it as the top-level `"sessionStats"`
-     * object of the diagnostics JSON.
+     * reopen via [resetSessionStats] — zero the SAME shared instance instead
+     * of swapping it: the GL thread's [SessionStats.onPause]/[onResume]/
+     * [SessionStats.onFrame] and the worker's diagnostics reads all
+     * synchronize on one lock, so a reset can never land on a stale instance
+     * a concurrent GL call still holds. Serialized by the finish diagnostics
+     * as the top-level `"sessionStats"` object of the diagnostics JSON.
      */
     @Volatile var sessionStats: SessionStats = SessionStats()
         private set
 
-    /** Install zeroed session stats (also called when the renderer reopens
-     *  the AR session for a new scan). */
-    fun resetSessionStats() { sessionStats = SessionStats() }
+    /** Zero the session stats in place (also called when the renderer reopens
+     *  the AR session for a new scan) — never a reference swap: every thread
+     *  always operates on the same lock-protected instance. */
+    fun resetSessionStats() { sessionStats.reset() }
 
     /** Worker-confined grid — recreated by [configure]. */
     private var grid: TsdfGrid = TsdfGrid(settings, sessionCounters)
 
-    private var recording: RecordingWriter? = null
-    private var recordingPath: String? = null
-    private var lastRecordingStats: RecordingStats? = null
-    private var recordingFailed = false
-    private var recordingRequested = false
+    // Recording state: MUTATED on the worker (configure/beginRecording/
+    // endRecording/abort bodies run there) but READ cross-thread
+    // (`recordingStats()`/`currentRecordingPath()` from the platform thread,
+    // the abort-request flags from the caller). All four are @Volatile so
+    // every read sees the worker's latest publish; the writer object itself
+    // is replaced wholesale, never mutated in place.
+    @Volatile private var recording: RecordingWriter? = null
+    @Volatile private var recordingPath: String? = null
+    @Volatile private var lastRecordingStats: RecordingStats? = null
+    @Volatile private var recordingFailed = false
+    @Volatile private var recordingRequested = false
 
     private val coverageBudget = 250_000
     private val previewBudget = 300_000
@@ -380,7 +390,7 @@ class ScanFusion(
     // ── spatial coverage (worker-written, main-thread-read) ──────────────────
 
     /**
-     * Latest spatial coverage + camera yaw, recomputed every 12 integrated
+     * Latest spatial coverage + camera yaw, recomputed every 36 integrated
      * frames by [maybeEmitProgress] (see [SpatialCoverageMath]). Both are
      * replaced WHOLESALE — never mutated in place — so a volatile read always
      * sees one coherent snapshot.
@@ -397,7 +407,16 @@ class ScanFusion(
     @Volatile private var lastForwardXZ = floatArrayOf(0f, 0f, -1f)
 
     private fun maybeEmitProgress() {
-        if (++framesSinceProgress < 12) return
+        // The spatial-coverage pass is an O(voxels) sweep of the grid's voxel
+        // map on this worker thread (HashMap iteration has no random access,
+        // so capping visited entries with early exit would bias the sample
+        // toward the map's head — the honest bound is FREQUENCY, not a
+        // visited-entry cap). At the hard voxel cap one pass can take tens of
+        // ms, so the cadence is deliberately slow: every 36th integrated
+        // frame (~1.2 s at 30 fps of INTEGRATED frames) keeps the worst-case
+        // worker cost under ~1 ms/frame amortized while the compass stays
+        // live for a human steering the scan.
+        if (++framesSinceProgress < 36) return
         framesSinceProgress = 0
         val l = listener ?: return
         val n = grid.voxels.size

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show Size;
 
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:path/path.dart' as p;
 import 'package:vector_math/vector_math_64.dart' as vm;
 import 'package:path_provider/path_provider.dart';
@@ -263,22 +264,9 @@ class ScanStore {
       // Read the linkage BEFORE the scan directory is gone.
       final recordingPath = await linkedRecordingPath(dir);
       if (await dir.exists()) await dir.delete(recursive: true);
-      if (recordingPath != null) {
-        final recDir = Directory(File(recordingPath).parent.path);
-        if (await recDir.exists()) {
-          try {
-            await recDir.delete(recursive: true);
-          } catch (e) {
-            // The scan is gone; a failed recording cleanup must not fail the
-            // delete — surface it through the log path the UI already reads.
-            assert(() {
-              // ignore: avoid_print
-              print('StructuraStore: recording cleanup failed: $e');
-              return true;
-            }());
-          }
-        }
-      }
+      // Same guarded cleanup a discarded session's recording gets: the
+      // recording goes only because the scan that linked it just went too.
+      await deleteOrphanRecording(recordingPath);
     }
   }
 
@@ -292,6 +280,40 @@ class ScanStore {
       return j['recordingPath'] as String?;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Remove a capture session's recording directory — but ONLY when no scan
+  /// still saved under [root()] links it via its `recording.json`. Used when
+  /// a capture WITH recording is cancelled or discarded and no scan was ever
+  /// saved from the session: otherwise the `<documents>/recordings/<ts>/`
+  /// directory (full-colour frames, depth, poses) would be orphaned forever.
+  /// [recordingPath] is the recorded `.str1` file path (the `Scan`
+  /// `recordingPath` form); the directory around it is removed. Best-effort:
+  /// failures are logged in debug builds and never propagated — cleanup must
+  /// not break the exit path that asked for it.
+  static Future<void> deleteOrphanRecording(String? recordingPath) async {
+    if (recordingPath == null || recordingPath.isEmpty) return;
+    try {
+      final recDir = Directory(File(recordingPath).parent.path);
+      if (!await recDir.exists()) return;
+      // Guard: any saved scan still linking this recording keeps it alive.
+      final base = await root();
+      if (await base.exists()) {
+        await for (final dir in base.list()) {
+          if (dir is! Directory) continue;
+          final linked = await linkedRecordingPath(dir);
+          if (linked != null &&
+              p.equals(File(linked).parent.path, recDir.path)) {
+            return; // a saved scan still links this recording — keep it
+          }
+        }
+      }
+      await recDir.delete(recursive: true);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('StructuraStore: recording cleanup failed: $e');
+      }
     }
   }
 
