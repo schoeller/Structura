@@ -118,20 +118,30 @@ object SurfaceExtractor {
         // byte-deterministic output regardless of hash-map order.
         val voxelsSorted = grid.voxels.keys.toLongArray()
         voxelsSorted.sort()
-        val cellKeys = HashSet<Long>(voxelsSorted.size * 4)
+        // Primitive-friendly candidate buffer (8 per occupied voxel), sorted
+        // and deduped IN PLACE. The boxed HashSet<Long> this replaced cost
+        // ≈56 B per unique cell (node + boxed key + table slot) and dominated
+        // the extraction's transient heap on large grids; the primitive pass
+        // is 8 B/slot with zero boxing and yields the identical sorted cell
+        // sequence (same output bytes).
+        val cellBuf = LongArray(voxelsSorted.size * 8)
+        var cellN = 0
         for (key in voxelsSorted) {
             val xi = grid.signed21((key ushr 42).toInt())
             val yi = grid.signed21(((key ushr 21) and 0x1FFFFF).toInt())
             val zi = grid.signed21((key and 0x1FFFFF).toInt())
             for (c in 0 until 8) {
-                cellKeys.add(
-                    grid.keyFromIndices(
-                        xi - (c and 1), yi - (c shr 1 and 1), zi - (c shr 2 and 1)))
+                cellBuf[cellN++] = grid.keyFromIndices(
+                    xi - (c and 1), yi - (c shr 1 and 1), zi - (c shr 2 and 1))
             }
         }
-        val cells = cellKeys.toLongArray()
-        cells.sort()
-        val visitedCells = cells.size
+        java.util.Arrays.sort(cellBuf, 0, cellN)
+        var uniq = 1
+        for (i in 1 until cellN) {
+            if (cellBuf[i] != cellBuf[uniq - 1]) cellBuf[uniq++] = cellBuf[i]
+        }
+        val cells = if (uniq == cellBuf.size) cellBuf else cellBuf.copyOf(uniq)
+        val visitedCells = uniq
 
         val cellVert = HashMap<Long, Int>()
         val duals = ArrayList<DualVertex>(1024)

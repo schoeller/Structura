@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.6.0** (capture-UX Phase 3, not yet device-validated)
+Date: 2026-12-02 · Branch: `main` · Release: **v0.7.0** (export formats, Outdoor preset, iOS parity batch 1 — iOS code not compiled)
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -109,6 +109,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.4.0 | capture UX Phase 1: setup sheet from New Scan, explicit capture state machine with Pause/Resume, discard confirmation and empty-scan guard, HUD with point count + elapsed time (coverage percentage removed), typed capture status from Android, light theme following the system, scan-card overflow menu |
 | v0.5.0 | capture UX Phase 2: post-capture 3D/Report review screen with Done / Scan Again / Discard, unsaved-scan state with Retry / Export / Discard, Android session statistics (duration, tracking, depth availability), iOS status events (uncompiled), local review bundle export (folder picker each time; no camera recordings; GPS only by opt-in) |
 | v0.6.0 | capture UX Phase 3: spatial coverage compass with relative guidance (budget-based coverage number removed), checkpoint-based Continue scanning (session kept open until Done/Discard), lifecycle fixes (camera paused in background, no Continue after session close, recording closed on exit), review-bundle export fix, iOS finish fallback and plugin registration order (uncompiled) |
+| v0.7.0 | screen stays on during a scan; self-test recursion/out-of-memory fix; PDF scan report; LAS 1.4, E57 (ASTM E2807, validated with libE57Format) and IFC 4x3 exports; `View in AR` disabled with a reason when unavailable; Outdoor capture preset (50 mm voxels, 0.5–12 m); iOS parity batch 1 written in Swift (keep-screen-on, presets, checkpoint/Continue, session statistics, planes, coverage compass, review-bundle and PDF export) — NOT compiled or device-tested; iOS frame recording/replay still missing |
 
 ## 6. Open work (priority order)
 

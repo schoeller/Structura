@@ -12,6 +12,10 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ Docs (README, ARCHITECTURE, PRIVACY), Info.plist + AndroidManifest privacy
 
 ## Shipped
+- ✅ **v0.7.0** — screen kept on during scans; self-test out-of-memory fix (recursion);
+  PDF scan report; LAS 1.4 / E57 / IFC 4x3 exports; `View in AR` availability;
+  Outdoor preset. iOS parity batch 1 is written but **not compiled or tested**
+  (needs a Mac build); iOS frame recording and replay are still missing.
 - ✅ **v0.1.0–v0.1.1** — CI APK pipeline (every push/PR; releases on `v*` tags);
   honest ARCore diagnostics with in-app install/update path
 - ✅ **v0.1.2 — Android live capture**: camera background + fused, coloured

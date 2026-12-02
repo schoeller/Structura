@@ -115,8 +115,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "querySupport" -> querySupport(result)
       "start" -> {
         val mode = call.argument<String>("mode")
-        if (mode != "room" && mode != "object") {
-          result.error("invalid-mode", "Capture mode must be exactly 'room' or 'object'.", null)
+        if (mode != "room" && mode != "object" && mode != "outdoor") {
+          result.error("invalid-mode", "Capture mode must be 'room', 'object' or 'outdoor'.", null)
           return
         }
         start(
@@ -177,22 +177,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
     record: Boolean,
     recordDir: String?,
   ) {
-    require(mode == "room" || mode == "object") { "Unknown capture mode: $mode" }
     // A fresh start SUPERSEDES any live capture first — a still-open
     // checkpoint session, an in-flight finish/checkpoint and an open
     // recording are torn down with the exact cancel mechanics before the new
     // session is armed (the renderer consumes the cancel, closing the old
     // ARCore session, then opens the new one).
     cancelCaptureInternals()
-    val room = mode == "room"
-    val voxel = voxelSize ?: (if (room) 0.03f else 0.005f)
-    val minD = minDepth ?: (if (room) 0.2f else 0.15f)
-    val maxD = maxDepth ?: (if (room) 12f else 2.5f)
+    // The named preset is the single source of the numbers (room / object /
+    // outdoor — see CaptureSettings.forMode); explicit Dart overrides win
+    // per field on top of it.
+    val preset = CaptureSettings.forMode(mode)
     val settings = CaptureSettings(
-        modeLabel = if (room) "room" else "object",
-        voxelSizeMeters = voxel,
-        minDepthMeters = minD,
-        maxDepthMeters = maxD,
+        modeLabel = preset.modeLabel,
+        voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
+        minDepthMeters = minDepth ?: preset.minDepthMeters,
+        maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
     )
     // The values ACTUALLY applied — logged verbatim, not what was requested.
     Log.i("StructuraCapture",
@@ -625,6 +624,16 @@ class StructuraCapturePlugin(private val activity: Activity) :
    *    distinguish "fusion pipeline broken" from "device never could".
    */
   private fun runSelfTest(result: MethodChannel.Result) {
+    // A finished/cancelled scan's fused grid stays in the worker engine until
+    // the NEXT start configures a new one — at ≈118 B/voxel (boxed Long key +
+    // HashMap entry + Voxel object; see the memory table in
+    // ScanFusionSelfTest.kt) a capped object grid is ≈180 MB of Java heap, and
+    // running the self-test on top of that pinned grid starves it. With no
+    // open session the grid is idle dead weight: release it (worker FIFO — an
+    // in-flight finish extraction still completes first) before the test
+    // allocates its own grid. A live checkpointed session keeps its grid:
+    // `hasOpenSession` gates this.
+    if (!checkpointLiveness.hasOpenSession()) fusion.reset()
     ArCoreApk.getInstance().checkAvailabilityAsync(activity) { availability ->
       val device = JSONObject()
       try {
@@ -736,6 +745,15 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
 
+  /**
+   * Screen-on control lives on the [MainActivity] window (FLAG_KEEP_SCREEN_ON —
+   * no WakeLock permission). The acks below arrive on the GL thread; the
+   * activity hops to the UI thread itself.
+   */
+  private fun keepScreenOn(on: Boolean) {
+    (activity as? MainActivity)?.setKeepScreenOn(on)
+  }
+
   /** Atomically claim once; the request remains owned here until settlement. */
   fun glTakeFinishRequest(): FinishRequest? = finishSlot.takeForGl()
 
@@ -802,23 +820,28 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * GL thread closed the session (finish handshake, cancel, dispose). The
    * Continue gate goes dark with it — and a start that was issued AFTER the
    * finish/cancel was consumed must SURVIVE this ack (the renderer consumes
-   * start requests by opening sessions; see [glAckSessionOpened]).
+   * start requests by opening sessions; see [glAckSessionOpened]). This is
+   * the funnel for EVERY close path, so the screen-on flag is cleared here.
    */
   fun glAckSessionClosed() {
     glSessionRunning = false
     checkpointLiveness.onSessionClosed()
+    keepScreenOn(false)
   }
 
   /**
    * GL thread confirms a freshly opened session is up and running — this is
    * also the ONLY place a start request is cleared by the GL thread: the
    * request is consumed by the very session it opened, so a close-ack can
-   * never wipe a just-issued newer start.
+   * never wipe a just-issued newer start. Start success: the screen stays on
+   * for the whole open session — across checkpoints too (a checkpoint keeps
+   * the session open, so nothing clears the flag until the real close).
    */
   fun glAckSessionOpened() {
     glStartRequested = false
     checkpointLiveness.onSessionOpened()
     glSessionRunning = true
+    keepScreenOn(true)
   }
 
   /**
@@ -838,6 +861,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     glStartRequested = false
     checkpointLiveness.onSessionClosed()
     glSessionRunning = false
+    keepScreenOn(false)
   }
 
   /**

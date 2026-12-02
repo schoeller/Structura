@@ -1,0 +1,263 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:structura/export/report_pdf.dart';
+import 'package:structura/model/capture_report.dart';
+import 'package:structura/model/scan.dart';
+
+/// The exported PDF report: byte-level validity (`%PDF-` … `%%EOF`), page
+/// count, the measured values and section titles in the document text, "—"
+/// degraded to "-" (the default PDF fonts are latin1 — a typographic dash
+/// would throw at layout time), and the optional preview image.
+void main() {
+  /// A small scan with a KNOWN diagnostics payload: unit-cube mesh (8 points,
+  /// 4 triangles, 1.00 × 1.00 × 1.00 m), one plane, a geotag (±3 m), full
+  /// session stats, frame counters and depth stats.
+  Scan makeScan({CaptureQuality quality = CaptureQuality.lidar}) => Scan(
+        id: 'report-test-1',
+        createdAt: DateTime(2026, 1, 1, 12, 30),
+        quality: quality,
+        name: 'Review test scan',
+        mesh: MeshData(
+          positions: Float32List.fromList(const [
+            0, 0, 0, //
+            1, 0, 0, //
+            0, 1, 0, //
+            1, 1, 0, //
+            0, 0, 1, //
+            1, 0, 1, //
+            0, 1, 1, //
+            1, 1, 1, //
+          ]),
+          indices: Uint32List.fromList(const [
+            0, 1, 2, //
+            1, 3, 2, //
+            4, 6, 5, //
+            5, 6, 7, //
+          ]),
+        ),
+        planes: [
+          const ScanPlaneInfo(
+            type: 'VERTICAL',
+            cx: 0,
+            cy: 1,
+            cz: 0,
+            nx: 0,
+            ny: 0,
+            nz: 1,
+            extentX: 4,
+            extentZ: 2.5,
+            polygonVertices: 4,
+          ),
+        ],
+        geo: ScanGeo(
+          latitude: 48.2,
+          longitude: 16.3,
+          altitude: 170,
+          horizontalAccuracy: 3,
+          headingDegrees: 90,
+          worldYawOffsetDegrees: 90,
+          capturedAt: DateTime(2026, 1, 1, 12, 30),
+        ),
+        diagnosticsJson: '''
+{
+  "sessionStats": {"durationMs": 65000, "trackingMs": 10000,
+    "trackingLostTransitions": 0, "depthMs": 2000, "freshDepthFrames": 123},
+  "counters": {"acquired": 1234, "fresh": 1000, "submitted": 900,
+    "integrated": 880, "droppedQueueFull": 12, "droppedNoBuffer": 3,
+    "failedFrames": 5},
+  "depthStats": {"meanDepthMeters": 2.5, "maxDepthMeters": 4.25,
+    "confidenceGated": 7, "framesNoConfidence": 9}
+}
+''',
+      );
+
+  /// A valid 1x1 PNG (the preview image passed to the builder).
+  final previewPng = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe'
+    'AAAADElEQVR4nGOo338JAAPRAhH6McoyAAAAAElFTkSuQmCC',
+  );
+
+  /// Builds the PDF uncompressed so the text content is directly extractable
+  /// from the serialized bytes.
+  Future<Uint8List> buildUncompressed(
+    Scan scan, {
+    Uint8List? previewPng,
+  }) =>
+      buildCaptureReportPdf(
+        CaptureReport.fromScan(scan),
+        scanName: scan.name,
+        createdAt: scan.createdAt,
+        previewPng: previewPng,
+        compress: false,
+      );
+
+  test('the bytes are a PDF: starts with %PDF- and ends with %%EOF', () async {
+    final bytes = await buildCaptureReportPdf(CaptureReport.fromScan(makeScan()));
+    expect(String.fromCharCodes(bytes.take(5)), '%PDF-');
+    final tail = String.fromCharCodes(bytes.sublist(bytes.length - 16));
+    expect(tail.trim(), endsWith('%%EOF'));
+  });
+
+  test('page count is at least 1 (/Type /Page occurrences)', () async {
+    final bytes = await buildUncompressed(makeScan(), previewPng: previewPng);
+    final text = latin1.decode(bytes);
+    // /Page\b does not match /Pages, so this counts page objects only.
+    final pages = RegExp('/Type\\s*/Page\\b').allMatches(text).length;
+    expect(pages, greaterThanOrEqualTo(1));
+  });
+
+  test('a report with known values has them in the document text', () async {
+    final bytes = await buildUncompressed(makeScan());
+    final words = pdfWords(bytes);
+
+    // Title and footer.
+    for (final w in ['Structura', 'Scan', 'report', 'Generated', 'device']) {
+      expect(words, contains(w), reason: 'missing word "$w"');
+    }
+
+    // Every section the Report tab shows.
+    for (final w in [
+      'Capture',
+      'Session',
+      'Frames',
+      'Geometry',
+      'Depth',
+      'Dimensions',
+      'Geotagging',
+      'Recommendations',
+    ]) {
+      expect(words, contains(w), reason: 'missing section "$w"');
+    }
+
+    // Measured values, formatted exactly as the Report tab formats them.
+    for (final w in [
+      'LiDAR', // technology
+      '1:05', // session duration (65 s clock)
+      '10.0', // tracked seconds
+      '1,234', // frames acquired (thousands separator)
+      '880', // integrated
+      '12', // dropped (queue full)
+      '2.50', // mean depth (metres)
+      '4.25', // max depth (metres)
+      '1.00', // bounding box X/Y/Z
+      '±3.0', // GPS accuracy, including the ± and · glyphs
+      '·', // geotag summary separator glyph survives latin1
+    ]) {
+      expect(words, contains(w), reason: 'missing value "$w"');
+    }
+
+    // The measured recommendation (depth was 20% of tracked time) is printed
+    // verbatim from the report — never an invented summary.
+    for (final w in ['Depth', 'available', '20%', 'tracked']) {
+      expect(words, contains(w), reason: 'missing recommendation word "$w"');
+    }
+
+    // The scan name and capture date line.
+    for (final w in ['Review', 'test', '2026-01-01']) {
+      expect(words, contains(w), reason: 'missing header detail "$w"');
+    }
+
+    // No invented content: no percent coverage metric beyond the report's own
+    // recommendation text, and no stray "null".
+    expect(words, isNot(contains('null')));
+  });
+
+  test('a report without diagnostics renders "-" and never throws',
+      () async {
+    final scan = makeScan();
+    final empty = Scan(
+      id: scan.id,
+      createdAt: scan.createdAt,
+      quality: scan.quality,
+      name: scan.name,
+      mesh: scan.mesh,
+      planes: scan.planes,
+      geo: scan.geo,
+    );
+    final bytes = await buildUncompressed(empty);
+    final words = pdfWords(bytes);
+
+    // Never-measured values are the unavailable marker (degraded to "-"),
+    // never invented zeros and never a raw "null". The geotag itself is not
+    // diagnostics — it still prints.
+    expect(words.where((w) => w == '-').length, greaterThanOrEqualTo(5));
+    expect(words, isNot(contains('null')));
+    expect(words, contains('GPS'));
+    expect(words, contains('±3.0'));
+  });
+
+  test('works with and without a preview image (image object only when given)',
+      () async {
+    // The image XObject appears only when a preview was provided. (The
+    // serialized dictionary has no spaces: /Subtype/Image.)
+    final without = latin1.decode(await buildUncompressed(makeScan()));
+    expect(without, isNot(contains('/Subtype/Image')));
+
+    final withImage = latin1.decode(
+      await buildUncompressed(makeScan(), previewPng: previewPng),
+    );
+    expect(withImage, contains('/Subtype/Image'));
+  });
+
+  test('typographic dashes are ASCII-safe: depth-from-motion text builds',
+      () async {
+    // The depth-from-motion technology label contains an em dash ("Depth
+    // from motion — approximate geometry") and so do recommendation lines;
+    // the default PDF fonts encode latin1, so these must be sanitized, not
+    // thrown on.
+    final scan = makeScan(quality: CaptureQuality.depthFromMotion);
+    final bytes = await buildUncompressed(scan);
+    final words = pdfWords(bytes);
+
+    expect(words, contains('motion'));
+    expect(words, contains('geometry'));
+    expect(words, contains('approximate'));
+    // The em dash itself can never reach the file: it is replaced with "-".
+    expect(latin1.decode(bytes), isNot(contains('\u2014')));
+  });
+
+  test('captureReportPdfFileName sanitizes the scan name', () {
+    expect(
+      captureReportPdfFileName('Review test scan'),
+      'structura-report-Review_test_scan.pdf',
+    );
+    expect(
+      captureReportPdfFileName('room/2: “east”'),
+      'structura-report-room_2_east.pdf',
+    );
+    expect(
+      captureReportPdfFileName('///'),
+      'structura-report-scan.pdf',
+    );
+  });
+}
+
+/// Every literal string in the (uncompressed) PDF, in draw order.
+/// package:pdf draws one word per text operator, so the result reads like a
+/// word list of the document. Used only by these tests.
+List<String> pdfWords(Uint8List bytes) {
+  final text = latin1.decode(bytes);
+  final literal = RegExp(r'\(((?:\\.|[^()\\])*)\)');
+  return [
+    for (final m in literal.allMatches(text)) _unescapePdfString(m.group(1)!),
+  ];
+}
+
+String _unescapePdfString(String raw) => raw.replaceAllMapped(
+      RegExp(r'\\([nrtbf()\\]|\d{1,3})'),
+      (m) {
+        final e = m.group(1)!;
+        if (e.length == 1) {
+          return const {
+            'n': '\n',
+            'r': '\r',
+            't': '\t',
+            'b': '\b',
+            'f': '\f',
+          }[e] ?? e;
+        }
+        return String.fromCharCode(int.parse(e, radix: 8));
+      },
+    );

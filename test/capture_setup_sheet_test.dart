@@ -5,9 +5,9 @@ import 'package:structura/capture/capture_preset.dart';
 import 'package:structura/model/scan.dart';
 import 'package:structura/ui/capture_setup_sheet.dart';
 
-/// The pre-capture setup sheet: the Room/Object choice and the record switch
-/// must reach `Start Scan` as a real [CapturePreset]; the capability line is
-/// honest; and the layout survives a narrow screen with large text.
+/// The pre-capture setup sheet: the Room/Object/Outdoor choice and the record
+/// switch must reach `Start Scan` as a real [CapturePreset]; the capability
+/// line is honest; and the layout survives a narrow screen with large text.
 ///
 /// The capability query and geotag toggle are injected (the sheet takes both
 /// as constructor handlers, like `RecordingsPanel`), so no platform channel
@@ -247,6 +247,126 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(host.result, const CapturePreset(mode: CaptureMode.room));
+  });
+
+  testWidgets('a third Outdoor segment exists and pops an Outdoor preset',
+      (tester) async {
+    final host = await pumpSheet(
+      tester,
+      querySupport: () async => support(CaptureQuality.depthFromMotion),
+    );
+
+    expect(find.text('Outdoor'), findsOneWidget);
+
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    // The caveat + geotag tip rows push Start Scan below the sheet's fold —
+    // scroll it into view before tapping (same discipline as the 360 dp
+    // layout tests).
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start Scan'));
+    await tester.pumpAndSettle();
+
+    expect(host.result, const CapturePreset(mode: CaptureMode.outdoor));
+    expect(host.result?.label, 'Outdoor');
+  });
+
+  testWidgets('the honest outdoor caveat appears only for Outdoor',
+      (tester) async {
+    await pumpSheet(
+      tester,
+      querySupport: () async => support(CaptureQuality.depthFromMotion),
+    );
+
+    expect(find.text(captureOutdoorCaveat), findsNothing);
+
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    expect(find.text(captureOutdoorCaveat), findsOneWidget);
+
+    // Back to the indoor modes: the caveat goes away — their ranges match
+    // what the hardware delivers, so there is nothing to disclaim.
+    await tester.tap(find.text('Room'));
+    await tester.pumpAndSettle();
+    expect(find.text(captureOutdoorCaveat), findsNothing);
+
+    await tester.tap(find.text('Object'));
+    await tester.pumpAndSettle();
+    expect(find.text(captureOutdoorCaveat), findsNothing);
+  });
+
+  testWidgets(
+      'the geotag tip appears only for Outdoor while geotagging is off, '
+      'and the existing switch clears it', (tester) async {
+    await pumpSheet(
+      tester,
+      querySupport: () async => support(CaptureQuality.depthFromMotion),
+      toggleGeotag: () async => GeotagToggleResult.enabled,
+    );
+
+    expect(find.text(captureOutdoorGeotagHint), findsNothing);
+
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    expect(find.text(captureOutdoorGeotagHint), findsOneWidget);
+    // The SAME geotag switch sits beside the tip — no second control.
+    expect(find.text('Geotagging off'), findsOneWidget);
+
+    // Turning geotagging on (the one shared toggle) retires the tip.
+    await tester.tap(find.text('Geotagging off'));
+    await tester.pumpAndSettle();
+    expect(find.text('Geotagging on'), findsOneWidget);
+    expect(find.text(captureOutdoorGeotagHint), findsNothing);
+  });
+
+  testWidgets('the outdoor details row shows the real settings',
+      (tester) async {
+    await pumpSheet(
+      tester,
+      querySupport: () async => support(CaptureQuality.depthFromMotion),
+    );
+
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Outdoor settings'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(
+        'Roads, buildings, bridges, pits, sheet-pile walls · '
+        '50 mm voxels · up to 12 m',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+      'Outdoor with caveat, geotag tip and details lays out at '
+      '360 dp / 1.6× text scale', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final host = await pumpSheet(
+      tester,
+      querySupport: () async => support(CaptureQuality.depthFromMotion),
+      textScale: 1.6,
+    );
+
+    // The tallest Outdoor state: caveat + geotag tip visible AND the details
+    // row expanded. The chips wrap instead of clipping; nothing overflows.
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Outdoor settings'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start Scan'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(host.result, const CapturePreset(mode: CaptureMode.outdoor));
   });
 }
 

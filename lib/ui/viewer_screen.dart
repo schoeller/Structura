@@ -16,8 +16,21 @@ import 'theme.dart';
 /// a triangle budget, and export/share/save. The 3D viewport itself is a GL
 /// widget (mesh_view.dart); this screen is the surrounding controls.
 class ViewerScreen extends StatefulWidget {
-  const ViewerScreen({super.key, required this.scan});
+  const ViewerScreen({
+    super.key,
+    required this.scan,
+    this.ar,
+    this.export,
+  });
   final Scan scan;
+
+  /// Injectable AR service — widget tests stub availability this way instead
+  /// of mocking platform channels. Null → the real service.
+  final ArService? ar;
+
+  /// Injectable export service — tests point temp-file writes at a temp dir via
+  /// the path-provider mock; injecting here is the alternative seam.
+  final ExportService? export;
 
   @override
   State<ViewerScreen> createState() => _ViewerScreenState();
@@ -25,19 +38,40 @@ class ViewerScreen extends StatefulWidget {
 
 class _ViewerScreenState extends State<ViewerScreen> {
   late final Scan _scan = widget.scan;
-  final _export = ExportService();
-  final _ar = ArService();
+  late final ExportService _export = widget.export ?? ExportService();
+  late final ArService _ar = widget.ar ?? ArService(_export);
   bool _busy = false;
   bool _measure = false;
+
+  /// "View in AR" availability, checked when the viewer opens and re-checked
+  /// whenever processing changes the mesh. Null until the first check lands —
+  /// the button stays disabled until then (never enabled on a guess: it must
+  /// not let the user tap into a guaranteed failure).
+  ArAvailability? _arAvailability;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshArAvailability();
+  }
+
+  void _refreshArAvailability() {
+    _ar.checkAvailability(_scan).then((a) {
+      if (mounted) setState(() => _arAvailability = a);
+    }).catchError((Object _) {
+      if (mounted) {
+        setState(() => _arAvailability = ArAvailability.platformUnsupported);
+      }
+    });
+  }
 
   /// Distance of the last completed measurement (metres) — the anchor for
   /// reference-distance scale calibration (§6.3).
   double? _lastMeasure;
   // Cloud-only scans (Android before meshing lands) render in points mode;
   // solid/wire/heatmap need triangles, so they start disabled.
-  late ShadeMode _mode = _scan.mesh.isEmpty
-      ? ShadeMode.points
-      : ShadeMode.solid;
+  late ShadeMode _mode =
+      _scan.mesh.isEmpty ? ShadeMode.points : ShadeMode.solid;
 
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
@@ -181,7 +215,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
         actions: [
           IconButton(
             onPressed: () => setState(() => _measure = !_measure),
-            tooltip: _measure ? 'Exit measure mode' : 'Measure (tap two points)',
+            tooltip:
+                _measure ? 'Exit measure mode' : 'Measure (tap two points)',
             color: _measure ? Theme.of(context).colorScheme.primary : null,
             icon: const Icon(Icons.square_foot),
           ),
@@ -254,18 +289,21 @@ class _ViewerScreenState extends State<ViewerScreen> {
                 // Size comes from the cloud — an empty mesh would read zeros.
                 if (_scan.mesh.isEmpty) ...[
                   _Stat(
-                      label: 'Points',
-                      value: _fmt(_scan.pointCloud?.count ?? 0),),
+                    label: 'Points',
+                    value: _fmt(_scan.pointCloud?.count ?? 0),
+                  ),
                   _Stat(
-                      label: 'Size',
-                      value:
-                          '${_cloudDims.x.toStringAsFixed(2)}×${_cloudDims.y.toStringAsFixed(2)}×${_cloudDims.z.toStringAsFixed(2)} m',),
+                    label: 'Size',
+                    value:
+                        '${_cloudDims.x.toStringAsFixed(2)}×${_cloudDims.y.toStringAsFixed(2)}×${_cloudDims.z.toStringAsFixed(2)} m',
+                  ),
                 ] else ...[
                   _Stat(label: 'Triangles', value: _fmt(m.triangleCount)),
                   _Stat(
-                      label: 'Size',
-                      value:
-                          '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m',),
+                    label: 'Size',
+                    value:
+                        '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m',
+                  ),
                   if (_scan.planes.isNotEmpty)
                     _Stat(label: 'Planes', value: '${_scan.planes.length}'),
                 ],
@@ -279,18 +317,24 @@ class _ViewerScreenState extends State<ViewerScreen> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: Insets.m),
               child: Theme(
-                data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                data: Theme.of(context)
+                    .copyWith(dividerColor: Colors.transparent),
                 child: ExpansionTile(
                   tilePadding: EdgeInsets.zero,
-                  title: Text('Structural planes (${_scan.planes.length})',
-                      style: const TextStyle(
-                          fontSize: 14, fontWeight: FontWeight.w600,),),
+                  title: Text(
+                    'Structural planes (${_scan.planes.length})',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   subtitle: Text(
-                      'ARCore-tracked surfaces — the civil-engineering layer',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        fontSize: 12,
-                      ),),
+                    'ARCore-tracked surfaces — the civil-engineering layer',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 12,
+                    ),
+                  ),
                   children: [
                     for (final p in _scan.planes)
                       ListTile(
@@ -303,14 +347,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
                           color: Theme.of(context).colorScheme.primary,
                         ),
                         title: Text(
-                            '${p.surfaceKind} — ${p.extentX.toStringAsFixed(2)}×${p.extentZ.toStringAsFixed(2)} m',),
+                          '${p.surfaceKind} — ${p.extentX.toStringAsFixed(2)}×${p.extentZ.toStringAsFixed(2)} m',
+                        ),
                         subtitle: Text(
-                            'at y=${p.cy.toStringAsFixed(2)} m · ${p.polygonVertices}-pt outline',
-                            style: TextStyle(
-                              color:
-                                  Theme.of(context).colorScheme.onSurfaceVariant,
-                              fontSize: 11,
-                            ),),
+                          'at y=${p.cy.toStringAsFixed(2)} m · ${p.polygonVertices}-pt outline',
+                          style: TextStyle(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                            fontSize: 11,
+                          ),
+                        ),
                       ),
                   ],
                 ),
@@ -343,8 +389,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     ),
                     const SizedBox(width: Insets.s),
                     Expanded(
-                      child: Text(_drift.summary,
-                          style: const TextStyle(fontSize: 12, height: 1.3),),
+                      child: Text(
+                        _drift.summary,
+                        style: const TextStyle(fontSize: 12, height: 1.3),
+                      ),
                     ),
                     const SizedBox(width: Insets.s),
                     TextButton(
@@ -357,21 +405,30 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           if (_drift.doubled) const SizedBox(height: Insets.m),
           // View in AR — place/walk the scan at real scale (iOS AR Quick Look).
-          // Needs a triangulated mesh: disabled (honestly) for cloud-only scans.
+          // Needs a triangulated mesh AND a device that can actually present
+          // AR: [ArService.checkAvailability] decides (mesh / ARCore on
+          // Android / AR Quick Look on iOS), and an unavailable AR greys the
+          // button out with the honest reason instead of failing on tap.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
             child: Tooltip(
-              message: _scan.mesh.isEmpty
-                  ? 'AR preview needs a triangulated mesh — meshing is queued'
-                  : 'Open in AR at real scale',
+              message: switch (_arAvailability) {
+                null => 'Checking AR availability…',
+                ArAvailability.supported => 'Open in AR at real scale',
+                final a => a.reason,
+              },
               child: SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
-                  onPressed: (_busy || _scan.mesh.isEmpty) ? null : _viewInAR,
+                  onPressed: (_busy || !(_arAvailability?.supported ?? false))
+                      ? null
+                      : _viewInAR,
                   icon: const Icon(Icons.view_in_ar),
-                  label: Text(_scan.mesh.isEmpty
-                      ? 'View in AR — needs mesh (queued)'
-                      : 'View in AR — real scale',),
+                  label: Text(
+                    'View in AR — '
+                    '${_arAvailability?.shortReason ?? 'real scale'}',
+                    maxLines: 2,
+                  ),
                 ),
               ),
             ),
@@ -390,7 +447,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
                         ? 'Needs a mesh — points are already voxel-reduced'
                         : 'Weld, de-speckle, decimate',
                     child: OutlinedButton.icon(
-                      onPressed: (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
+                      onPressed:
+                          (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
                       icon: const Icon(Icons.auto_fix_high),
                       label: const Text('Optimize'),
                     ),
@@ -427,6 +485,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _drift = DeDrift.analyze(cleaned);
       _busy = false;
     });
+    _refreshArAvailability(); // mesh changed → AR availability may flip on
     _toast('Optimized to ${_fmt(cleaned.triangleCount)} triangles');
   }
 
@@ -444,7 +503,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _drift = DeDrift.analyze(merged);
       _busy = false;
     });
-    _toast('Merged duplicates: ${_fmt(before)} → ${_fmt(merged.vertexCount)} vertices');
+    _refreshArAvailability(); // mesh changed → AR availability may flip on
+    _toast(
+      'Merged duplicates: ${_fmt(before)} → ${_fmt(merged.vertexCount)} vertices',
+    );
   }
 
   /// Place/walk the scan at real scale via AR Quick Look. Honest failure messages
@@ -472,81 +534,93 @@ class _ViewerScreenState extends State<ViewerScreen> {
     showModalBottomSheet<void>(
       context: context,
       // Theme surface, so the sheet stays readable in both themes.
-      backgroundColor:
-          theme.bottomSheetTheme.modalBackgroundColor ??
+      backgroundColor: theme.bottomSheetTheme.modalBackgroundColor ??
           theme.colorScheme.surface,
+      // Nine rows now (7 formats + Photos, on a meshed scan) — let the sheet
+      // grow past the default 9/16 cap and scroll instead of overflowing.
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) {
         final sheetTheme = Theme.of(ctx);
         return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(height: Insets.s),
-              const Text('Export to…',
-                  style: TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w600,),),
-              if (cloudOnly) ...[
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
                 const SizedBox(height: Insets.s),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-                  child: Text(
-                    'Points-only scan — mesh formats (STL/GLB/glTF/USDZ) need '
-                    'triangulation, which is queued. PLY opens in MeshLab / '
-                    'CloudCompare; OBJ exports vertices without faces.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: sheetTheme.colorScheme.onSurfaceVariant,
-                      fontSize: 12,
+                const Text(
+                  'Export to…',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (cloudOnly) ...[
+                  const SizedBox(height: Insets.s),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+                    child: Text(
+                      'Points-only scan — mesh formats (STL/GLB/glTF/USDZ) need '
+                      'triangulation, which is queued. PLY opens in MeshLab / '
+                      'CloudCompare; OBJ exports vertices without faces.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: sheetTheme.colorScheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
-                ),
-              ],
-              const SizedBox(height: Insets.s),
-              for (final f in ExportService.offered)
+                ],
+                const SizedBox(height: Insets.s),
+                for (final f in ExportService.offered)
+                  _exportOption(f, sheetTheme, ctx),
+                const Divider(height: 1),
                 ListTile(
-                  enabled: !cloudOnly || !ExportService.formatNeedsMesh(f),
-                  leading: Icon(
-                    Icons.description_outlined,
-                    color: cloudOnly && ExportService.formatNeedsMesh(f)
-                        ? sheetTheme.colorScheme.onSurface
-                              .withValues(alpha: 0.38)
-                        : null,
-                  ),
-                  title: Text(f.label,
-                      style: TextStyle(
-                          color: cloudOnly && ExportService.formatNeedsMesh(f)
-                              ? sheetTheme.colorScheme.onSurface
-                                    .withValues(alpha: 0.38)
-                              : null,),),
-                  subtitle: cloudOnly && ExportService.formatNeedsMesh(f)
-                      ? const Text('needs mesh', style: TextStyle(fontSize: 11))
-                      : null,
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: (cloudOnly && ExportService.formatNeedsMesh(f))
-                      ? null
-                      : () {
-                          Navigator.pop(ctx);
-                          _doExport(f);
-                        },
+                  leading: const Icon(Icons.photo_library_outlined),
+                  title: const Text('Save render to Photos'),
+                  subtitle: const Text('Saves a snapshot of the 3D view'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _saveToPhotos();
+                  },
                 ),
-              const Divider(height: 1),
-              ListTile(
-                leading: const Icon(Icons.photo_library_outlined),
-                title: const Text('Save render to Photos'),
-                subtitle: const Text('Saves a snapshot of the 3D view'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _saveToPhotos();
-                },
-              ),
-              const SizedBox(height: Insets.s),
-            ],
+                const SizedBox(height: Insets.s),
+              ],
+            ),
           ),
         );
       },
+    );
+  }
+
+  /// One row of the export sheet: greyed out — with the honest reason as its
+  /// subtitle — when this scan can't produce the format ([ExportService
+  /// .disabledReason]), tappable otherwise.
+  Widget _exportOption(ExportFormat f, ThemeData theme, BuildContext sheetCtx) {
+    final reason = ExportService.disabledReason(_scan, f);
+    final disabled = reason != null;
+    final greyed = theme.colorScheme.onSurface.withValues(alpha: 0.38);
+    return ListTile(
+      enabled: !disabled,
+      leading: Icon(
+        Icons.description_outlined,
+        color: disabled ? greyed : null,
+      ),
+      title: Text(
+        f.label,
+        style: TextStyle(color: disabled ? greyed : null),
+      ),
+      subtitle:
+          disabled ? Text(reason, style: const TextStyle(fontSize: 11)) : null,
+      trailing: const Icon(Icons.chevron_right),
+      onTap: disabled
+          ? null
+          : () {
+              Navigator.pop(sheetCtx);
+              _doExport(f);
+            },
     );
   }
 
@@ -576,8 +650,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   static String _fmt(int n) =>
@@ -595,15 +668,18 @@ class _Stat extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                fontSize: 12,
-              ),),
+          Text(
+            label,
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontSize: 12,
+            ),
+          ),
           const SizedBox(height: 2),
-          Text(value,
-              style:
-                  const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),),
+          Text(
+            value,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
         ],
       ),
     );
@@ -681,7 +757,10 @@ class _CalibrationBar extends StatelessWidget {
     return Card(
       color: const Color(0xCC14171F),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: Insets.m, vertical: Insets.s),
+        padding: const EdgeInsets.symmetric(
+          horizontal: Insets.m,
+          vertical: Insets.s,
+        ),
         child: Row(
           children: [
             const Icon(Icons.straighten, color: Color(0xFFFFB454), size: 20),
