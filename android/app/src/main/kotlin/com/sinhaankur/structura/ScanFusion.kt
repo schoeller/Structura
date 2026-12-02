@@ -320,6 +320,7 @@ class ScanFusion(
         return "{\"settings\":${settings.toJson()}," +
             "\"counters\":{$countersJson}," +
             "\"depthStats\":${d.toJson()}," +
+            "\"integrationStats\":${grid.integrationStats.toJson()}," +
             "\"voxels\":${grid.voxels.size}," +
             "\"voxelCapReached\":${grid.capReached}," +
             "\"voxelBounds\":$boundsJson," +
