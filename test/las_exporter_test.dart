@@ -1,0 +1,223 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:structura/export/las_exporter.dart';
+import 'package:structura/model/scan.dart';
+
+Scan _scan({
+  PointCloud? cloud,
+  MeshData? mesh,
+  ScanGeo? geo,
+  String id = 'scan-42',
+}) =>
+    Scan(
+      id: id,
+      createdAt: DateTime.utc(2026, 1, 15, 10, 30),
+      quality: CaptureQuality.lidar,
+      mesh: mesh ?? MeshData(positions: Float32List(0), indices: Uint32List(0)),
+      pointCloud: cloud,
+      geo: geo,
+    );
+
+ScanGeo _geo() => ScanGeo(
+      latitude: 48.8584,
+      longitude: 2.2945,
+      altitude: 33.0,
+      horizontalAccuracy: 4.0,
+      headingDegrees: 90,
+      worldYawOffsetDegrees: 90,
+      capturedAt: DateTime.utc(2026, 1, 15, 10, 30),
+    );
+
+/// Three mm-exact points (float32-exact coordinates, primary colours).
+PointCloud _cloud() => PointCloud(
+      positions: Float32List.fromList([
+        10.125, -2.5, 30.0625, //
+        10.5, -2.25, 30.25, //
+        10.375, -2.375, 30.125,
+      ]),
+      colors: Uint8List.fromList([
+        255, 0, 0, 255, //
+        0, 255, 0, 255, //
+        0, 0, 255, 255,
+      ]),
+      confidence: Float32List.fromList([0.5, 1.0, 0.0]),
+    );
+
+void main() {
+  group('LAS 1.4 header', () {
+    final bytes = encodeLasPointCloud(_scan(cloud: _cloud()));
+    final bd = ByteData.sublistView(bytes);
+
+    test('signature, version, identifiers and creation date', () {
+      expect(ascii.decode(bytes.sublist(0, 4)), 'LASF');
+      expect(bd.getUint8(24), 1);
+      expect(bd.getUint8(25), 4, reason: 'LAS 1.4');
+      expect(
+        ascii.decode(bytes.sublist(26, 35)),
+        'Structura',
+        reason: 'system identifier',
+      );
+      expect(
+        ascii.decode(bytes.sublist(58, 67)),
+        'Structura',
+        reason: 'generating software',
+      );
+      expect(bd.getUint16(90, Endian.little), 15, reason: 'day of year');
+      expect(bd.getUint16(92, Endian.little), 2026, reason: 'creation year');
+      expect(bd.getUint16(94, Endian.little), 375, reason: 'header size');
+    });
+
+    test('project GUID is derived deterministically from scan.id', () {
+      final again = encodeLasPointCloud(_scan(cloud: _cloud()));
+      expect(
+        bytes.sublist(8, 24),
+        again.sublist(8, 24),
+        reason: 'same scan id → same GUID bytes',
+      );
+      final other = encodeLasPointCloud(_scan(cloud: _cloud(), id: 'scan-43'));
+      expect(bytes.sublist(8, 24), isNot(other.sublist(8, 24)));
+    });
+
+    test('point format 6, record length 34, counts, scale and offset', () {
+      expect(bd.getUint8(104), 6, reason: 'point data record format');
+      expect(bd.getUint16(105, Endian.little), 34, reason: 'record length');
+      expect(bd.getUint64(247, Endian.little), 3, reason: 'point count');
+      expect(bd.getUint32(107, Endian.little), 3, reason: 'legacy point count');
+      expect(bd.getUint64(255, Endian.little), 3, reason: 'all on return 1');
+      expect(bd.getFloat64(131, Endian.little), 0.001, reason: 'mm scale');
+      expect(
+        bd.getFloat64(155, Endian.little),
+        10.125,
+        reason: 'offset = per-axis minimum',
+      );
+    });
+  });
+
+  group('LAS 1.4 point records', () {
+    final bytes = encodeLasPointCloud(_scan(cloud: _cloud()));
+    final bd = ByteData.sublistView(bytes);
+
+    test('total length == offset to point data + count * 34', () {
+      final off = bd.getUint32(96, Endian.little);
+      expect(off, 375, reason: 'no VLRs on an untagged scan');
+      expect(bytes.length, off + 3 * 34);
+    });
+
+    test('XYZ decode back within 1 mm of the source points', () {
+      final off = bd.getUint32(96, Endian.little);
+      final s = bd.getFloat64(131, Endian.little);
+      final ox = bd.getFloat64(155, Endian.little);
+      final oy = bd.getFloat64(163, Endian.little);
+      final oz = bd.getFloat64(171, Endian.little);
+      final src = _cloud();
+      for (var i = 0; i < 3; i++) {
+        final o = off + i * 34;
+        final x = bd.getInt32(o, Endian.little) * s + ox;
+        final y = bd.getInt32(o + 4, Endian.little) * s + oy;
+        final z = bd.getInt32(o + 8, Endian.little) * s + oz;
+        expect((x - src.positions[i * 3]).abs(), lessThan(0.001));
+        expect((y - src.positions[i * 3 + 1]).abs(), lessThan(0.001));
+        expect((z - src.positions[i * 3 + 2]).abs(), lessThan(0.001));
+      }
+    });
+
+    test('RGB round trips through the 16-bit fields', () {
+      final off = bd.getUint32(96, Endian.little);
+      final src = _cloud();
+      for (var i = 0; i < 3; i++) {
+        final o = off + i * 34 + 26;
+        expect(
+          (bd.getUint16(o, Endian.little) / 257).round(),
+          src.colors[i * 4],
+          reason: 'red',
+        );
+        expect(
+          (bd.getUint16(o + 2, Endian.little) / 257).round(),
+          src.colors[i * 4 + 1],
+          reason: 'green',
+        );
+        expect(
+          (bd.getUint16(o + 4, Endian.little) / 257).round(),
+          src.colors[i * 4 + 2],
+          reason: 'blue',
+        );
+      }
+    });
+
+    test('intensity carries sensor confidence; return 1 of 1, unclassified',
+        () {
+      final off = bd.getUint32(96, Endian.little);
+      expect(bd.getUint16(off + 12, Endian.little), (0.5 * 65535).round());
+      expect(bd.getUint8(off + 14), 0x09, reason: 'return 1 of 1');
+      expect(bd.getUint8(off + 16), 1, reason: 'unclassified');
+      expect(bd.getUint16(off + 32, Endian.little), 0, reason: 'no NIR sensor');
+    });
+
+    test('no point cloud → mesh vertices, missing colours → white', () {
+      final mesh = MeshData(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0]),
+        indices: Uint32List(0),
+      );
+      final bytes = encodeLasPointCloud(_scan(mesh: mesh));
+      final bd = ByteData.sublistView(bytes);
+      expect(bd.getUint64(247, Endian.little), 2, reason: 'mesh vertex count');
+      final off = bd.getUint32(96, Endian.little);
+      expect(bytes.length, off + 2 * 34);
+      for (var i = 0; i < 2; i++) {
+        final o = off + i * 34 + 26;
+        expect(bd.getUint16(o, Endian.little), 65535, reason: 'white');
+        expect(bd.getUint16(o + 2, Endian.little), 65535, reason: 'white');
+        expect(bd.getUint16(o + 4, Endian.little), 65535, reason: 'white');
+      }
+    });
+
+    test('an empty scan is still a valid zero-point LAS file', () {
+      final bytes = encodeLasPointCloud(_scan());
+      final bd = ByteData.sublistView(bytes);
+      expect(bd.getUint64(247, Endian.little), 0);
+      expect(bytes.length, 375);
+      expect(bd.getUint8(104), 6);
+      expect(bd.getUint16(105, Endian.little), 34);
+    });
+  });
+
+  group('LAS 1.4 VLRs', () {
+    test('geotagged scan carries the OGC WKT CRS VLR (EPSG:4979)', () {
+      final bytes = encodeLasPointCloud(_scan(cloud: _cloud(), geo: _geo()));
+      final bd = ByteData.sublistView(bytes);
+      expect(
+        bd.getUint32(100, Endian.little),
+        1,
+        reason: 'exactly the CRS VLR',
+      );
+      expect(ascii.decode(bytes.sublist(377, 392)), 'LASF_Projection');
+      expect(bd.getUint16(393, Endian.little), 2112);
+      final len = bd.getUint16(395, Endian.little);
+      final payload = ascii.decode(bytes.sublist(429, 429 + len));
+      expect(payload, startsWith('GEOGCS['));
+      expect(payload, contains('"EPSG","4979"'));
+      final off = bd.getUint32(96, Endian.little);
+      expect(off, 375 + 54 + len, reason: 'offset to point data skips the VLR');
+      expect(bytes.length, off + 3 * 34);
+    });
+
+    test('untagged scan has no CRS VLR and stays in the local frame', () {
+      final bytes = encodeLasPointCloud(_scan(cloud: _cloud()));
+      final bd = ByteData.sublistView(bytes);
+      expect(bd.getUint32(100, Endian.little), 0, reason: 'no VLRs');
+      final off = bd.getUint32(96, Endian.little);
+      expect(off, 375, reason: 'point data starts right after the header');
+      // first record's X: (10.125 − 10.125) / 0.001 = 0
+      expect(bd.getInt32(off, Endian.little), 0);
+    });
+  });
+
+  test('encoding is deterministic (no Random, no wall clock)', () {
+    expect(
+      encodeLasPointCloud(_scan(cloud: _cloud(), geo: _geo())),
+      encodeLasPointCloud(_scan(cloud: _cloud(), geo: _geo())),
+    );
+  });
+}

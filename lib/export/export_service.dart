@@ -10,6 +10,9 @@ import 'package:share_plus/share_plus.dart';
 import '../model/scan.dart';
 import 'exporters.dart';
 import 'gltf_exporter.dart';
+import 'ifc_exporter.dart';
+import 'e57_exporter.dart';
+import 'las_exporter.dart';
 
 /// Turns a [Scan] into a file in the chosen format, then hands it to the system
 /// share sheet or saves it to the photo library. This is where "shareable to
@@ -28,10 +31,23 @@ class ExportService {
     if (format == ExportFormat.usdz) {
       // native round-trip: hand the mesh over, get back a USDZ file path
       final blob = _packMeshForNative(scan.mesh);
-      final result = await _usdz.invokeMethod<String>('exportUsdz', {
-        'mesh': blob,
-        'name': safe,
-      });
+      final String? result;
+      try {
+        result = await _usdz.invokeMethod<String>('exportUsdz', {
+          'mesh': blob,
+          'name': safe,
+        });
+      } on MissingPluginException {
+        // No native USDZ converter on this platform/build (e.g. a test host or
+        // an Android build without the bundled converter). A typed, honest
+        // failure the UI can toast — never silently-wrong bytes.
+        throw const ExportException(
+          'USDZ export needs the native converter, which this build '
+          'doesn’t include.',
+        );
+      } on PlatformException catch (e) {
+        throw ExportException(e.message ?? 'USDZ export failed.');
+      }
       return result ?? path;
     }
 
@@ -53,11 +69,42 @@ class ExportService {
       format == ExportFormat.gltf ||
       format == ExportFormat.usdz;
 
+  /// The honest reason this format is disabled for [scan] (shown as the option's
+  /// subtitle + why the row is grey), or null when the option is tappable.
+  static String? disabledReason(Scan scan, ExportFormat format) {
+    switch (format) {
+      case ExportFormat.stl:
+      case ExportFormat.glb:
+      case ExportFormat.gltf:
+      case ExportFormat.usdz:
+        return scan.mesh.isEmpty ? 'needs mesh' : null;
+      case ExportFormat.ply:
+        // Meshed scans export the mesh; cloud-only scans the cloud. Neither
+        // → there is literally no geometry to write.
+        final noCloud = scan.pointCloud == null || scan.pointCloud!.isEmpty;
+        return (scan.mesh.isEmpty && noCloud) ? 'no geometry in this scan' : null;
+      case ExportFormat.obj:
+        return null; // falls back to cloud vertices, or an (honest) empty file
+      case ExportFormat.dxf:
+      case ExportFormat.ifc:
+        // Both are plane deliverables; IFC also wants a meshed scan for
+        // context but planes alone are a valid IFC deliverable.
+        return scan.planes.isEmpty ? 'No planes in this scan' : null;
+      case ExportFormat.e57:
+      case ExportFormat.las:
+        // LAS is points-only by definition. A meshed scan without a stored
+        // cloud still has vertex geometry, but LAS wants the dense cloud —
+        // only offer it when the cloud exists.
+        final hasCloud = scan.pointCloud != null && !scan.pointCloud!.isEmpty;
+        return hasCloud ? null : 'No points in this scan';
+    }
+  }
+
   /// Export + open the system share sheet (send to any app / AirDrop / Files).
   Future<void> shareToTools(Scan scan, ExportFormat format) async {
     final path = await writeToFile(scan, format);
     await Share.shareXFiles(
-      [XFile(path)],
+      [XFile(path, mimeType: format.mimeType)],
       subject: '${scan.name} — Structura export (${format.label})',
     );
   }
@@ -82,13 +129,18 @@ class ExportService {
   /// The formats the export sheet offers. `.gltf` is intentionally absent —
   /// the encoder emits a self-contained GLB and a `.gltf` extension would be
   /// rejected by strict parsers; GLB covers the same tooling. USDZ needs the
-  /// native iOS channel (Android ships without it).
+  /// native iOS channel (Android ships without it), so it stays an AR-only
+  /// product ([ArService]), not a sheet option. Per-option availability gates
+  /// live in [disabledReason] — the sheet greys those rows out honestly.
   static List<ExportFormat> get offered => const [
         ExportFormat.glb,
         ExportFormat.obj,
         ExportFormat.ply,
         ExportFormat.stl,
         ExportFormat.dxf,
+        ExportFormat.las,
+        ExportFormat.e57,
+        ExportFormat.ifc,
       ];
 
   // ── encoding dispatch ──────────────────────────────────────────────────────
@@ -127,6 +179,18 @@ class ExportService {
         // Structural planes as 3DFACE rectangles — the CAD-ready deliverable
         // of the recognition layer.
         return MeshExporters.encodeDxfPlanes(scan.planes);
+      case ExportFormat.las:
+        // LAS 1.4 point cloud — the surveying/GIS deliverable (CloudCompare,
+        // QGIS, LAStools). Points come from the scan's cloud.
+        return encodeLasPointCloud(scan);
+      case ExportFormat.e57:
+        // ASTM E57 point cloud — the exchange format for Cyclone 3DR,
+        // CloudCompare and ReCap (the open route into Leica's tools).
+        return encodeE57PointCloud(scan);
+      case ExportFormat.ifc:
+        // IFC4x3 structural planes — the BIM deliverable (Revit/BlenderBIM/
+        // Solibri read IFC via STEP).
+        return encodeIfcPlanes(scan);
     }
   }
 

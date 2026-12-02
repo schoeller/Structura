@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:structura/model/capture_report.dart';
 import 'package:structura/model/scan.dart';
 import 'package:structura/storage/scan_store.dart';
 import 'package:structura/ui/review_screen.dart';
@@ -498,6 +499,93 @@ void main() {
     expect(find.text('Could not export: cannot write'), findsOneWidget);
     expect(find.byType(ReviewScreen), findsOneWidget);
     expect(find.byTooltip('Export review bundle'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PDF export: the action exists next to (not instead of) the review '
+      'bundle export', (tester) async {
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    expect(find.byTooltip('Export PDF report'), findsOneWidget);
+    expect(find.byTooltip('Export review bundle'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PDF export: tapping the action builds a PDF and hands a .pdf file '
+      'to the save channel, then reports the Saved snackbar', (tester) async {
+    final calls = <MethodCall>[];
+    const channel = MethodChannel('structura/review_bundle');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'exportReviewBundle') {
+        calls.add(call);
+        return const {'folderName': 'Downloads', 'fileName': 'report.pdf'};
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (calls.isEmpty && waited < 120) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+
+    // One hand-off to the native saver: a .pdf under the sanitized scan name.
+    expect(calls, hasLength(1));
+    final args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args['suggestedName'], 'structura-report-Review_test_scan.pdf');
+    final bytes = args['bytes'] as Uint8List;
+    expect(String.fromCharCodes(bytes.take(5)), '%PDF-');
+
+    expect(find.text('Saved report.pdf to Downloads'), findsOneWidget);
+    // The screen stays; the busy spinner is gone and both actions are back.
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(find.byTooltip('Export PDF report'), findsOneWidget);
+    expect(find.byTooltip('Export review bundle'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PDF export: a build failure reports "Could not export PDF" and '
+      'does not navigate', (tester) async {
+    final host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    // Swap in a failing builder — no native code involved in the failure.
+    final state = tester.state(find.byType(ReviewScreen));
+    (state as dynamic).pdfBuilder =
+        (CaptureReport report, {
+          Uint8List? previewPng,
+          String? scanName,
+          DateTime? createdAt,
+        }) =>
+            throw StateError('boom');
+
+    await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (find.textContaining('Could not export PDF').evaluate().isEmpty &&
+          waited < 120) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Could not export PDF'), findsOneWidget);
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(host.result, isNull);
+    expect(find.byTooltip('Export PDF report'), findsOneWidget);
   });
 }
 

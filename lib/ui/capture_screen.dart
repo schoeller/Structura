@@ -1584,9 +1584,15 @@ class _BottomHud extends StatelessWidget {
       children: [
         // Primary metric: actual vertex count + elapsed time. Never a
         // coverage percentage — that estimate is not shown anywhere.
+        // Wrap, not Row: at 1.6× text scale on a 360 dp screen the two
+        // numbers cannot share one line — the wrap drops the clock to a
+        // centred second line instead of clipping it off-screen.
         if (phase != CapturePhase.error)
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: Insets.s,
+            runSpacing: Insets.xs,
             children: [
               // Compass: observed sectors relative to where the phone points
               // now (forward = up). Shows only once something is observed.
@@ -1606,7 +1612,6 @@ class _BottomHud extends StatelessWidget {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(width: Insets.s),
               Text(
                 formatCaptureElapsed(Duration(seconds: elapsedSeconds)),
                 key: const ValueKey('capture_elapsed'),
@@ -1642,8 +1647,15 @@ class _BottomHud extends StatelessWidget {
         else if (phase == CapturePhase.error)
           _ErrorPanel(detail: errorDetail, onRetry: onRetry, onClose: onClose)
         else
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          // Wrap, not Row: on a 360 dp screen at 1.6× text scale Pause and
+          // Finish cannot share one line, and a centred Row clips. When they
+          // fit (every normal case) the wrap is pixel-identical; when they
+          // don't, Finish drops to a centred second line instead of
+          // overflowing off-screen.
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: Insets.m,
+            runSpacing: Insets.s,
             children: [
               // Exactly one pause/resume control, labelled by phase.
               if (phase == CapturePhase.paused)
@@ -1658,7 +1670,6 @@ class _BottomHud extends StatelessWidget {
                   icon: Icons.pause,
                   onPressed: phase == CapturePhase.recording ? onPause : null,
                 ),
-              const SizedBox(width: Insets.m),
               _HudButton(
                 label: 'Finish',
                 icon: Icons.check,
@@ -1757,12 +1768,18 @@ class _StatusChip extends StatelessWidget {
         children: [
           Icon(icon, color: color, size: 16),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
+          // Flexible, not bare: on a 360 dp screen at 1.6× text scale the
+          // label alone exceeds the chip's room, and a min-size Row renders
+          // text at intrinsic width — a clipped, overflowing chip. The label
+          // wraps instead; the chip stays readable at any scale.
+          Flexible(
+            child: Text(
+              label,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -1846,7 +1863,7 @@ class _DetailsPanel extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _detailLine('Mode', mode == CaptureMode.object ? 'Object' : 'Room'),
+            _detailLine('Mode', captureModeLabel(mode)),
             if (record) _detailLine('Frames', 'recording for diagnostics'),
             if (appliedConfig != null)
               _detailLine('Config', appliedConfig!, color: _hudBlue),
@@ -2147,71 +2164,100 @@ class _ModeChooser extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      color: _hudPanel,
-      child: Padding(
-        padding: const EdgeInsets.all(Insets.l),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              'What are you scanning?',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: Insets.m),
-            SegmentedButton<CaptureMode>(
-              segments: const [
-                ButtonSegment(
-                  value: CaptureMode.room,
-                  label: Text('Room'),
-                  icon: Icon(Icons.meeting_room_outlined),
+    return ConstrainedBox(
+      // Tall content (big text, small screens) scrolls instead of clipping:
+      // three options plus the record switch can outgrow the screen at 1.6×
+      // text scale, and a clipping Column would throw a RenderFlex overflow.
+      // The same discipline the capture setup sheet uses.
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * 0.7,
+      ),
+      child: SingleChildScrollView(
+        child: Card(
+          color: _hudPanel,
+          child: Padding(
+            padding: const EdgeInsets.all(Insets.l),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'What are you scanning?',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-                ButtonSegment(
-                  value: CaptureMode.object,
-                  label: Text('Object'),
-                  icon: Icon(Icons.category_outlined),
+                const SizedBox(height: Insets.m),
+                // Wrap of choice chips, not a three-segment SegmentedButton:
+                // three segments cannot share one row on a narrow screen at
+                // large text scales, and SegmentedButton clips instead of
+                // wrapping. Chips flow onto a second line; one stays selected.
+                Wrap(
+                  spacing: Insets.s,
+                  runSpacing: Insets.xs,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    for (final m in CaptureMode.values)
+                      ChoiceChip(
+                        label: Text(captureModeLabel(m)),
+                        selected: mode == m,
+                        onSelected: (_) => onMode(m),
+                        avatar: Icon(
+                          switch (m) {
+                            CaptureMode.room => Icons.meeting_room_outlined,
+                            CaptureMode.object => Icons.category_outlined,
+                            CaptureMode.outdoor => Icons.foundation_outlined,
+                          },
+                          size: 18,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: Insets.xs),
+                Text(
+                  switch (mode) {
+                    CaptureMode.room =>
+                      'Walls, floors, corners · 30 mm voxels · up to 12 m. '
+                          'Walk the space slowly.',
+                    CaptureMode.object =>
+                      'Small objects · 5 mm voxels · up to 2.5 m. '
+                          'Circle the object at ~0.5 m.',
+                    CaptureMode.outdoor =>
+                      'Roads, buildings, bridges, pits, sheet-pile walls · '
+                          '50 mm voxels · up to 12 m. Depth from motion is '
+                          'range-limited, so distant surfaces are approximate.',
+                  },
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white60, fontSize: 12),
+                ),
+                const SizedBox(height: Insets.s),
+                SwitchListTile(
+                  value: record,
+                  onChanged: onRecord,
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Record frames for diagnostics',
+                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    'Opt-in. Saves the exact frames the fusion integrates, so a '
+                    'bad scan can be replayed and analyzed offline.',
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                ),
+                const SizedBox(height: Insets.m),
+                FilledButton.icon(
+                  onPressed: onStart,
+                  icon: const Icon(Icons.view_in_ar_outlined),
+                  label: const Text('Start scanning'),
                 ),
               ],
-              selected: {mode},
-              onSelectionChanged: (s) => onMode(s.first),
             ),
-            const SizedBox(height: Insets.xs),
-            Text(
-              mode == CaptureMode.room
-                  ? 'Walls, floors, corners · 30 mm voxels · up to 12 m. Walk the space slowly.'
-                  : 'Small objects · 5 mm voxels · up to 2.5 m. Circle the object at ~0.5 m.',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white60, fontSize: 12),
-            ),
-            const SizedBox(height: Insets.s),
-            SwitchListTile(
-              value: record,
-              onChanged: onRecord,
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              title: const Text(
-                'Record frames for diagnostics',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-              subtitle: const Text(
-                'Opt-in. Saves the exact frames the fusion integrates, so a '
-                'bad scan can be replayed and analyzed offline.',
-                style: TextStyle(color: Colors.white38, fontSize: 11),
-              ),
-            ),
-            const SizedBox(height: Insets.m),
-            FilledButton.icon(
-              onPressed: onStart,
-              icon: const Icon(Icons.view_in_ar_outlined),
-              label: const Text('Start scanning'),
-            ),
-          ],
+          ),
         ),
       ),
     );

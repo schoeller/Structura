@@ -90,3 +90,36 @@ LLM = a nicety on top.**
 7. Optional tinyLLM naming/description (Foundation Models), opt-in.
 ```
 ```
+
+## 7. Feature parity status (iOS capture plugin vs Android)
+
+Status as of this branch (`feat/observations`). **Honesty rule: every iOS cell
+below says "implemented, not compiled"** — there is no macOS/Xcode toolchain in
+this workspace, so nothing here has been through a Swift compiler or run on a
+device. Each row needs Xcode/device validation before it can be called done.
+
+| Feature | Android | iOS | Needs Xcode/device validation |
+|---|---|---|---|
+| Keep screen on during capture | Activity `FLAG_KEEP_SCREEN_ON` | `UIApplication.shared.isIdleTimerDisabled = true` at start; restored in `tearDownSession` (finish + cancel); stays on through checkpoint | Implemented, not compiled — verify timer restores on every exit path |
+| Start presets (mode/voxel/depth) | `CaptureSettings.forMode` (room/object/outdoor → voxel + depth window) | `start(arguments:)`: mode → applied depth window (object 0.15–2.5 m, room 0.2–8 m, outdoor 0.5–8 m) + keyframe cadence; voxel size echoed but NOT applied (ARKit scene-reconstruction resolution is OS-fixed; `voxelApplied:false` in diagnostics) | Implemented, not compiled — verify depth window on device |
+| `startInfo`/`appliedConfig` HUD event | Yes (actually-applied values) | Yes (actually-applied values, honest "not applied" notes) | Implemented, not compiled |
+| Checkpoint (result without teardown) | Yes — grid/session/recording stay alive | Yes — `buildResult()` reused, session + mesh/plane anchors + keyframes kept; idle timer stays on | Implemented, not compiled — verify continuation accumulates into the same scan |
+| `resume()` gate ("Continue scanning") | `CheckpointLiveness` + GL acks: true only for a live, running checkpoint session | `checkpointLive && sessionRunning && !lifecyclePaused && session != nil`; unpause still raised for a user-paused session | Implemented, not compiled — verify after background/interrupt |
+| Finish/cancel typed failures | `no-frames`, `finish-in-progress`, … | `no-frames` FlutterError when no session (build is synchronous on the platform thread, so single-flight is inherent); `cancel` closes without a result | Implemented, not compiled |
+| Session stats in diagnostics | `sessionStats {durationMs, trackingMs, trackingLostTransitions, depthMs, freshDepthFrames}` (FusionCore `SessionStats`) | `SessionStats.swift` — same keys/order; depthMs arms after first LiDAR depth frame; freshDepthFrames = tracked frames with LiDAR depth | Implemented, not compiled — verify values are sane on device |
+| Finish `diagnostics` JSON | settings/counters/depthStats/voxels/… + sessionStats | JSON string with `settings` (mode, voxelMeters requested+`voxelApplied:false`, min/maxDepthMeters, depthSource), `counters` {acquired, integrated} (only counters iOS actually measures — no fabricated Android counters), `sessionStats` | Implemented, not compiled |
+| `planes` JSON | ARCore planes (type/centre/normal/extent/polygon) | ARPlaneAnchors → same key shape (`type` from alignment+normal sign, centre, normal from anchor −Y axis, `planeExtent` → extentX/extentZ, boundary polygon in world coords); omitted when no planes tracked | Implemented, not compiled — verify ARKit plane-anchor Y-axis-is-normal assumption on device |
+| Live spatial coverage event keys | `sectorCoverage` (8), `floorCoverage`, `ceilingCoverage`, `cameraYawDeg` every progress event (SpatialCoverageMath over voxel band, every 36th integrated frame) | Ported maths (`SpatialCoverage.swift`: bearing `atan2(dx,−dz)`, median-origin, median-relative sector scores, ±30° floor/ceiling bands, 0.2 m dead zone) over ≤20 000 accumulated mesh-vertex samples, every 36th frame; yaw from camera −Z each throttled event | Implemented, not compiled — verify performance + bearings on device |
+| Legacy `coverage` key | Fusion coverage value | Unchanged budget-style value (anchor-count/40), Dart still reads it | Implemented, not compiled |
+| Review bundle `appInfo` | appName/appVersion/appBuild/manufacturer/model/androidRelease/androidSdk/arcoreVersion/supportedDepthApi | appName/appVersion/appBuild/deviceManufacturer="Apple"/deviceModel (uname machine)/`androidRelease`="iOS <ver>" (so the manifest never shows an empty row)/osVersion/iosVersion/arcoreVersion="ARKit <ver>"/supportedDepthApi ("lidar" via `supportsSceneReconstruction(.mesh)`, else "unknown") | Implemented, not compiled |
+| Review bundle `exportReviewBundle` | SAF folder pick → write zip → {folderName, fileName} / null / `exportFailed` | Temp-stage zip under suggestedName → `UIDocumentPickerViewController(forExporting:asCopy:)` (iOS 14+) → delegate resolves {folderName, fileName} / nil on cancel / `exportFailed` | Implemented, not compiled — verify picker UX + security-scoped URL naming on device |
+| Frame recording (STR1) + replay | Yes | NOT ported (separate task); `record` echoed as not applied, `recordingPath` never sent | Out of scope here |
+| `structura/export` USDZ channel | NOT implemented (no native handler on either platform — grep-verified) | NOT implemented | Report only: Dart `ExportService` degrades to a typed `ExportException` on `MissingPluginException`; Model I/O port is future work |
+
+Validation checklist for the first Xcode session: compile all four Swift files
+(`StructuraCapturePlugin.swift`, `SessionStats.swift`, `SpatialCoverage.swift`,
+`ReviewBundlePlugin.swift` + `AppDelegate.swift` registration), then on a
+LiDAR device: checkpoint → continue → finish round-trip, resume-gate truth
+after pause/background, planes/polygon output, coverage keys in the event
+stream, and a review-bundle export through the Files picker.
+

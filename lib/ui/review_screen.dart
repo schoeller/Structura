@@ -1,7 +1,10 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../export/report_pdf.dart';
 import '../model/capture_report.dart';
 import '../model/scan.dart';
+import '../review/review_bundle.dart';
 import '../storage/scan_store.dart';
 import 'mesh_view.dart';
 import 'review_bundle_sheet.dart';
@@ -61,6 +64,15 @@ class _ReviewScreenState extends State<ReviewScreen>
   /// the native folder picker — the toolbar icon swaps to a spinner so the
   /// screen never looks frozen.
   bool _exporting = false;
+
+  /// True while the PDF report export is rendering + building + saving — the
+  /// toolbar swaps to the same spinner, so two exports never run confused.
+  bool _exportingPdf = false;
+
+  /// The PDF builder used by [_exportPdfReport]. Assignable so tests can
+  /// simulate a build failure without native code.
+  @visibleForTesting
+  CaptureReportPdfBuilder pdfBuilder = buildCaptureReportPdf;
 
   @override
   void dispose() {
@@ -145,6 +157,62 @@ class _ReviewScreenState extends State<ReviewScreen>
         },
       );
 
+  /// "Export PDF report" action: render the mesh preview (best-effort — a
+  /// render failure costs the image, not the report), build the PDF from the
+  /// SAME [CaptureReport] the Report tab shows, hand it to the native folder
+  /// picker like the review bundle, and report the outcome in a snackbar.
+  /// Every step is guarded: an error never leaves the screen stuck, and
+  /// nothing touches the context after an await without a [mounted] check.
+  Future<void> _exportPdfReport() async {
+    if (_exportingPdf) return;
+    setState(() => _exportingPdf = true);
+    try {
+      // Best-effort preview: off-screen render of the same mesh the 3D tab
+      // shows. Bounded so a wedged renderer cannot hold the spinner forever;
+      // any failure just means the PDF ships without the image.
+      final hasGeometry = !widget.scan.mesh.isEmpty ||
+          (widget.scan.pointCloud?.isEmpty == false);
+      Uint8List? previewPng;
+      if (hasGeometry) {
+        try {
+          previewPng = await renderScanToPng(widget.scan)
+              .timeout(const Duration(seconds: 5));
+        } catch (_) {
+          previewPng = null;
+        }
+      }
+
+      final bytes = await pdfBuilder(
+        _report,
+        previewPng: previewPng,
+        scanName: widget.scan.name,
+        createdAt: widget.scan.createdAt,
+      );
+      if (!mounted) return;
+
+      final suggestedName = captureReportPdfFileName(widget.scan.name);
+      final result = await ReviewBundleExporter.export(
+        bytes: bytes,
+        suggestedName: suggestedName,
+      );
+      if (!mounted) return;
+
+      final message = result == null
+          ? 'Export cancelled'
+          : 'Saved ${result['fileName'] ?? suggestedName} '
+              'to ${result['folderName'] ?? 'the chosen folder'}';
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not export PDF: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _exportingPdf = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope<Object?>(
@@ -163,7 +231,7 @@ class _ReviewScreenState extends State<ReviewScreen>
         appBar: AppBar(
           title: const Text('Review scan'),
           actions: [
-            if (_exporting)
+            if (_exporting || _exportingPdf)
               const Padding(
                 padding: EdgeInsets.all(16),
                 child: SizedBox(
@@ -172,7 +240,16 @@ class _ReviewScreenState extends State<ReviewScreen>
                   child: CircularProgressIndicator(strokeWidth: 2.5),
                 ),
               )
-            else
+            else ...[
+              Semantics(
+                button: true,
+                label: 'Export PDF report',
+                child: IconButton(
+                  onPressed: _exportPdfReport,
+                  tooltip: 'Export PDF report',
+                  icon: const Icon(Icons.picture_as_pdf),
+                ),
+              ),
               Semantics(
                 button: true,
                 label: 'Export review bundle',
@@ -182,6 +259,7 @@ class _ReviewScreenState extends State<ReviewScreen>
                   icon: const Icon(Icons.ios_share),
                 ),
               ),
+            ],
           ],
           bottom: TabBar(
             controller: _tabs,

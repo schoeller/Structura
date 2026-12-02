@@ -7,7 +7,7 @@ import 'package:vector_math/vector_math_64.dart' as vm;
 /// The formats Structura can write. USDZ is produced natively (Apple's tooling)
 /// and lives in the platform plugin; the rest are pure-Dart encoders here so both
 /// platforms export identically.
-enum ExportFormat { obj, gltf, glb, ply, stl, usdz, dxf }
+enum ExportFormat { obj, gltf, glb, ply, stl, usdz, dxf, las, ifc, e57 }
 
 extension ExportFormatMeta on ExportFormat {
   String get ext => switch (this) {
@@ -18,6 +18,24 @@ extension ExportFormatMeta on ExportFormat {
         ExportFormat.stl => 'stl',
         ExportFormat.usdz => 'usdz',
         ExportFormat.dxf => 'dxf',
+        ExportFormat.las => 'las',
+        ExportFormat.ifc => 'ifc',
+        ExportFormat.e57 => 'e57',
+      };
+
+  /// IANA-registered or de-facto MIME type, handed to the share sheet so other
+  /// apps open the file with the right importer.
+  String get mimeType => switch (this) {
+        ExportFormat.obj => 'model/obj',
+        ExportFormat.gltf => 'model/gltf+json',
+        ExportFormat.glb => 'model/gltf-binary',
+        ExportFormat.ply => 'application/octet-stream',
+        ExportFormat.stl => 'model/stl',
+        ExportFormat.usdz => 'model/vnd.usdz+zip',
+        ExportFormat.dxf => 'image/vnd.dxf',
+        ExportFormat.las => 'application/octet-stream',
+        ExportFormat.ifc => 'application/x-step',
+        ExportFormat.e57 => 'application/octet-stream',
       };
 
   String get label => switch (this) {
@@ -28,6 +46,9 @@ extension ExportFormatMeta on ExportFormat {
         ExportFormat.stl => 'STL (3D printing)',
         ExportFormat.usdz => 'USDZ (Apple / AR)',
         ExportFormat.dxf => 'DXF (CAD planes)',
+        ExportFormat.las => 'LAS point cloud (.las)',
+        ExportFormat.ifc => 'IFC 4x3 planes (.ifc)',
+        ExportFormat.e57 => 'E57 point cloud (.e57)',
       };
 
   /// Whether this exporter runs in Dart (vs. requiring the native plugin, USDZ).

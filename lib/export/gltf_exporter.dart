@@ -110,10 +110,10 @@ class GltfExporter {
       'asset': {'version': '2.0', 'generator': 'Structura'},
       'scene': 0,
       'scenes': [
-        {'nodes': [0]}
+        {'nodes': [0]},
       ],
       'nodes': [
-        {'mesh': 0, 'name': name}
+        {'mesh': 0, 'name': name},
       ],
       'meshes': [
         {
@@ -142,7 +142,7 @@ class GltfExporter {
       'accessors': accessors,
       'bufferViews': views,
       'buffers': [
-        {'byteLength': bin.lengthInBytes}
+        {'byteLength': bin.lengthInBytes},
       ],
     };
     return (json: json, bin: bin);

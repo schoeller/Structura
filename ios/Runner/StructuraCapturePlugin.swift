@@ -1,6 +1,7 @@
 import Foundation
 import Flutter
 import ARKit
+import UIKit
 
 /// iOS capture bridge — ARKit LiDAR Scene Reconstruction.
 ///
@@ -25,6 +26,51 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private var session: ARSession?
   private var meshAnchors: [UUID: ARMeshAnchor] = [:]
   private var frameCount = 0
+
+  /// Mirror of the ARSession's real running state: true from start/run until
+  /// pause/interruption/teardown. Honest gate behind the Dart `resume()`
+  /// probe (Android mirrors the same thing with its GL-thread acks).
+  private var sessionRunning = false
+
+  /// The host app was backgrounded (didEnterBackground seen, foreground not
+  /// yet). ARKit interrupts the session by itself; `resume()` must answer
+  /// false while this is set so "Continue scanning" never pretends a
+  /// lifecycle-suspended session is live.
+  private var lifecyclePaused = false
+
+  /// A checkpoint was accepted and its session is still continuable: set by
+  /// `checkpoint`, cleared by finish/cancel (and by a fresh start). The other
+  /// half of the honest `resume()` answer.
+  private var checkpointLive = false
+
+  /// Session-quality accumulator (durationMs/trackingMs/trackingLostTransitions/
+  /// depthMs/freshDepthFrames — Android SessionStats parity). Serialized into
+  /// the finish/checkpoint `diagnostics` JSON. See SessionStats.swift.
+  private var sessionStats = SessionStats()
+
+  // ── what `start` ACTUALLY applied (echoed to the HUD via startInfo) ───────
+  /// The explicit capture scope. iOS honours the mode through its depth
+  /// window and keyframe cadence; ARKit's scene-reconstruction resolution is
+  /// fixed by the OS, so a requested voxel size is echoed but NOT applied.
+  private var appliedMode = "room"
+  private var appliedMinDepth: Float = 0.2
+  private var appliedMaxDepth: Float = 8.0
+  private var requestedVoxel: Double?
+
+  /// Structural plane anchors (ARKit's wall/floor/ceiling primitives) — the
+  /// source for the finish/checkpoint `planes` JSON (Android
+  /// collectPlanesJson parity). Needs `planeDetection` on the config.
+  private var planeAnchors: [UUID: ARPlaneAnchor] = [:]
+
+  // ── spatial coverage (Android SpatialCoverage parity) ────────────────────
+  /// Accumulated world-space surface sample (interleaved xyz), capped at
+  /// SpatialCoverageMath.maxSurfaceSamples points; recomputed every ~36th
+  /// contributing frame and shipped in the throttled events.
+  private var coveragePoints: [Float] = []
+  private var framesSinceCoverage = 0
+  private var lastSpatial: SpatialCoverageResult?
+  private var coverageMaxFloats: Int { SpatialCoverageMath.maxSurfaceSamples * 3 }
+  private let coverageFrameInterval = 36
 
   /// Typed state strings that ride beside "status" in the capture event stream —
   /// the same vocabulary Android's `CaptureState` object sends. The Dart HUD
@@ -59,7 +105,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private var keyframes: [ColorSampler] = []
   private var lastKeyframePosition: SIMD3<Float>?
   private let maxKeyframes = 24
-  private let keyframeSpacingMeters: Float = 0.35
+  /// Set per mode in start(): room 0.35 m, object 0.2 m (finer detail),
+  /// outdoor 0.5 m (bigger strides).
+  private var keyframeSpacingMeters: Float = 0.35
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let instance = StructuraCapturePlugin()
@@ -69,6 +117,33 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let events = FlutterEventChannel(name: "structura/capture/events",
                                      binaryMessenger: registrar.messenger())
     events.setStreamHandler(instance)
+    instance.observeLifecycle()
+  }
+
+  /// Track the app lifecycle so the `resume()` gate stays honest while the
+  /// app is backgrounded (ARKit interrupts the session there; the observer
+  /// just mirrors that in `lifecyclePaused`/`sessionRunning`). The instance
+  /// is retained by the registrar for the app's lifetime; the observers are
+  /// removed in deinit for tidiness.
+  private func observeLifecycle() {
+    let nc = NotificationCenter.default
+    lifecycleObservers.append(nc.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.lifecyclePaused = true
+      self?.sessionRunning = false
+    })
+    lifecycleObservers.append(nc.addObserver(
+      forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.lifecyclePaused = false
+    })
+  }
+
+  private var lifecycleObservers: [NSObjectProtocol] = []
+
+  deinit {
+    for o in lifecycleObservers { NotificationCenter.default.removeObserver(o) }
   }
 
   // MARK: - MethodChannel
@@ -78,29 +153,65 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     case "querySupport":
       result(querySupport())
     case "start":
-      start()
+      start(arguments: call.arguments as? [String: Any])
       result(nil)
     case "pause":
+      sessionRunning = false
+      sessionStats.onPause()
       session?.pause()
       emitStatus("Session paused — geometry kept. Resume to continue.",
                  state: CaptureState.paused)
       result(nil)
     case "resume":
-      // Dart treats this reply as "is there a live checkpoint session to
-      // continue?" — iOS has none (`checkpoint` isn't implemented here, so a
-      // Finish always closed the session) — the answer is always false. The
-      // run() below still raises the ordinary unpause request for the
-      // pre-checkpoint pause/resume flow.
-      if let cfg = makeConfig() { session?.run(cfg) }
-      // ARKit needs a moment to re-localise after run(); the next didUpdate
-      // frame re-announces the real tracking state.
-      emitStatus("Resuming tracking…", state: CaptureState.starting)
-      result(false)
+      // Two jobs, honestly separated (Android parity): still resumes a
+      // PAUSED session (the ordinary pause/resume lifecycle), and answers the
+      // Dart "Continue scanning" gate — true ONLY when a live checkpoint
+      // session exists AND the ARSession is actually running right now. A
+      // finished/cancelled/lifecycle-suspended capture answers false.
+      let live = session != nil && checkpointLive && sessionRunning && !lifecyclePaused
+      if !live && session != nil && !sessionRunning && !lifecyclePaused {
+        if let cfg = makeConfig() { session?.run(cfg) }
+        sessionRunning = true
+        sessionStats.onResume(nowNanos: SessionStats.nowNanos())
+        // ARKit needs a moment to re-localise after run(); the next didUpdate
+        // frame re-announces the real tracking state.
+        emitStatus("Resuming tracking…", state: CaptureState.starting)
+      }
+      result(live)
     case "finish":
-      result(finish())
+      // Full finalize: build the result, then tear the session down. With no
+      // live session (already finished/cancelled/never started) fail typed
+      // instead of extracting a ghost result — Dart maps 'no-frames' to
+      // CaptureFailureCode.captureEmpty (Android parity).
+      guard session != nil else {
+        result(FlutterError(code: "no-frames",
+                            message: "No open ARKit session — the capture is over; start a new scan.",
+                            details: nil))
+        return
+      }
+      let payload = buildResult()
+      tearDownSession()
+      result(payload)
+    case "checkpoint":
+      // Same RESULT keys as finish — but the ARSession, the accumulated
+      // geometry/anchors and the keep-screen-on flag all stay alive so
+      // scanning continues; a later finish (or cancel) closes everything.
+      guard session != nil else {
+        result(FlutterError(code: "no-frames",
+                            message: "No open ARKit session — the capture is over; start a new scan.",
+                            details: nil))
+        return
+      }
+      let payload = buildResult()
+      checkpointLive = true
+      result(payload)
     case "cancel":
-      session?.pause(); session = nil; meshAnchors.removeAll(); lastFrame = nil
-      keyframes.removeAll(); lastKeyframePosition = nil
+      // Close WITHOUT a result: discard everything.
+      tearDownSession()
+      sessionStats.reset()
+      coveragePoints.removeAll()
+      framesSinceCoverage = 0
+      lastSpatial = nil
       result(nil)
     default:
       result(FlutterMethodNotImplemented)
@@ -134,23 +245,114 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       return nil
     }
     cfg.environmentTexturing = .automatic
+    // Plane detection: ARPlaneAnchors are the honest iOS structural primitive
+    // (centre/extent/boundary/classification) behind the finish/checkpoint
+    // `planes` JSON.
+    cfg.planeDetection = [.horizontal, .vertical]
     if type(of: cfg).supportsFrameSemantics(.sceneDepth) {
       cfg.frameSemantics.insert(.sceneDepth) // per-pixel depth for the point cloud
     }
     return cfg
   }
 
-  private func start() {
+  /// Start a capture session with the caller's requested settings. iOS honours
+  /// what it honestly can — the mode through the depth window + keyframe
+  /// cadence — and reports exactly what it applied via the `startInfo` event:
+  /// ARKit's scene-reconstruction resolution is fixed by the OS, so a
+  /// requested `voxelSize` is echoed but NOT applied (voxelApplied=false in
+  /// the diagnostics settings), and no depth-range beyond LiDAR's honest
+  /// reach (~8 m window here) is ever claimed.
+  private func start(arguments args: [String: Any]?) {
     guard let cfg = makeConfig() else { return }
+
+    // ── requested mode → applied presets (mirror Android forMode presets) ──
+    switch args?["mode"] as? String {
+    case "object": appliedMode = "object"
+    case "outdoor": appliedMode = "outdoor"
+    default: appliedMode = "room"
+    }
+    let presetMin: Float = appliedMode == "object" ? 0.15
+        : (appliedMode == "outdoor" ? 0.5 : 0.2)
+    let presetMax: Float = appliedMode == "object" ? 2.5 : 8.0
+    appliedMinDepth = (args?["minDepth"] as? Double).map { Float($0) } ?? presetMin
+    appliedMaxDepth = (args?["maxDepth"] as? Double).map { Float($0) } ?? presetMax
+    // Clamp into LiDAR's honest window — the APPLIED values are what the
+    // startInfo event and diagnostics settings report.
+    appliedMinDepth = min(max(appliedMinDepth, 0.05), 8.0)
+    appliedMaxDepth = min(max(appliedMaxDepth, appliedMinDepth + 0.1), 8.0)
+    keyframeSpacingMeters = appliedMode == "object" ? 0.2
+        : (appliedMode == "outdoor" ? 0.5 : 0.35)
+    requestedVoxel = args?["voxelSize"] as? Double
+    // Frame recording is a separate port (Android-only today); the requested
+    // values are echoed honestly as NOT applied.
+    let recordRequested = args?["record"] as? Bool ?? false
+    let recordDir = args?["recordDir"] as? String
+
+    // ── fresh session state ────────────────────────────────────────────────
     let session = ARSession()
     session.delegate = self
     session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors])
     self.session = session
-    self.frameCount = 0
-    self.meshAnchors.removeAll()
-    self.keyframes.removeAll()
-    self.lastKeyframePosition = nil
-    self.lastState = nil
+    frameCount = 0
+    meshAnchors.removeAll()
+    planeAnchors.removeAll()
+    keyframes.removeAll()
+    lastKeyframePosition = nil
+    lastFrame = nil
+    lastState = nil
+    sessionStats.reset()
+    coveragePoints.removeAll()
+    framesSinceCoverage = 0
+    lastSpatial = nil
+    checkpointLive = false
+    sessionRunning = true
+
+    // Keep the screen on while a capture is live (Android does this via the
+    // activity's FLAG_KEEP_SCREEN_ON). Restored on EVERY close path:
+    // tearDownSession (finish + cancel).
+    UIApplication.shared.isIdleTimerDisabled = true
+
+    emitStartInfo(recordRequested: recordRequested, recordDir: recordDir)
+  }
+
+  /// The values ACTUALLY applied at start — surfaced once, right after start,
+  /// so the HUD shows the truth about the session configuration instead of
+  /// trusting the request (Android parity: the `startInfo` + `appliedConfig`
+  /// event right after start).
+  private func emitStartInfo(recordRequested: Bool, recordDir: String?) {
+    var info: [String: Any] = [
+      "mode": appliedMode,
+      "minDepth": Double(appliedMinDepth),
+      "maxDepth": Double(appliedMaxDepth),
+      // Frame recording is not implemented on iOS yet — the honest applied
+      // value is false; the request travels beside it for visibility.
+      "record": false,
+      "recordRequested": recordRequested,
+      "recordDir": recordDir ?? "",
+      "settingsJson": settingsJson(),
+    ]
+    if let v = requestedVoxel { info["voxelSize"] = v } // requested, NOT applied
+    var event = metricsEvent()
+    event["startInfo"] = info
+    event["appliedConfig"] =
+        "Capture config: \(appliedMode) · "
+        + String(format: "min %.2f m · max %.2f m (LiDAR window)", appliedMinDepth, appliedMaxDepth)
+        + " · ARKit scene-reconstruction mesh (resolution fixed by iOS)"
+        + (requestedVoxel.map { String(format: " · requested voxel %.0f mm (not applied)", $0 * 1000) } ?? "")
+        + (recordRequested ? " · recording requested (not available on iOS yet)" : "")
+    eventSink?(event)
+  }
+
+  /// The applied capture settings as a JSON object — the same key names
+  /// Android's CaptureSettings.toJson uses for the shared concepts
+  /// (mode/voxelMeters/minDepthMeters/maxDepthMeters).
+  private func settingsJson() -> String {
+    var s = "{\"mode\":\"\(appliedMode)\""
+    if let v = requestedVoxel { s += ",\"voxelMeters\":\(v),\"voxelApplied\":false" }
+    s += ",\"minDepthMeters\":\(appliedMinDepth)"
+    s += ",\"maxDepthMeters\":\(appliedMaxDepth)"
+    s += ",\"depthSource\":\"arkitSceneReconstruction\"}"
+    return s
   }
 
   // MARK: - ARSessionDelegate
@@ -158,10 +360,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     frameCount += 1
 
+    // ── session stats (Android SessionStats.onFrame parity) ─────────────────
+    // depthSeen here means "this frame carried LiDAR depth" — the iOS stand-in
+    // for Android's fresh-depth signal: such a frame (while tracked) is the
+    // geometry contribution the point cloud + mesh anchors feed on.
+    let tracking = frame.camera.trackingState == .normal
+    let depthSeen = (frame.sceneDepth ?? frame.smoothedSceneDepth) != nil
+    sessionStats.onFrame(tracking: tracking, geometrySeen: depthSeen,
+                         nowNanos: SessionStats.nowNanos())
+    if tracking && depthSeen { sessionStats.onFreshFrame() }
+
     // Keyframe ring: whenever the camera has travelled far enough since the last
     // keyframe, snapshot a ColorSampler for this pose. Sampled by DISTANCE (not
     // time) so a slow, thorough scan and a quick one both get even coverage. This
     // is what lets finish() color the whole space, not just the final view.
+    // The spacing is mode-dependent (object scans stride finer).
     let camPos = SIMD3<Float>(frame.camera.transform.columns.3.x,
                               frame.camera.transform.columns.3.y,
                               frame.camera.transform.columns.3.z)
@@ -169,10 +382,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       captureKeyframe(frame: frame, at: camPos)
     }
 
+    // Spatial coverage: recompute every ~36th frame over the accumulated
+    // surface sample (Android paces the same maths every 36th integrated
+    // frame). Bounded work: the sample is strided and capped.
+    updateSpatialCoverageIfNeeded(frame: frame)
+
     // throttle events ~6×/sec
     if frameCount % 10 != 0 { return }
     self.lastFrame = frame
     var event = metricsEvent()
+    appendSpatialCoverage(to: &event, frame: frame)
     // Typed HUD state, ONLY while a capture is live (`self.session` is the
     // plugin's active flag — the `session` parameter shadows the property) and
     // ONLY when it changed since the last announcement.
@@ -185,6 +404,60 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       }
     }
     eventSink?(event)
+  }
+
+  // MARK: - Spatial coverage
+
+  /// Every ~36th frame, stride-sample up to a few hundred mesh-anchor vertices
+  /// (world space) into the capped coverage buffer, then recompute the sector/
+  /// floor/ceiling scores. The camera yaw is NOT tied to this pass — it is
+  /// read from the live frame on every throttled event (see appendSpatialCoverage).
+  private func updateSpatialCoverageIfNeeded(frame: ARFrame) {
+    framesSinceCoverage += 1
+    guard framesSinceCoverage >= coverageFrameInterval else { return }
+    framesSinceCoverage = 0
+    guard !meshAnchors.isEmpty, coveragePoints.count < coverageMaxFloats else { return }
+
+    var samples: [Float] = []
+    var total = 0
+    for a in meshAnchors.values { total += a.geometry.vertices.count }
+    guard total > 0 else { return }
+    let stride = max(1, total / 400) // ≤ ~400 new points per pass
+    samples.reserveCapacity(min(400, coverageMaxFloats - coveragePoints.count) * 3)
+    for a in meshAnchors.values {
+      let vBuf = a.geometry.vertices
+      let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+      var i = 0
+      while i < vBuf.count {
+        let v = vPtr.advanced(by: i * vBuf.stride)
+          .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+        let world = a.transform * SIMD4<Float>(v.0, v.1, v.2, 1)
+        samples.append(world.x); samples.append(world.y); samples.append(world.z)
+        i += stride
+      }
+      if coveragePoints.count + samples.count >= coverageMaxFloats { break }
+    }
+    coveragePoints.append(contentsOf: samples)
+    if coveragePoints.count > coverageMaxFloats {
+      coveragePoints.removeFirst(coveragePoints.count - coverageMaxFloats)
+    }
+    if !coveragePoints.isEmpty {
+      lastSpatial = SpatialCoverageMath.compute(coveragePoints)
+    }
+  }
+
+  /// Attach the spatial-coverage keys to a throttled event (sector scores only
+  /// when a coverage pass has already run; yaw from the LIVE camera frame).
+  private func appendSpatialCoverage(to event: inout [String: Any], frame: ARFrame) {
+    if let s = lastSpatial {
+      event["sectorCoverage"] = s.sectors.map { Double($0) }
+      event["floorCoverage"] = Double(s.floor)
+      event["ceilingCoverage"] = Double(s.ceiling)
+    }
+    // Camera yaw: the camera's forward in world space (−Z of its transform —
+    // the same convention Android's SpatialCoverageMath.cameraForward uses).
+    let fwd = frame.camera.transform * SIMD4<Float>(0, 0, -1, 0)
+    event["cameraYawDeg"] = SpatialCoverageMath.cameraYawDeg(forwardX: fwd.x, forwardZ: fwd.z)
   }
 
   /// True when the camera has moved at least `keyframeSpacingMeters` from the last
@@ -205,20 +478,32 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
-    for a in anchors { if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m } }
+    for a in anchors {
+      if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m }
+      if let p = a as? ARPlaneAnchor { planeAnchors[p.identifier] = p }
+    }
   }
 
   func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-    for a in anchors { if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m } }
+    for a in anchors {
+      if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m }
+      if let p = a as? ARPlaneAnchor { planeAnchors[p.identifier] = p }
+    }
   }
 
   func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
-    for a in anchors { meshAnchors.removeValue(forKey: a.identifier) }
+    for a in anchors {
+      meshAnchors.removeValue(forKey: a.identifier)
+      planeAnchors.removeValue(forKey: a.identifier)
+    }
   }
 
   /// ARKit interrupted the session (app backgrounded, incoming call, …). No
-  /// frames arrive until it ends, so announce the outage now.
+  /// frames arrive until it ends, so announce the outage now — and mark the
+  /// session not-running: the honest `resume()` answer is false while ARKit
+  /// itself cannot deliver frames.
   func sessionWasInterrupted(_ session: ARSession) {
+    sessionRunning = false
     emitStatus("Tracking interrupted — resume when ready.",
                state: CaptureState.trackingLost)
   }
@@ -226,6 +511,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// ARKit resumed, but it needs a moment to re-localise: announce "starting"
   /// and let the next didUpdate frame restore the real state.
   func sessionInterruptionEnded(_ session: ARSession) {
+    sessionRunning = true
+    sessionStats.onResume(nowNanos: SessionStats.nowNanos())
     emitStatus("Resuming tracking…", state: CaptureState.starting)
   }
 
@@ -276,9 +563,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     eventSink?(event)
   }
 
-  // MARK: - Finalize → STM1 blob
+  // MARK: - Finalize → result map
 
-  private func finish() -> [String: Any] {
+  /// Build the finish/checkpoint RESULT — identical keys both ways:
+  ///   id, quality, gravityAligned, mesh, pointCloud?, planes?, diagnostics?
+  /// (recordingPath is never present on iOS — frame recording is not ported).
+  /// Used by `checkpoint` as-is (nothing is torn down) and by `finish` before
+  /// tearDownSession().
+  private func buildResult() -> [String: Any] {
     // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
     // view that saw it), not just the last frame — so the entire space is colored,
     // not only the final field of view. Falls back to lastFrame if no keyframes.
@@ -286,21 +578,112 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     if samplers.isEmpty, let f = lastFrame { samplers = [ColorSampler(frame: f, retainPixels: true)] }
     let meshBlob = fuseMeshToBlob(samplers: samplers)
     let cloudBlob = lastFrame.flatMap { fuseCloudToBlob(frame: $0) }
-    session?.pause()
-    let id = UUID().uuidString
-    session = nil
     var result: [String: Any] = [
-      "id": id,
+      "id": UUID().uuidString,
       "quality": "lidar",
       "gravityAligned": true, // ARKit world Y is gravity-aligned
       "mesh": FlutterStandardTypedData(bytes: meshBlob),
     ]
     if let cloudBlob { result["pointCloud"] = FlutterStandardTypedData(bytes: cloudBlob) }
+    if let planesJson = buildPlanesJson() { result["planes"] = planesJson }
+    result["diagnostics"] = buildDiagnosticsJson()
+    return result
+  }
+
+  /// Close everything: the ARSession, the accumulated geometry/anchors, the
+  /// keyframes — and restore the screen-idle behaviour (every exit path lands
+  /// here: finish AND cancel). `checkpoint` deliberately does NOT call this.
+  private func tearDownSession() {
+    session?.pause()
+    session = nil
     meshAnchors.removeAll()
+    planeAnchors.removeAll()
     lastFrame = nil
     keyframes.removeAll()
     lastKeyframePosition = nil
-    return result
+    checkpointLive = false
+    sessionRunning = false
+    lastState = nil
+    UIApplication.shared.isIdleTimerDisabled = false
+  }
+
+  // MARK: - Planes (ARPlaneAnchor → Android-collectPlanesJson shape)
+
+  /// All structural planes ARKit tracked, as a JSON array matching the Android
+  /// `collectPlanesJson` shape — the exact keys Dart's ScanPlaneInfo.fromJson
+  /// reads:
+  ///   type ("HORIZONTAL_UPWARD" | "HORIZONTAL_DOWNWARD" | "VERTICAL"),
+  ///   cx/cy/cz (world centre), nx/ny/nz (plane normal),
+  ///   extentX/extentZ (metric extents along the plane axes),
+  ///   polygonVertices, polygon (flat world xyz triplets, present when ≥3).
+  /// Classification honesty: type comes from ARKit's own alignment (+ normal
+  /// sign for up/down horizontal); ARKit's finer classification (wall/window/
+  /// door/…) has no Android counterpart and is not invented here.
+  /// Returns nil when no planes were tracked — Dart then sees no `planes` key.
+  private func buildPlanesJson() -> String? {
+    guard !planeAnchors.isEmpty else { return nil }
+    var arr: [[String: Any]] = []
+    for p in planeAnchors.values {
+      let t = p.transform
+      let c = t * SIMD4<Float>(p.center.x, p.center.y, p.center.z, 1)
+      // ARKit plane anchors are oriented with their local +Y as the plane
+      // normal (X/Z lie in the plane) — the same layout ARCore's planes use.
+      let n = t * SIMD4<Float>(0, 1, 0, 0)
+      let ny = n.y
+      let type: String
+      switch p.alignment {
+      case .vertical: type = "VERTICAL"
+      default: type = ny >= 0 ? "HORIZONTAL_UPWARD" : "HORIZONTAL_DOWNWARD"
+      }
+      var o: [String: Any] = [
+        "type": type,
+        "cx": Double(c.x), "cy": Double(c.y), "cz": Double(c.z),
+        "nx": Double(n.x), "ny": Double(ny), "nz": Double(n.z),
+        // planeExtent.width runs along the plane's local X, .height along Z.
+        "extentX": Double(p.planeExtent.width),
+        "extentZ": Double(p.planeExtent.height),
+      ]
+      // Real outline geometry: the boundary polygon, transformed to world.
+      let geo = p.geometry
+      let boundary = geo.boundaryVertexCount
+      o["polygonVertices"] = boundary
+      if boundary >= 3 {
+        let vBuf = geo.vertices
+        let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+        var poly: [Double] = []
+        poly.reserveCapacity(boundary * 3)
+        var i = 0
+        while i < boundary {
+          let v = vPtr.advanced(by: i * vBuf.stride)
+            .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+          let world = t * SIMD4<Float>(v.0, v.1, v.2, 1)
+          poly.append(Double(world.x)); poly.append(Double(world.y)); poly.append(Double(world.z))
+          i += 1
+        }
+        o["polygon"] = poly
+      }
+      arr.append(o)
+    }
+    guard JSONSerialization.isValidJSONObject(arr),
+          let data = try? JSONSerialization.data(withJSONObject: arr) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  // MARK: - Diagnostics (Android diagnosticsJson parity, honest subset)
+
+  /// A JSON STRING with the same top-level objects Android sends for the
+  /// concepts iOS actually measures — nothing fabricated:
+  ///   settings     — mode/voxel/min/max actually applied (voxelApplied=false:
+  ///                  ARKit's reconstruction resolution is OS-fixed);
+  ///   counters     — acquired = ARFrames seen this session,
+  ///                  integrated = frames that contributed geometry;
+  ///   sessionStats — durationMs/trackingMs/trackingLostTransitions/depthMs/
+  ///                  freshDepthFrames (Android SessionStats key names).
+  private func buildDiagnosticsJson() -> String {
+    return "{\"settings\":\(settingsJson())," +
+        "\"counters\":{\"acquired\":\(frameCount)," +
+        "\"integrated\":\(sessionStats.freshDepthFrames)}," +
+        "\"sessionStats\":\(sessionStats.toJson())}"
   }
 
   /// Concatenate every ARMeshAnchor's geometry (transformed to world space) into
@@ -450,7 +833,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       let cRow = confBase?.advanced(by: y * confRow).assumingMemoryBound(to: UInt8.self)
       for x in Swift.stride(from: 0, to: w, by: stride) {
         let z = dRow[x]
-        if !z.isFinite || z <= 0 || z > 8 { continue } // valid depth window (m)
+        // Valid depth window (m): the APPLIED mode range (start args clamped
+        // to LiDAR's honest reach in start()) — object scans stay close-range.
+        if !z.isFinite || z < appliedMinDepth || z > appliedMaxDepth { continue }
         // ARKit confidence: 0 low, 1 medium, 2 high. Keep medium+.
         let confRaw = cRow?[x] ?? 2
         if confRaw < 1 { continue }

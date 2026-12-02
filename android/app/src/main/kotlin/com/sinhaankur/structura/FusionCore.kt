@@ -292,6 +292,57 @@ class CaptureSettings(
         require(edgeWeight in 1e-3f..1f) { "edgeWeight must be in (0, 1]" }
     }
 
+    companion object {
+        /**
+         * The canonical mode-string → settings mapping — the single source of
+         * truth behind the plugin's `start` handling (which currently builds
+         * room/object inline; `outdoor` MUST route through here to be applied).
+         *
+         * Per-mode choices, and WHY:
+         * - room: the shipped defaults themselves (30 mm voxels, 0.2–12 m).
+         *   Values here are byte-identical to the legacy inline mapping.
+         * - object: close range (5 mm voxels, 0.15–2.5 m) — fine detail wins.
+         * - outdoor: large outdoor structures (roads, buildings, bridges,
+         *   pits, sheet-pile walls).
+         *   * voxel 50 mm — the coarsest setting: big surfaces, distant
+         *     views; also, the TSDF truncation band is derived as
+         *     2 × voxel (±100 mm here), which tolerates the noisier,
+         *     sparser depth that ARCore depth-from-motion returns at range
+         *     without any further tuning.
+         *   * minDepth 0.5 m — cuts near-ground clutter when standing in
+         *     front of a façade or pit edge, where the phone is metres from
+         *     the structure, not centimetres.
+         *   * maxDepth 12 m — DELIBERATELY the same maximum room uses, NOT
+         *     larger. ARCore depth-from-motion has a limited honest range
+         *     and no absolute scale; inventing a longer reach would promise
+         *     precision the hardware cannot deliver. Outdoor scans are
+         *     approximate by nature; the UI says so.
+         *   * everything else (maxWeight, voxel cap, depth step, confidence
+         *     gate, incidence gate, edge policy, integration mode) stays at
+         *     the shared defaults — exactly how room and object differ from
+         *     each other today, so outdoor changes only resolution/range.
+         *
+         * Unknown modes throw: an unrecognised string is an integration bug,
+         * never something to silently scan with room defaults.
+         */
+        fun forMode(mode: String): CaptureSettings = when (mode) {
+            "room" -> CaptureSettings(modeLabel = "room")
+            "object" -> CaptureSettings(
+                modeLabel = "object",
+                voxelSizeMeters = 0.005f,
+                minDepthMeters = 0.15f,
+                maxDepthMeters = 2.5f,
+            )
+            "outdoor" -> CaptureSettings(
+                modeLabel = "outdoor",
+                voxelSizeMeters = 0.05f,
+                minDepthMeters = 0.5f,
+                maxDepthMeters = 12f,
+            )
+            else -> throw IllegalArgumentException("Unknown capture mode: $mode")
+        }
+    }
+
     fun toJson(): String {
         val b = StringBuilder("{")
         b.append("\"mode\":\"$modeLabel\"")

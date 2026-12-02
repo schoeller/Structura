@@ -345,7 +345,13 @@ class CaptureChannel {
 
 /// Explicit capture scope, chosen BEFORE capture starts. The native side logs
 /// the values it actually applies — the HUD shows those, never the request.
-enum CaptureMode { room, object }
+///
+/// [outdoor] is for large outdoor structures (roads, buildings, bridges,
+/// pits, sheet-pile walls): coarse 50 mm voxels and a 0.5 m near cut-off,
+/// but the SAME maximum depth room uses — ARCore depth-from-motion has a
+/// limited range and no absolute scale, so outdoor scans stay approximate
+/// and never claim a longer reach than the sensor delivers.
+enum CaptureMode { room, object, outdoor }
 
 /// Named native failure outcomes for finish/cancel/replay. The Android plugin
 /// answers with matching PlatformException codes; [fromPlatform] maps them.

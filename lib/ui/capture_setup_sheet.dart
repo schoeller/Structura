@@ -55,10 +55,30 @@ String geotagToggleMessage(GeotagToggleResult result) => switch (result) {
 /// The capture settings the native side ACTUALLY applies per mode — the same
 /// numbers the chooser in `capture_screen.dart` surfaces ("30 mm voxels · up
 /// to 12 m"). Keep in sync with the native defaults; never invent values here.
+/// Outdoor deliberately reuses Room's 12 m maximum: ARCore depth-from-motion
+/// has no longer honest reach, so nothing here promises one.
 String captureModeDetails(CaptureMode mode) => switch (mode) {
       CaptureMode.room => 'Walls, floors, corners · 30 mm voxels · up to 12 m',
       CaptureMode.object => 'Small objects · 5 mm voxels · up to 2.5 m',
+      CaptureMode.outdoor =>
+        'Roads, buildings, bridges, pits, sheet-pile walls · '
+            '50 mm voxels · up to 12 m',
     };
+
+/// The honest one-line caveat shown when Outdoor is selected: coarse voxels,
+/// and depth from motion is range-limited, so distant surfaces are
+/// approximate. Never shown for Room/Object — their ranges really do match
+/// the hardware.
+const String captureOutdoorCaveat =
+    'Large outdoor structures are captured at reduced detail. Depth from '
+    'motion has a limited range, so distant surfaces are approximate.';
+
+/// The non-blocking nudge shown beside the geotag switch when Outdoor is
+/// selected and geotagging is off: an outdoor scan is one of the few scans
+/// where WHERE matters as much as WHAT. The existing permission-aware toggle
+/// handles everything — no extra prompt here.
+const String captureOutdoorGeotagHint =
+    'Tip: turn on geotagging to record where an outdoor scan was taken.';
 
 /// The honest capability line from the SAME source as the home screen's device
 /// card: what `querySupport()` measured, never a dressed-up claim.
@@ -77,10 +97,11 @@ const String captureTechniqueTip =
 /// Sheet content padding: roomy top, roomier bottom above the home indicator.
 const _sheetPad = EdgeInsets.fromLTRB(Insets.l, Insets.m, Insets.l, Insets.l);
 
-/// Pre-capture setup, opened from "New Scan": Room vs Object, the honest
-/// capability line, geotagging, and the opt-in frame recording — everything
-/// worth deciding BEFORE capture starts. Resolves with a [CapturePreset] for
-/// `CaptureScreen`; null means the user closed it and nothing starts.
+/// Pre-capture setup, opened from "New Scan": Room / Object / Outdoor, the
+/// honest capability line, geotagging, and the opt-in frame recording —
+/// everything worth deciding BEFORE capture starts. Resolves with a
+/// [CapturePreset] for `CaptureScreen`; null means the user closed it and
+/// nothing starts.
 class CaptureSetupSheet extends StatefulWidget {
   const CaptureSetupSheet({super.key, this.querySupport, this.toggleGeotag});
 
@@ -219,26 +240,35 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                 ),
                 const SizedBox(height: Insets.xs),
 
-                // a. Room / Object — an explicit decision before capture.
+                // a. Room / Object / Outdoor — an explicit decision before
+                // capture. A Wrap of choice chips, not a three-segment
+                // SegmentedButton: at 360 dp with 1.6× text scale three
+                // segments cannot share one row, and a SegmentedButton is a
+                // Row that clips instead of wrapping. Chips degrade to a
+                // second line gracefully; exactly-one-selected stays.
                 Text('What are you scanning?', style: tt.titleSmall),
                 const SizedBox(height: Insets.xs),
                 Semantics(
-                  label: 'Scan type: Room or Object',
-                  child: SegmentedButton<CaptureMode>(
-                    segments: const [
-                      ButtonSegment(
-                        value: CaptureMode.room,
-                        label: Text('Room'),
-                        icon: Icon(Icons.meeting_room_outlined),
-                      ),
-                      ButtonSegment(
-                        value: CaptureMode.object,
-                        label: Text('Object'),
-                        icon: Icon(Icons.category_outlined),
-                      ),
+                  label: 'Scan type: Room, Object or Outdoor',
+                  child: Wrap(
+                    spacing: Insets.s,
+                    runSpacing: Insets.xs,
+                    children: [
+                      for (final mode in CaptureMode.values)
+                        ChoiceChip(
+                          label: Text(captureModeLabel(mode)),
+                          selected: _mode == mode,
+                          onSelected: (_) => setState(() => _mode = mode),
+                          avatar: Icon(
+                            switch (mode) {
+                              CaptureMode.room => Icons.meeting_room_outlined,
+                              CaptureMode.object => Icons.category_outlined,
+                              CaptureMode.outdoor => Icons.foundation_outlined,
+                            },
+                            size: 18,
+                          ),
+                        ),
                     ],
-                    selected: {_mode},
-                    onSelectionChanged: (s) => setState(() => _mode = s.first),
                   ),
                 ),
 
@@ -263,10 +293,16 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                             color: cs.onSurfaceVariant,
                           ),
                           const SizedBox(width: 4),
-                          Text(
-                            '${_mode == CaptureMode.room ? 'Room' : 'Object'} settings',
-                            style: tt.bodySmall
-                                ?.copyWith(color: cs.onSurfaceVariant),
+                          // Flexible, not bare: "Outdoor settings" at large
+                          // text scales is wider than a 360 dp sheet, and a
+                          // min-size Row renders text at intrinsic width —
+                          // overflow. The label may wrap; the toggle must not.
+                          Flexible(
+                            child: Text(
+                              '${captureModeLabel(_mode)} settings',
+                              style: tt.bodySmall
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            ),
                           ),
                         ],
                       ),
@@ -294,6 +330,31 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                       : const SizedBox(width: double.infinity),
                 ),
 
+                // HonestOutdoor caveat, only while Outdoor is selected: the
+                // coarsest setting and the depth-from-motion range limit mean
+                // distant surfaces are approximate. Room/Object need no such
+                // line — their numbers match what the hardware delivers.
+                if (_mode == CaptureMode.outdoor)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.warning_amber_outlined,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: Insets.xs),
+                      Expanded(
+                        child: Text(
+                          captureOutdoorCaveat,
+                          style: tt.bodySmall
+                              ?.copyWith(color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: Insets.xs),
+
                 // b. Honest capability, straight from querySupport().
                 Row(
                   children: [
@@ -311,6 +372,29 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                 const SizedBox(height: Insets.xs),
 
                 // c. Geotagging — the shared permission-aware toggle.
+                // Outdoor adds a non-blocking nudge beside it (while
+                // geotagging is OFF): where an outdoor scan was taken is
+                // usually the point. The toggle below stays the ONE control;
+                // this row never requests a permission itself.
+                if (_mode == CaptureMode.outdoor && !_geotag)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.location_on_outlined,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: Insets.xs),
+                      Expanded(
+                        child: Text(
+                          captureOutdoorGeotagHint,
+                          style: tt.bodySmall
+                              ?.copyWith(color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  ),
                 SwitchListTile(
                   value: _geotag,
                   onChanged: (_) => _toggleGeotag(),

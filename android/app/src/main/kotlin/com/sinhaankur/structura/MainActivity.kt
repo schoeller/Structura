@@ -1,6 +1,7 @@
 package com.sinhaankur.structura
 
 import android.content.Intent
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -23,6 +24,19 @@ class MainActivity : FlutterActivity() {
     /// Kept for the Activity lifecycle: nothing else pauses/resumes the ARCore
     /// session when the app is backgrounded/foregrounded.
     private var capturePlugin: StructuraCapturePlugin? = null
+
+    /// Keep the screen on while a capture session is open (start → finish/
+    /// cancel/session close): a long scan must not let the phone lock itself
+    /// mid-capture. Uses FLAG_KEEP_SCREEN_ON on this window — no WakeLock, no
+    /// permission. Called from the plugin's GL-thread session acks (and the
+    /// platform thread), so the flag change hops to the UI thread that owns
+    /// the window.
+    fun setKeepScreenOn(on: Boolean) {
+        runOnUiThread {
+            if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

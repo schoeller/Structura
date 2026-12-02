@@ -138,6 +138,90 @@ void main() {
     expect(find.byType(CaptureScreen), findsNothing);
   });
 
+  testWidgets(
+      'the inline chooser (no preset) offers Room, Object and Outdoor; '
+      'picking Outdoor shows its real settings and starts an outdoor scan',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        // Worst-case layout: narrow screen, 1.6× text scale — the three
+        // options must wrap, never clip.
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(1.6)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Center(
+              child: FilledButton(
+                onPressed: () => Navigator.of(context).push(
+                  PageRouteBuilder<dynamic>(
+                    pageBuilder: (_, __, ___) =>
+                        const CaptureScreen(), // NO preset → chooser
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pump(); // route + initState; permission request in flight
+    await tester.pump(); // permission granted → chooser dispatch
+    // The permission round trip lands through the real event loop, same as
+    // pumpRecording: alternate windows and pumps until the chooser is up.
+    for (var attempt = 0;
+        attempt < 8 && find.text('What are you scanning?').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Room'), findsOneWidget);
+    expect(find.text('Object'), findsOneWidget);
+    expect(find.text('Outdoor'), findsOneWidget);
+
+    // Outdoor's caption names its honest settings, not Room's or Object's.
+    await tester.tap(find.text('Outdoor'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('50 mm voxels'), findsOneWidget);
+    expect(find.textContaining('up to 2.5 m'), findsNothing);
+
+    // Starting from the Outdoor selection reaches recording (simulate mode).
+    // At this surface size and text scale the chooser card scrolls — bring
+    // the start control into view first.
+    await tester.ensureVisible(find.text('Start scanning'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start scanning'));
+    for (var attempt = 0;
+        attempt < 8 && find.text('Recording').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(find.text('What are you scanning?'), findsNothing);
+
+    // Close before the test ends: the one-second elapsed ticker must be
+    // cancelled with the screen, or the binding's no-pending-timers
+    // invariant fails. Zero geometry → Close pops without a dialog; the pop
+    // follows the event teardown's pending synthetic tick, so let fake time
+    // pass.
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byType(CaptureScreen), findsNothing);
+  });
+
   testWidgets('pause freezes the elapsed clock; resume restarts it',
       (tester) async {
     await pumpRecording(tester);

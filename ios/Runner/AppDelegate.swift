@@ -44,6 +44,15 @@ import UIKit
           with: registrar(forPlugin: "StructuraArPlugin")!
         )
       }
+      // Review-bundle bridge — appInfo + the export picker for the zip
+      // (channel 'structura/review_bundle'). Same availability gate as the
+      // capture plugin (the export picker itself needs iOS 14 and fails
+      // typed below that).
+      if #available(iOS 13.4, *) {
+        ReviewBundlePlugin.register(
+          with: registrar(forPlugin: "ReviewBundlePlugin")!
+        )
+      }
     }
 
     return launched
