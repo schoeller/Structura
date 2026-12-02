@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.4.0** (capture-UX Phase 1, not yet device-validated)
+Date: 2026-12-02 · Branch: `main` · Release: **v0.5.0** (capture-UX Phase 2 + review bundles, not yet device-validated)
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -105,6 +105,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.2.2 | depth-freshness-gate fix (inverted comparison dropped 100% of frames), depth-capable config filter hardening, presets end-to-end |
 | v0.3.1 | capture geometry/replay correctness fixes, tolerant + strict ARCore image-plane layouts, camera-config and capture-throughput diagnostics (HUD + saved with each scan) |
 | v0.4.0 | capture UX Phase 1: setup sheet from New Scan, explicit capture state machine with Pause/Resume, discard confirmation and empty-scan guard, HUD with point count + elapsed time (coverage percentage removed), typed capture status from Android, light theme following the system, scan-card overflow menu |
+| v0.5.0 | capture UX Phase 2: post-capture 3D/Report review screen with Done / Scan Again / Discard, unsaved-scan state with Retry / Export / Discard, Android session statistics (duration, tracking, depth availability), iOS status events (uncompiled), local review bundle export (folder picker each time; no camera recordings; GPS only by opt-in) |
 
 ## 6. Open work (priority order)
 
