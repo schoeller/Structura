@@ -8,19 +8,36 @@ import 'review_bundle_sheet.dart';
 import 'theme.dart';
 
 /// How the post-capture review was closed — the capture screen acts on it
-/// (`done` → library, `scanAgain` → restart capture, `discarded` → nothing
-/// kept; the scan has already been deleted). There is deliberately NO save:
-/// the app auto-saves before this screen opens.
-enum ReviewResult { done, scanAgain, discarded }
+/// (`done` → finalize the session and return to the library, `scanAgain` →
+/// finalize then restart capture, `discarded` → nothing kept; the scan has
+/// already been deleted, `continueScanning` → back to the LIVE capture on
+/// the SAME checkpoint session). There is deliberately NO save: the app
+/// auto-saves before this screen opens.
+enum ReviewResult { done, scanAgain, discarded, continueScanning }
 
 /// Post-capture review, shown after a scan is processed and before the user
 /// returns to the library. Two tabs: the 3D viewport (reusing the viewer's
 /// [MeshView]) and a Report tab with only measured facts from the session's
 /// diagnostics — "—" wherever a value was never measured.
+///
+/// With [canContinue] the scan was a CHECKPOINT: the session is still live,
+/// and the prominent "Continue scanning" action pops
+/// [ReviewResult.continueScanning] so the user can keep the same scan going.
 class ReviewScreen extends StatefulWidget {
-  const ReviewScreen({super.key, required this.scan});
+  const ReviewScreen({
+    super.key,
+    required this.scan,
+    this.canContinue = false,
+  });
 
   final Scan scan;
+
+  /// True when the capture screen beneath this route still holds a LIVE
+  /// checkpoint session (Finish saved + reviewed the scan but the camera,
+  /// ARCore session and voxel grid are still running). Only then is the
+  /// "Continue scanning" action shown — never a disabled button promising
+  /// something unavailable.
+  final bool canContinue;
 
   @override
   State<ReviewScreen> createState() => _ReviewScreenState();
@@ -88,6 +105,35 @@ class _ReviewScreenState extends State<ReviewScreen>
 
   void _pop(ReviewResult result) => Navigator.of(context).pop(result);
 
+  /// System back / the AppBar back arrow: the scan is already saved on disk,
+  /// so leaving is a choice between outcomes, not a dismissal. The safer
+  /// reading of an ambiguous back gesture is Done-with-confirmation — "Finish
+  /// and keep this scan?" — because it keeps the work; Discard remains
+  /// available explicitly. Returns true when the user chose to finish.
+  Future<bool> _confirmBackAsDone() async {
+    final done = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Finish and keep this scan?'),
+        content: const Text(
+          'The scan is saved. Going back ends the capture session and keeps '
+          'this scan in your library.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Stay in review'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
+    return done ?? false;
+  }
+
   /// Toolbar export flow (shared with the home card action): sheet → build
   /// → native folder picker → result snackbar, with the toolbar icon spinning
   /// for the busy phase.
@@ -101,44 +147,57 @@ class _ReviewScreenState extends State<ReviewScreen>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Review scan'),
-        actions: [
-          if (_exporting)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2.5),
+    return PopScope<Object?>(
+      // The system back gesture (and the AppBar arrow, which uses maybePop)
+      // must never silently pick an outcome on the user's behalf: intercept
+      // the pop and ask. Programmatic pops (the buttons below) pop with an
+      // explicit result and are not affected by canPop.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        if (await _confirmBackAsDone() && mounted) {
+          _pop(ReviewResult.done);
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Review scan'),
+          actions: [
+            if (_exporting)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+              )
+            else
+              Semantics(
+                button: true,
+                label: 'Export review bundle',
+                child: IconButton(
+                  onPressed: _exportBundle,
+                  tooltip: 'Export review bundle',
+                  icon: const Icon(Icons.ios_share),
+                ),
               ),
-            )
-          else
-            Semantics(
-              button: true,
-              label: 'Export review bundle',
-              child: IconButton(
-                onPressed: _exportBundle,
-                tooltip: 'Export review bundle',
-                icon: const Icon(Icons.ios_share),
-              ),
-            ),
-        ],
-        bottom: TabBar(
+          ],
+          bottom: TabBar(
+            controller: _tabs,
+            tabs: const [
+              Tab(icon: Icon(Icons.view_in_ar), text: '3D'),
+              Tab(icon: Icon(Icons.fact_check_outlined), text: 'Report'),
+            ],
+          ),
+        ),
+        body: TabBarView(
           controller: _tabs,
-          tabs: const [
-            Tab(icon: Icon(Icons.view_in_ar), text: '3D'),
-            Tab(icon: Icon(Icons.fact_check_outlined), text: 'Report'),
+          children: [
+            _buildViewportTab(context),
+            _buildReportTab(context),
           ],
         ),
-      ),
-      body: TabBarView(
-        controller: _tabs,
-        children: [
-          _buildViewportTab(context),
-          _buildReportTab(context),
-        ],
       ),
     );
   }
@@ -288,7 +347,8 @@ class _ReviewScreenState extends State<ReviewScreen>
               _Row('Points', CaptureReport.formatCount(r.pointCount)),
               _Row('Triangles', CaptureReport.formatCount(r.triangleCount)),
               _Row(
-                'Structural planes', CaptureReport.formatCount(r.planeCount),
+                'Structural planes',
+                CaptureReport.formatCount(r.planeCount),
               ),
             ],
           ),
@@ -367,30 +427,57 @@ class _ReviewScreenState extends State<ReviewScreen>
       child: Padding(
         padding:
             const EdgeInsets.fromLTRB(Insets.m, Insets.s, Insets.m, Insets.s),
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Semantics(
-              button: true,
-              label: 'Discard scan',
-              child: IconButton(
-                onPressed: _discard,
-                tooltip: 'Discard scan',
-                icon: Icon(Icons.delete_outline, color: cs.error),
+            // A live checkpoint: the honest primary action is to go BACK to
+            // the same scan. Shown only when the capture screen confirmed a
+            // live session — never as a disabled promise.
+            if (widget.canContinue) ...[
+              Text(
+                'The camera stays on until you choose Done or Discard.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
               ),
-            ),
-            const SizedBox(width: Insets.xs),
-            Expanded(
-              child: OutlinedButton(
-                onPressed: () => _pop(ReviewResult.scanAgain),
-                child: const Text('Scan Again', textAlign: TextAlign.center),
+              const SizedBox(height: Insets.s),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  key: const ValueKey('review_continue_scanning'),
+                  onPressed: () => _pop(ReviewResult.continueScanning),
+                  icon: const Icon(Icons.center_focus_strong),
+                  label: const Text('Continue scanning'),
+                ),
               ),
-            ),
-            const SizedBox(width: Insets.s),
-            Expanded(
-              child: FilledButton(
-                onPressed: () => _pop(ReviewResult.done),
-                child: const Text('Done', textAlign: TextAlign.center),
-              ),
+              const SizedBox(height: Insets.s),
+            ],
+            Row(
+              children: [
+                Semantics(
+                  button: true,
+                  label: 'Discard scan',
+                  child: IconButton(
+                    onPressed: _discard,
+                    tooltip: 'Discard scan',
+                    icon: Icon(Icons.delete_outline, color: cs.error),
+                  ),
+                ),
+                const SizedBox(width: Insets.xs),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => _pop(ReviewResult.scanAgain),
+                    child:
+                        const Text('Scan Again', textAlign: TextAlign.center),
+                  ),
+                ),
+                const SizedBox(width: Insets.s),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: () => _pop(ReviewResult.done),
+                    child: const Text('Done', textAlign: TextAlign.center),
+                  ),
+                ),
+              ],
             ),
           ],
         ),

@@ -246,7 +246,9 @@ class ArDepthRenderer(
   private fun handleLifecycle() {
     val finishReq = plugin.glTakeFinishRequest()
     if (finishReq != null) {
-      // Structural planes must be read before the session closes.
+      // Structural planes must be read while the session is open (a finish
+      // closes it below; a checkpoint keeps it alive — either way this live
+      // session is the source).
       val planesJson = plugin.glSession?.let { plugin.collectPlanesJson(it) }
       // Loop-closure metadata, when the scan closed its own loop (360° pass):
       // the seam offset the de-drift pass can then fuse.
@@ -254,6 +256,34 @@ class ArDepthRenderer(
           """{"closed":true,"driftMeters":${loopTracker.driftMeters},""" +
               """"pathMeters":${loopTracker.pathMeters}}"""
       } else null
+      if (finishReq.isCheckpoint) {
+        // CHECKPOINT: the same extraction and delivery as finish, but the
+        // grid, the recording and the ARCore session all stay alive — frames
+        // keep integrating into the same scan while the review screen is up.
+        // Extraction failures are TYPED exactly like finish's.
+        plugin.fusion.checkpoint(object : ScanFusion.ExtractCallback {
+          override fun onReady(result: FusionResult, recordingPath: String?) {
+            plugin.fusion.diagnostics { diag ->
+              finishReq.recordingPath = recordingPath
+              finishReq.complete(
+                  StmCodec.encodeStm1(
+                      result.mesh.positions, result.mesh.normals,
+                      result.mesh.indices, result.mesh.colors),
+                  StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
+                  planesJson,
+                  loopJson,
+                  withCameraConfig(diag))
+            }
+          }
+
+          override fun onFailed(code: String, message: String) {
+            finishReq.fail(code, message)
+          }
+        })
+        // Deliberately NO closeSession: the open session IS the checkpoint —
+        // the eventual finish/cancel closes it.
+        return
+      }
       // Real mesh + coherent surface cloud from ONE production finalization.
       // Extraction failures are TYPED — the plugin turns them into a
       // PlatformException with a code the Dart side maps to a CaptureFailure.
@@ -375,6 +405,7 @@ class ArDepthRenderer(
       s.setCameraTextureName(cameraTexture)
       s.resume()
       plugin.glSession = s
+      plugin.glAckSessionOpened()
       status("AR session starting — move the phone to wake tracking…",
           CaptureState.STARTING)
     } catch (e: Exception) {

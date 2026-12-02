@@ -120,6 +120,7 @@ void main() {
     WidgetTester tester, {
     required ThemeData theme,
     required Scan scan,
+    bool canContinue = false,
     double textScale = 1.0,
     Size? screenSize,
   }) async {
@@ -145,7 +146,10 @@ void main() {
                   host.result = await Navigator.push<ReviewResult>(
                     context,
                     MaterialPageRoute<ReviewResult>(
-                      builder: (_) => ReviewScreen(scan: scan),
+                      builder: (_) => ReviewScreen(
+                        scan: scan,
+                        canContinue: canContinue,
+                      ),
                     ),
                   );
                 },
@@ -306,6 +310,74 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(host.result, ReviewResult.scanAgain);
+    expect(find.byType(ReviewScreen), findsNothing);
+  });
+
+  testWidgets(
+      'canContinue shows the prominent Continue scanning action with the '
+      'checkpoint line, and it pops ReviewResult.continueScanning',
+      (tester) async {
+    final host = await pumpHost(
+      tester,
+      theme: lightTheme,
+      scan: makeScan(),
+      canContinue: true,
+    );
+
+    expect(find.text('Continue scanning'), findsOneWidget);
+    expect(
+      find.text('The camera stays on until you choose Done or Discard.'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pumpAndSettle();
+
+    expect(host.result, ReviewResult.continueScanning);
+    expect(find.byType(ReviewScreen), findsNothing);
+  });
+
+  testWidgets(
+      'without a live checkpoint the Continue scanning action and the '
+      'checkpoint line are not shown at all', (tester) async {
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    expect(find.text('Continue scanning'), findsNothing);
+    expect(
+      find.text('The camera stays on until you choose Done or Discard.'),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
+      'system back asks "Finish and keep this scan?" — staying keeps the '
+      'review, confirming pops ReviewResult.done', (tester) async {
+    final host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    // The AppBar back arrow (maybePop) hits the PopScope: a confirmation
+    // dialog asks instead of silently picking an outcome.
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('Finish and keep this scan?'), findsOneWidget);
+    expect(host.result, isNull);
+
+    // Staying: the review remains, no result.
+    await tester.tap(find.text('Stay in review'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(host.result, isNull);
+
+    // Asking again and confirming: Done — finish and keep the scan.
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(host.result, ReviewResult.done);
     expect(find.byType(ReviewScreen), findsNothing);
   });
 

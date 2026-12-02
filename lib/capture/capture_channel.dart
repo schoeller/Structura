@@ -144,21 +144,53 @@ class CaptureChannel {
   Future<void> pause() =>
       simulate ? Future<void>.value() : _method.invokeMethod('pause');
 
-  /// Resume a paused session.
-  Future<void> resume() =>
-      simulate ? Future<void>.value() : _method.invokeMethod('resume');
+  /// Resume a paused session AND answer the "Continue scanning" gate: returns
+  /// true when a live checkpoint session exists (a [checkpoint] was taken and
+  /// neither finish nor cancel has closed it) and the ARCore session is
+  /// currently running; false when there is none to continue — idle, finished,
+  /// cancelled, or paused. Calling this on a running checkpointed session is
+  /// a pure probe; when not running it also raises the ordinary unpause
+  /// request, so the pre-checkpoint pause/resume flow keeps working.
+  Future<bool> resume() async {
+    if (simulate) return false;
+    try {
+      return await _method.invokeMethod<bool>('resume') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
 
-  /// Stop + finalize. Native fuses everything and returns the completed scan
-  /// plus the RAW wire blobs (the exact STM1/STC1 bytes the native packers
-  /// produced) so the caller can retain raw artifacts for comparison before
-  /// processing rewrites the geometry.
+  /// Stop + finalize. Native fuses everything, closes the recording and the
+  /// ARCore session, and returns the completed scan plus the RAW wire blobs
+  /// (the exact STM1/STC1 bytes the native packers produced) so the caller
+  /// can retain raw artifacts for comparison before processing rewrites the
+  /// geometry.
   ///
   /// Throws a typed [CaptureFailure] for named native outcomes (empty capture,
   /// extraction/packing failure, finish-in-progress, watchdog timeout,
   /// cancellation) so the UI can say exactly what happened.
   Future<CaptureFinish> finish({
     Duration timeout = const Duration(seconds: 70),
-  }) async {
+  }) =>
+      _finalize('finish', timeout);
+
+  /// Checkpoint: deliver the current scan exactly like [finish] — same result
+  /// map (mesh, point cloud, planes, loop, diagnostics) and the same typed
+  /// failure codes — BUT the native capture session stays alive: the ARCore
+  /// session is not closed, the recording stays open and the fused grid keeps
+  /// accepting frames. A later [finish] finalizes the whole (continued) scan;
+  /// [cancel] discards it. Only one checkpoint may be live: a checkpoint (or
+  /// finish) racing an unsettled extraction throws
+  /// [CaptureFailureCode.finishInProgress].
+  Future<CaptureFinish> checkpoint({
+    Duration timeout = const Duration(seconds: 70),
+  }) =>
+      _finalize('checkpoint', timeout);
+
+  /// Shared body of [finish] and [checkpoint].
+  Future<CaptureFinish> _finalize(String method, Duration timeout) async {
     if (simulate) {
       // A realistic noisy raw scan, so the rest of the pipeline runs for real.
       final scan = SyntheticScan.room();
@@ -166,7 +198,7 @@ class CaptureChannel {
     }
     final Map<Object?, Object?> r;
     try {
-      r = (await (_method.invokeMethod<Object?>('finish')).timeout(
+      r = (await (_method.invokeMethod<Object?>(method)).timeout(
         timeout,
         onTimeout: () => throw TimeoutException(
           'Native fusion did not answer within ${timeout.inSeconds}s.',
@@ -458,6 +490,10 @@ class CaptureEvent {
     this.depthIntervalMs,
     this.startInfo,
     this.appliedConfig,
+    this.sectorCoverage,
+    this.floorCoverage,
+    this.ceilingCoverage,
+    this.cameraYawDeg,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -535,6 +571,21 @@ class CaptureEvent {
   /// One-line summary of the applied capture config, emitted right after start.
   final String? appliedConfig;
 
+  // ── spatial coverage (null when the native side does not send it) ───────
+  /// Eight relative wall-coverage scores (0..1) per 45° sector of the WORLD
+  /// frame fixed at scan start: bearing 0° = the phone's initial facing,
+  /// increasing clockwise. Relative to the scan itself — never a percentage
+  /// of the room.
+  final List<double>? sectorCoverage;
+
+  /// Relative floor / ceiling coverage (0..1), same meaning.
+  final double? floorCoverage;
+  final double? ceilingCoverage;
+
+  /// Bearing (0..360) of the camera's current forward direction, in the same
+  /// frame as [sectorCoverage] — lets the UI show gaps relative to the user.
+  final double? cameraYawDeg;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
@@ -565,6 +616,12 @@ class CaptureEvent {
       depthIntervalMs: (m['depthIntervalMs'] as num?)?.toDouble(),
       startInfo: m['startInfo'] as Map<Object?, Object?>?,
       appliedConfig: m['appliedConfig'] as String?,
+      sectorCoverage: (m['sectorCoverage'] as List<Object?>?)
+          ?.map((v) => (v as num).toDouble())
+          .toList(),
+      floorCoverage: (m['floorCoverage'] as num?)?.toDouble(),
+      ceilingCoverage: (m['ceilingCoverage'] as num?)?.toDouble(),
+      cameraYawDeg: (m['cameraYawDeg'] as num?)?.toDouble(),
     );
   }
 }
