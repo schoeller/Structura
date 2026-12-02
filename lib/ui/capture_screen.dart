@@ -137,9 +137,21 @@ class _CaptureScreenState extends State<CaptureScreen>
         if (e.loopClosed) _loopDrift = e.driftMeters;
         // live acquisition counters — drops and failures are visible, not hidden
         if (e.acquired != null) {
+          // Throughput line: where the frame budget goes. Depth arriving
+          // slowly (interval) is the device/ARCore; acquire/copy/integrate/
+          // record approaching the interval is our processing bound.
+          final interval = e.depthIntervalMs ?? 0;
+          final timing = <String>[
+            if (interval > 0) 'depth every ${interval.toStringAsFixed(0)}ms',
+            if ((e.acquireMs ?? 0) > 0) 'acquire ${(e.acquireMs!).toStringAsFixed(1)}',
+            if ((e.copyMs ?? 0) > 0) 'copy ${(e.copyMs!).toStringAsFixed(1)}',
+            if (e.frameMsAvg > 0) 'fuse ${e.frameMsAvg.toStringAsFixed(1)}',
+            if ((e.recordMs ?? 0) > 0) 'record ${(e.recordMs!).toStringAsFixed(1)}',
+          ];
           _counters = 'acquired ${e.acquired} · integrated ${e.integrated ?? 0}'
               '${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0) > 0 ? ' · dropped ${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0)}' : ''}'
-              '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}';
+              '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}'
+              '${timing.isEmpty ? '' : '\n${timing.join(' · ')} ms'}';
         }
       });
       // Loop closure is a one-shot, worth saying out loud: the seam offset is

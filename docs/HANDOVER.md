@@ -79,7 +79,7 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ```bash
 flutter analyze   # 0 errors; issue count at baseline parity (127)
 flutter test      # 104 passing (invariants, store, native→Dart fixtures, recording UX)
-cd android && ./gradlew :app:testDebugUnitTest   # 74 passing: geometry/DDA/projective,
+cd android && ./gradlew :app:testDebugUnitTest   # 75 passing: geometry/DDA/projective,
 #   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check

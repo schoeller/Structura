@@ -451,6 +451,10 @@ class CaptureEvent {
     this.droppedNoBuffer,
     this.failedFrames,
     this.queueLatencyMs,
+    this.acquireMs,
+    this.copyMs,
+    this.recordMs,
+    this.depthIntervalMs,
     this.startInfo,
     this.appliedConfig,
   });
@@ -499,6 +503,22 @@ class CaptureEvent {
   final int? failedFrames;
   final double? queueLatencyMs;
 
+  // ── capture-throughput timings in ms (null when the build doesn't send them)
+  /// GL thread: acquiring depth + confidence + CPU camera images from ARCore.
+  final double? acquireMs;
+
+  /// GL thread: copying every plane into pooled buffers.
+  final double? copyMs;
+
+  /// Fusion worker: appending one packet to the opt-in recording (0 when not
+  /// recording). Runs on the same worker as integration, so a slow disk drops
+  /// frames just like slow fusion does.
+  final double? recordMs;
+
+  /// Interval between genuinely fresh depth images — ARCore's real depth
+  /// update rate on this device, independent of the render rate.
+  final double? depthIntervalMs;
+
   /// The native values ACTUALLY applied at start (mode/voxel/depth/record) —
   /// shown once by the HUD so the session config is never assumed.
   final Map<Object?, Object?>? startInfo;
@@ -529,6 +549,10 @@ class CaptureEvent {
       droppedNoBuffer: (m['droppedNoBuffer'] as num?)?.toInt(),
       failedFrames: (m['failedFrames'] as num?)?.toInt(),
       queueLatencyMs: (m['queueLatencyMs'] as num?)?.toDouble(),
+      acquireMs: (m['acquireMs'] as num?)?.toDouble(),
+      copyMs: (m['copyMs'] as num?)?.toDouble(),
+      recordMs: (m['recordMs'] as num?)?.toDouble(),
+      depthIntervalMs: (m['depthIntervalMs'] as num?)?.toDouble(),
       startInfo: m['startInfo'] as Map<Object?, Object?>?,
       appliedConfig: m['appliedConfig'] as String?,
     );

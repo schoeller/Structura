@@ -282,21 +282,23 @@ class ScanFusion(
             return
         }
         val latencyMs = (System.nanoTime() - packet.enqueuedAtNanos) / 1e6f
-        counters.queueLatencyAvgMs.let {
-            val prev = it.get()
-            it.set(if (prev == 0L) (latencyMs * 100).toLong() else (prev * 0.8 + latencyMs * 100 * 0.2).toLong())
-        }
+        counters.emaMs(counters.queueLatencyAvgMs, latencyMs)
         counters.queueLatencyMaxMs.accumulateAndGet(
             (latencyMs * 100).toLong(),
         ) { a, b -> maxOf(a, b) }
         try {
             // Recording FIRST, so a replay reproduces exactly what was fused.
+            // Its cost is timed separately: it runs on the same worker as the
+            // integration, so a slow disk is a direct cause of dropped frames.
             recording?.let {
+                val recStart = System.nanoTime()
                 try {
                     it.append(packet)
                 } catch (t: Throwable) {
                     recordingFailed = true
                     FusionLog.e(TAG, "recording append failed: ${t.message}")
+                } finally {
+                    counters.emaMs(counters.recordMsAvg, (System.nanoTime() - recStart) / 1e6f)
                 }
             }
             grid.integrate(packet)

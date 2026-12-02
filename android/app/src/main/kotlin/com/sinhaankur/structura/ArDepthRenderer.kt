@@ -251,7 +251,7 @@ class ArDepthRenderer(
                 StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
                 planesJson,
                 loopJson,
-                diag)
+                withCameraConfig(diag))
           }
         }
 
@@ -290,6 +290,7 @@ class ArDepthRenderer(
     loopTracker.reset()
     loopNotified = false
     loggedAppliedConfig = false
+    appliedCameraConfigJson = null
     try {
       val s = Session(activity)
       // Depth precision: restrict camera configs to depth-capable ones
@@ -301,15 +302,25 @@ class ArDepthRenderer(
           setDepthSensorUsage(
               java.util.EnumSet.of(CameraConfig.DepthSensorUsage.REQUIRE_AND_USE))
         }
-        s.getSupportedCameraConfigs(filter)
-            .maxByOrNull { it.imageSize.width * it.imageSize.height }
-      } catch (_: Exception) {
+        val supported = s.getSupportedCameraConfigs(filter)
+        logCameraConfigs(supported)
+        supported.maxByOrNull { it.imageSize.width * it.imageSize.height }
+      } catch (e: Exception) {
+        FusionLog.w(TAG, "camera config enumeration failed: ${e.message}")
         null
       }
       // cameraConfig must be applied before configure() (docs order).
       if (best != null) {
-        try { s.cameraConfig = best } catch (_: Exception) { }
+        try { s.cameraConfig = best } catch (e: Exception) {
+          FusionLog.w(TAG, "camera config rejected: ${e.message}")
+        }
       }
+      // Record what ARCore actually holds after the assignment, not what was
+      // requested — persisted with the scan so a device comparison never has
+      // to guess which stream produced it. Captured NOW: the session is
+      // already closed again by the time the finish diagnostics are assembled.
+      appliedCameraConfigJson = try { cameraConfigJson(s.cameraConfig) } catch (_: Exception) { null }
+      FusionLog.i(TAG, "applied camera config: ${try { describeCameraConfig(s.cameraConfig) } catch (e: Exception) { "unavailable: ${e.message}" }}")
       val config = com.google.ar.core.Config(s).apply {
         depthMode = com.google.ar.core.Config.DepthMode.AUTOMATIC
         // Room geometry needs WALLS, not just floors: vertical planes are the
@@ -334,6 +345,45 @@ class ArDepthRenderer(
     plugin.glSession?.close()
     plugin.glSession = null
     plugin.glAckFinishSessionClosed()
+  }
+
+  /** Every depth-capable config the device offers, one log line each. */
+  private fun logCameraConfigs(configs: List<CameraConfig>) {
+    FusionLog.i(TAG, "depth-capable camera configs: ${configs.size}")
+    configs.forEachIndexed { i, c -> FusionLog.i(TAG, "  [$i] ${describeCameraConfig(c)}") }
+  }
+
+  /** One config as a readable log line. */
+  private fun describeCameraConfig(c: CameraConfig): String =
+      "id=${safe { c.cameraId }} facing=${safe { c.facingDirection }} " +
+          "cpu=${safe { c.imageSize.width }}x${safe { c.imageSize.height }} " +
+          "gpu=${safe { c.textureSize.width }}x${safe { c.textureSize.height }} " +
+          "depth=${safe { c.depthSensorUsage }} fps=${safe { c.fpsRange }}"
+  /** Optional getters (added across ARCore versions) must never abort a session. */
+  private inline fun safe(block: () -> Any?): Any? =
+      try { block() } catch (t: Throwable) { null }
+
+  private fun jstr(v: Any?): String = if (v == null) "null" else JSONObject.quote(v.toString())
+  private fun jnum(v: Any?): String = (v as? Number)?.toString() ?: "null"
+
+  /** The selected config as a JSON fragment `"cameraConfig":{…}` for the scan
+   *  diagnostics, which are otherwise ARCore-independent (FusionCore). */
+  private fun cameraConfigJson(c: CameraConfig): String =
+      "\"cameraConfig\":{\"cameraId\":${jstr(safe { c.cameraId })}," +
+          "\"facing\":${jstr(safe { c.facingDirection })}," +
+          "\"cpuWidth\":${jnum(safe { c.imageSize.width })}," +
+          "\"cpuHeight\":${jnum(safe { c.imageSize.height })}," +
+          "\"gpuWidth\":${jnum(safe { c.textureSize.width })}," +
+          "\"gpuHeight\":${jnum(safe { c.textureSize.height })}," +
+          "\"depthSensorUsage\":${jstr(safe { c.depthSensorUsage })}," +
+          "\"fpsLower\":${jnum(safe { c.fpsRange?.lower })}," +
+          "\"fpsUpper\":${jnum(safe { c.fpsRange?.upper })}}"
+
+  /** Prepend the camera config to the fusion diagnostics object. */
+  private fun withCameraConfig(diagnosticsJson: String): String {
+    val cam = appliedCameraConfigJson ?: return diagnosticsJson
+    return if (diagnosticsJson.startsWith("{")) "{$cam,${diagnosticsJson.substring(1)}"
+    else diagnosticsJson
   }
 
   // ── camera background ────────────────────────────────────────────────────
@@ -495,6 +545,8 @@ class ArDepthRenderer(
       plugin.onLoopClosed(loopTracker.driftMeters, loopTracker.pathMeters)
     }
 
+    val counters = plugin.fusion.counters
+    val acquireStart = System.nanoTime()
     val depth = try {
       frame.acquireRawDepthImage16Bits()
     } catch (_: Exception) {
@@ -507,13 +559,21 @@ class ArDepthRenderer(
       // depth and camera timestamps are different streams and must not be
       // compared to each other.
       val ts = depth.timestamp
-      plugin.fusion.counters.acquired.incrementAndGet()
+      counters.acquired.incrementAndGet()
       if (ts == lastRawDepthTs) {
-        plugin.fusion.counters.staleSkipped.incrementAndGet()
+        counters.staleSkipped.incrementAndGet()
         return
       }
+      // Real depth update rate: ARCore reprojections above are not new data,
+      // so only genuinely fresh timestamps measure how often depth arrives.
+      val prevTs = lastRawDepthTs
       lastRawDepthTs = ts
-      plugin.fusion.counters.fresh.incrementAndGet()
+      counters.fresh.incrementAndGet()
+      if (prevTs != 0L && ts > prevTs) {
+        val intervalMs = (ts - prevTs) / 1e6f
+        counters.emaMs(counters.depthIntervalMsAvg, intervalMs)
+        counters.depthIntervalMsMax.accumulateAndGet((intervalMs * 100).toLong()) { a, b -> maxOf(a, b) }
+      }
 
       val plane = depth.planes[0]
       val w = depth.width
@@ -550,6 +610,9 @@ class ArDepthRenderer(
         confImage.close()
         confImage = null
       }
+      // All three ARCore images held: this is the GL-thread cost of acquisition
+      // itself, before any byte is copied.
+      counters.emaMs(counters.acquireMsAvg, (System.nanoTime() - acquireStart) / 1e6f)
 
       val pool = plugin.fusion.pool
       val settings = plugin.fusion.settings
@@ -596,6 +659,7 @@ class ArDepthRenderer(
         }
 
         // ── all buffers owned — copy ─────────────────────────────────────────
+        val copyStart = System.nanoTime()
         copyInto(depthBuf.buffer, plane.buffer, depthBytes)
         if (confBuf != null && confImage != null) {
           copyInto(confBuf.buffer, confImage.planes[0].buffer, confBytes)
@@ -605,6 +669,7 @@ class ArDepthRenderer(
           copyInto(uBuf.buffer, camImage.planes[1].buffer, uBytes)
           copyInto(vBuf.buffer, camImage.planes[2].buffer, vBytes)
         }
+        counters.emaMs(counters.copyMsAvg, (System.nanoTime() - copyStart) / 1e6f)
 
         // ── depth→CPU-image colour mapping, straight from ARCore ────────────
         // The depth image coincides with the camera TEXTURE; the CPU image can
@@ -677,11 +742,12 @@ class ArDepthRenderer(
                   "depth=[${s.minDepthMeters},${s.maxDepthMeters}]m conf>=${s.minConfidence} " +
                   "incidence=${s.incidenceEnabled}/${s.minIncidenceCos} mode2=${s.integrationMode} | " +
                   "ARCore depth ${w}x${h} stride=$stride | " +
-                  "cpu ${camW}x${camH} | $depthIntr | cpu=$cpu")
+                  "camera id=${safe { plugin.glSession?.cameraConfig?.cameraId }} | " +
+                   "cpu ${camW}x${camH} | $depthIntr | cpu=$cpu")
           plugin.onAppliedConfig(
               "Capture config: ${s.modeLabel} · ${(s.voxelSizeMeters * 1000).toInt()}mm voxels · " +
                   "depth ${s.minDepthMeters}–${s.maxDepthMeters} m · depth img ${w}×${h} · " +
-                  "camera ${camW}×${camH}")
+                  "camera ${camW}×${camH} (id ${safe { plugin.glSession?.cameraConfig?.cameraId }})")
         }
 
         val accepted = plugin.fusion.submit(packet)
@@ -727,6 +793,10 @@ class ArDepthRenderer(
 
   @Volatile private var depthSeen = false
   private var lastRawDepthTs = 0L
+
+  /** Session-open snapshot of the applied camera config as a JSON fragment;
+   *  read later on the fusion worker when finish diagnostics are assembled. */
+  @Volatile private var appliedCameraConfigJson: String? = null
 
   fun shutdown() {
     // Session teardown happens on the GL thread; the fusion HandlerThread is

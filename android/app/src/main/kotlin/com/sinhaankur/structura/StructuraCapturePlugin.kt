@@ -592,6 +592,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "droppedNoBuffer" to c.droppedNoBuffer.get(),
             "failedFrames" to c.failedFrames.get(),
             "queueLatencyMs" to c.queueLatencyAvgMs.get() / 100.0,
+            "acquireMs" to c.acquireMsAvg.get() / 100.0,
+            "copyMs" to c.copyMsAvg.get() / 100.0,
+            "recordMs" to c.recordMsAvg.get() / 100.0,
+            "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
             "voxels" to vertexCount,
         )
     )

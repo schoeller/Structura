@@ -59,12 +59,36 @@ otherwise the simpler baseline stays and the result is recorded here.
   processed mesh; cloud = mesh vertices);
 - acquired/fresh/submitted/integrated/dropped/failed counts, queue and
   recording latency, cap hits, extraction time, peak memory (finish
-  diagnostics + counters).
+  diagnostics + counters);
+- capture throughput (same finish diagnostics + live HUD): the ARCore
+  `cameraConfig` actually applied (camera id, facing, CPU image size, GPU
+  texture size, depth usage, fps range) and per-frame EMAs for `acquireMs`
+  (ARCore image acquisition, GL thread), `copyMs` (plane copies, GL thread),
+  `recordMs` (recording append, worker), `integrateMsLast`, and
+  `depthIntervalMsAvg/Max` — the interval between genuinely fresh depth
+  timestamps, i.e. the device's real depth update rate.
+
+### 3.1 R0b — capture throughput (why scanning needs slow movement)
+
+Run two short Pixel 7a captures of the same wall, one with frame recording on
+and one off, moving at a normal walking pace, and compare:
+
+| Reading | Interpretation |
+|--------|----------------|
+| `depthIntervalMsAvg` large (e.g. ≥ 100 ms) | ARCore delivers depth rarely on this device; slow movement is a depth-from-motion limit, not our processing |
+| `acquireMs + copyMs` approaching `depthIntervalMsAvg` | the GL thread is the bottleneck (CPU image size is the lever) |
+| `recordMs` large, `droppedQueueFull` > 0 only when recording | the recording disk write starves fusion |
+| `droppedQueueFull` > 0 in both runs, `integrateMsLast` large | fusion is the bottleneck (compute ladder, not camera) |
+
+The HUD shows the same numbers live (`depth every N ms · acquire · copy · fuse
+· record`). `640×480` is the CPU image size, not the depth resolution; the
+depth image size is reported separately in the same diagnostics.
 
 ## 4. Decision record
 
 | Setting | Default today | Evidence needed to change |
 |---------|---------------|---------------------------|
+| camera config | largest CPU image among depth-capable (`REQUIRE_AND_USE`) configs | R0b on the Pixel 7a showing a different supported config gives equal or better wall RMS/completeness at higher sustained integration rate |
 | integrationMode | RAY_BAND | B beating A on wall RMS + completeness across R3–R5 |
 | depth range | 0.2–12 m (room) | D variant reducing residuals without losing completeness |
 | minConfidence | 128 | C sweep showing a better accuracy/completeness trade |

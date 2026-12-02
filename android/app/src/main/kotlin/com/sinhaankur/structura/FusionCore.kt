@@ -656,6 +656,23 @@ class FusionCounters {
     val queueLatencyAvgMs = AtomicLong(0) // submit → process start, EMA ×100
     val queueLatencyMaxMs = AtomicLong(0)
 
+    // ── capture-throughput timings (EMA ×100 ms; 0 = not yet sampled) ───────
+    val acquireMsAvg = AtomicLong(0)    // GL: acquire depth + confidence + CPU image
+    val copyMsAvg = AtomicLong(0)       // GL: copy every plane into pool buffers
+    val recordMsAvg = AtomicLong(0)     // worker: append one packet to the recording
+    /** GL: interval between genuinely fresh depth timestamps — the real depth
+     *  update rate, independent of the render rate. */
+    val depthIntervalMsAvg = AtomicLong(0)
+    val depthIntervalMsMax = AtomicLong(0)
+
+    /** Exponential moving average (α = 0.2) of a millisecond value, stored ×100. */
+    fun emaMs(counter: AtomicLong, ms: Float) {
+        counter.updateAndGet { prev ->
+            if (prev == 0L) (ms * 100).toLong()
+            else (prev * 0.8 + ms * 100 * 0.2).toLong()
+        }
+    }
+
     fun snapshot(): Map<String, Long> = linkedMapOf(
         "acquired" to acquired.get(),
         "fresh" to fresh.get(),
@@ -667,12 +684,19 @@ class FusionCounters {
         "failedFrames" to failedFrames.get(),
         "queueLatencyAvgMs" to queueLatencyAvgMs.get(),
         "queueLatencyMaxMs" to queueLatencyMaxMs.get(),
+        "acquireMsAvg" to acquireMsAvg.get(),
+        "copyMsAvg" to copyMsAvg.get(),
+        "recordMsAvg" to recordMsAvg.get(),
+        "depthIntervalMsAvg" to depthIntervalMsAvg.get(),
+        "depthIntervalMsMax" to depthIntervalMsMax.get(),
     )
 
     fun reset() {
         acquired.set(0); fresh.set(0); staleSkipped.set(0); submitted.set(0)
         droppedQueueFull.set(0); droppedNoBuffer.set(0); integrated.set(0); failedFrames.set(0)
         queueLatencyAvgMs.set(0); queueLatencyMaxMs.set(0)
+        acquireMsAvg.set(0); copyMsAvg.set(0); recordMsAvg.set(0)
+        depthIntervalMsAvg.set(0); depthIntervalMsMax.set(0)
     }
 }
 
