@@ -593,6 +593,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     lastVertexCount = vertexCount
     frameCount++
     val c = fusion.counters
+    val st = fusion.sessionStats
     eventSink?.success(
         mapOf(
             "coverage" to coverage,
@@ -614,6 +615,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "recordMs" to c.recordMsAvg.get() / 100.0,
             "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
             "voxels" to vertexCount,
+            // Live session-quality stats — read from the SAME SessionStats the
+            // finish diagnostics serialize as "sessionStats", so the HUD and
+            // the persisted report can never disagree.
+            "sessionDurationMs" to st.durationMs,
+            "sessionTrackingMs" to st.trackingMs,
+            "trackingLostTransitions" to st.trackingLostTransitions,
+            "sessionDepthMs" to st.depthMs,
+            "freshDepthFrames" to st.freshDepthFrames,
         )
     )
   }

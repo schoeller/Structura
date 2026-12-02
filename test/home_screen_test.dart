@@ -2,10 +2,14 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/model/scan.dart';
 import 'package:structura/storage/scan_store.dart';
+import 'package:structura/ui/capture_screen.dart';
 import 'package:structura/ui/home_screen.dart';
+import 'package:structura/ui/review_screen.dart';
 
 /// Scan cards must surface their actions two ways — long-press sheet AND a
 /// visible overflow menu — and both come from the same action list, so the
@@ -95,5 +99,99 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(find.text('Home test scan'), findsOneWidget);
+  });
+
+  testWidgets('"Scan Again" from review reopens the capture setup sheet',
+      (tester) async {
+    // The same channel mocks the capture screen tests use: camera permission
+    // granted and the AR platform view creatable. querySupport stays
+    // unmocked, so the home screen honestly reports no depth capture and
+    // offers the simulated entry — which needs no plugin at all.
+    const permissionChannel =
+        MethodChannel('flutter.baseflow.com/permissions/methods');
+    const platformViewsChannel = MethodChannel('flutter/platform_views');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(platformViewsChannel, (call) async {
+      return call.method == 'create' ? 1 : null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, (call) async {
+      if (call.method != 'requestPermissions') return null;
+      final requested = call.arguments! as List<Object?>;
+      return <Object?, Object?>{for (final value in requested) value: 1};
+    });
+    addTearDown(() {
+      CaptureChannel.instance.simulate = false;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(platformViewsChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(permissionChannel, null);
+    });
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+
+    // Enter the simulated capture path (it sets the simulate flag itself).
+    await tester.tap(find.text('Try a simulated scan'));
+    await tester.pumpAndSettle();
+    expect(find.text('New scan'), findsOneWidget); // the setup sheet
+
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start Scan'));
+    await tester.pump(); // sheet pops, capture route pushes
+    await tester.pump(const Duration(milliseconds: 400)); // route transitions
+    // permission → geotag setting (real disk under the override root) →
+    // simulated start → synthetic events; alternate windows and pumps until
+    // the Recording chip is up (same pattern as capture_screen_test).
+    for (var attempt = 0;
+        attempt < 10 && find.text('Recording').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 400)); // ticks → geometry
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    // `_finish` first awaits the event-subscription teardown, whose
+    // generator is suspended on its pending ~175 ms synthetic tick — only
+    // fake-time advance can complete it.
+    await tester.pump(const Duration(milliseconds: 200));
+    // process on a compute isolate → simulate never saves → review opens.
+    for (var attempt = 0;
+        attempt < 40 && find.text('Review scan').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Review scan'), findsOneWidget);
+    expect(find.byType(ReviewScreen), findsOneWidget);
+
+    // "Scan Again" pops review, then the capture route with a scanAgain
+    // result — the home flow must reopen the setup sheet immediately.
+    await tester.tap(find.text('Scan Again'));
+    for (var attempt = 0;
+        attempt < 10 && find.text('New scan').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('New scan'), findsOneWidget); // the sheet is back
+    expect(find.text('Start Scan'), findsOneWidget);
+    // Let both route exit transitions finish before asserting the screens
+    // are really gone (MaterialPageRoute runs a 300 ms reverse animation).
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.byType(ReviewScreen), findsNothing);
   });
 }

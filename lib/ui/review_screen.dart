@@ -1,0 +1,576 @@
+import 'package:flutter/material.dart';
+
+import '../model/capture_report.dart';
+import '../model/scan.dart';
+import '../storage/scan_store.dart';
+import 'mesh_view.dart';
+import 'theme.dart';
+
+/// How the post-capture review was closed — the capture screen acts on it
+/// (`done` → library, `scanAgain` → restart capture, `discarded` → nothing
+/// kept; the scan has already been deleted). There is deliberately NO save:
+/// the app auto-saves before this screen opens.
+enum ReviewResult { done, scanAgain, discarded }
+
+/// Post-capture review, shown after a scan is processed and before the user
+/// returns to the library. Two tabs: the 3D viewport (reusing the viewer's
+/// [MeshView]) and a Report tab with only measured facts from the session's
+/// diagnostics — "—" wherever a value was never measured.
+class ReviewScreen extends StatefulWidget {
+  const ReviewScreen({super.key, required this.scan});
+
+  final Scan scan;
+
+  @override
+  State<ReviewScreen> createState() => _ReviewScreenState();
+}
+
+class _ReviewScreenState extends State<ReviewScreen>
+    with TickerProviderStateMixin {
+  late final TabController _tabs = TabController(length: 2, vsync: this);
+  late final CaptureReport _report = CaptureReport.fromScan(widget.scan);
+
+  /// Cloud-only scans have no triangles to shade — start in points mode
+  /// (same honesty as the viewer screen).
+  late ShadeMode _mode =
+      widget.scan.mesh.isEmpty ? ShadeMode.points : ShadeMode.solid;
+
+  /// Bumped to recreate the [MeshView], whose fresh state starts at the
+  /// FOV-fit framing — the fit-to-model control.
+  int _fitNonce = 0;
+
+  @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  Future<void> _discard() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Discard this scan?'),
+        content: const Text(
+          'The mesh, point cloud and report are deleted permanently. '
+          'This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await ScanStore.delete(widget.scan.id);
+    } catch (_) {
+      // Unsaved (simulated) scan — nothing on disk to remove.
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop(ReviewResult.discarded);
+  }
+
+  void _pop(ReviewResult result) => Navigator.of(context).pop(result);
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Review scan'),
+        bottom: TabBar(
+          controller: _tabs,
+          tabs: const [
+            Tab(icon: Icon(Icons.view_in_ar), text: '3D'),
+            Tab(icon: Icon(Icons.fact_check_outlined), text: 'Report'),
+          ],
+        ),
+      ),
+      body: TabBarView(
+        controller: _tabs,
+        children: [
+          _buildViewportTab(context),
+          _buildReportTab(context),
+        ],
+      ),
+    );
+  }
+
+  // ── 3D tab ────────────────────────────────────────────────────────────────
+
+  Widget _buildViewportTab(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final meshAvailable = !widget.scan.mesh.isEmpty;
+    return Column(
+      children: [
+        Expanded(
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Container(
+                  margin: const EdgeInsets.all(Insets.m),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: cs.onSurface.withValues(alpha: 0.12),
+                    ),
+                  ),
+                  child: MeshView(
+                    key: ValueKey('mesh-fit-$_fitNonce'),
+                    scan: widget.scan,
+                    mode: _mode,
+                  ),
+                ),
+              ),
+              // Honest badge for depth-from-motion captures only.
+              if (widget.scan.quality == CaptureQuality.depthFromMotion)
+                Positioned(
+                  top: Insets.l,
+                  left: Insets.l,
+                  child: Semantics(
+                    label: 'Approximate geometry: captured with depth from '
+                        'motion, not a depth sensor',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Insets.s,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white24),
+                      ),
+                      child: const Text(
+                        'Approximate geometry',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              Positioned(
+                top: Insets.l,
+                right: Insets.l,
+                child: _ShadeModeSelector(
+                  mode: _mode,
+                  meshAvailable: meshAvailable,
+                  onChanged: (m) => setState(() => _mode = m),
+                ),
+              ),
+              Positioned(
+                bottom: Insets.l,
+                left: Insets.l,
+                child: _ViewportPillButton(
+                  tooltip: 'Fit model to view',
+                  semanticsLabel: 'Fit model to view',
+                  icon: Icons.center_focus_strong,
+                  onPressed: () => setState(() => _fitNonce++),
+                ),
+              ),
+            ],
+          ),
+        ),
+        _buildBottomActions(context),
+      ],
+    );
+  }
+
+  // ── Report tab ────────────────────────────────────────────────────────────
+
+  Widget _buildReportTab(BuildContext context) {
+    final r = _report;
+    final session = r.session;
+    final frames = r.frames;
+    final depth = r.depth;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(Insets.m, Insets.m, Insets.m, Insets.m),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _Section(
+            title: 'Capture',
+            rows: [
+              _Row('Technology', r.technologyLabel),
+              _Row('Camera', r.camera?.summary ?? CaptureReport.unavailable),
+              _Row(
+                'Session duration',
+                CaptureReport.formatClock(session?.durationMs),
+              ),
+              _Row(
+                'Tracked time',
+                CaptureReport.formatSeconds(session?.trackingMs),
+              ),
+              _Row(
+                'Tracking losses',
+                CaptureReport.formatCount(session?.trackingLostTransitions),
+              ),
+              _Row(
+                'Keyframes',
+                CaptureReport.formatCount(r.keyframeCount),
+              ),
+            ],
+          ),
+          _Section(
+            title: 'Frames',
+            rows: [
+              _Row('Acquired', CaptureReport.formatCount(frames?.acquired)),
+              _Row(
+                'Fresh depth',
+                CaptureReport.formatCount(frames?.fresh),
+              ),
+              _Row('Submitted', CaptureReport.formatCount(frames?.submitted)),
+              _Row('Integrated', CaptureReport.formatCount(frames?.integrated)),
+              _Row(
+                'Dropped (queue full)',
+                CaptureReport.formatCount(frames?.droppedQueueFull),
+              ),
+              _Row(
+                'Dropped (no buffer)',
+                CaptureReport.formatCount(frames?.droppedNoBuffer),
+              ),
+              _Row('Failed', CaptureReport.formatCount(frames?.failedFrames)),
+            ],
+          ),
+          _Section(
+            title: 'Geometry',
+            rows: [
+              _Row('Points', CaptureReport.formatCount(r.pointCount)),
+              _Row('Triangles', CaptureReport.formatCount(r.triangleCount)),
+              _Row('Structural planes', CaptureReport.formatCount(r.planeCount)),
+            ],
+          ),
+          _Section(
+            title: 'Depth',
+            rows: [
+              _Row(
+                'Mean depth',
+                CaptureReport.formatMeters(depth?.meanDepthMeters),
+              ),
+              _Row(
+                'Max depth',
+                CaptureReport.formatMeters(depth?.maxDepthMeters),
+              ),
+              _Row(
+                'Depth time',
+                CaptureReport.formatSeconds(session?.depthMs),
+              ),
+              _Row(
+                'Fresh depth frames',
+                CaptureReport.formatCount(session?.freshDepthFrames),
+              ),
+              _Row(
+                'Confidence-gated pixels',
+                CaptureReport.formatCount(depth?.confidenceGated),
+              ),
+              _Row(
+                'Frames without confidence',
+                CaptureReport.formatCount(depth?.framesNoConfidence),
+              ),
+            ],
+          ),
+          _Section(
+            title: 'Dimensions',
+            rows: [
+              _Row(
+                'Bounding box',
+                CaptureReport.formatDimensions(r.dimensionsMeters),
+              ),
+            ],
+            children: [
+              if (r.dimensionsMeters != null && r.approximateDimensions)
+                const _Note(
+                  'approximate — measured from depth-from-motion capture',
+                ),
+            ],
+          ),
+          _Section(
+            title: 'Geotagging',
+            rows: [
+              _Row('Position', r.geoSummary),
+            ],
+          ),
+          _Section(
+            title: 'Recommendations',
+            rows: const [],
+            children: [
+              for (final rec in r.recommendations)
+                _RecommendationLine(
+                  text: rec,
+                  isAllClear: rec == CaptureReport.allClearMessage,
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ── shared bottom actions ─────────────────────────────────────────────────
+
+  Widget _buildBottomActions(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(Insets.m, Insets.s, Insets.m, Insets.s),
+        child: Row(
+          children: [
+            Semantics(
+              button: true,
+              label: 'Discard scan',
+              child: IconButton(
+                onPressed: _discard,
+                tooltip: 'Discard scan',
+                icon: Icon(Icons.delete_outline, color: cs.error),
+              ),
+            ),
+            const SizedBox(width: Insets.xs),
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () => _pop(ReviewResult.scanAgain),
+                child: const Text('Scan Again', textAlign: TextAlign.center),
+              ),
+            ),
+            const SizedBox(width: Insets.s),
+            Expanded(
+              child: FilledButton(
+                onPressed: () => _pop(ReviewResult.done),
+                child: const Text('Done', textAlign: TextAlign.center),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ── viewport overlay controls ───────────────────────────────────────────────
+
+/// Compact vertical shade-mode toggle over the viewport — the viewer screen's
+/// selector behaviour rebuilt on [MeshView]'s public `mode` parameter (the
+/// viewer's own widget is private to viewer_screen.dart). Sits on the
+/// always-dark render canvas, so its overlay chrome stays dark in both themes.
+class _ShadeModeSelector extends StatelessWidget {
+  const _ShadeModeSelector({
+    required this.mode,
+    required this.meshAvailable,
+    required this.onChanged,
+  });
+
+  final ShadeMode mode;
+  final bool meshAvailable;
+  final ValueChanged<ShadeMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      padding: const EdgeInsets.all(4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final m in ShadeMode.values)
+            Tooltip(
+              message: !meshAvailable && m != ShadeMode.points
+                  ? '${m.label} — needs a mesh'
+                  : '${m.label} shading',
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 20,
+                color: m == mode
+                    ? const Color(0xFF4CC2FF)
+                    : (!meshAvailable && m != ShadeMode.points
+                        ? Colors.white24
+                        : Colors.white54),
+                onPressed: (!meshAvailable && m != ShadeMode.points)
+                    ? null
+                    : () => onChanged(m),
+                icon: Icon(m.icon),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A circular dark-pill icon button used for viewport controls (fit-to-model).
+class _ViewportPillButton extends StatelessWidget {
+  const _ViewportPillButton({
+    required this.tooltip,
+    required this.semanticsLabel,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final String semanticsLabel;
+  final IconData icon;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticsLabel,
+      child: Tooltip(
+        message: tooltip,
+        child: Material(
+          color: Colors.black.withValues(alpha: 0.5),
+          shape: const CircleBorder(side: BorderSide(color: Colors.white12)),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onPressed,
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Icon(icon, size: 20, color: Colors.white70),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ── report rows ─────────────────────────────────────────────────────────────
+
+/// A titled group of measured facts on a card.
+class _Section extends StatelessWidget {
+  const _Section({
+    required this.title,
+    required this.rows,
+    this.children = const <Widget>[],
+  });
+
+  final String title;
+  final List<_Row> rows;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.only(bottom: Insets.s),
+      child: Padding(
+        padding: const EdgeInsets.all(Insets.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              title,
+              style: tt.titleSmall?.copyWith(
+                color: cs.primary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: Insets.xs),
+            for (final row in rows) row.build(context),
+            ...children,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One measured fact: label on the left, value on the right. Long values wrap
+/// instead of overflowing (narrow screens, large text scales).
+class _Row {
+  const _Row(this.label, this.value);
+
+  final String label;
+  final String value;
+
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
+            ),
+          ),
+          const SizedBox(width: Insets.s),
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A muted full-width footnote inside a section (e.g. "approximate" caveat).
+class _Note extends StatelessWidget {
+  const _Note(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text(
+        text,
+        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
+      ),
+    );
+  }
+}
+
+/// One recommendation line, with a calm check when nothing was wrong.
+class _RecommendationLine extends StatelessWidget {
+  const _RecommendationLine({required this.text, required this.isAllClear});
+
+  final String text;
+  final bool isAllClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            isAllClear ? Icons.check_circle_outline : Icons.info_outline,
+            size: 18,
+            color: isAllClear ? cs.primary : cs.secondary,
+          ),
+          const SizedBox(width: Insets.xs),
+          Expanded(
+            child: Text(text, style: const TextStyle(fontSize: 13, height: 1.3)),
+          ),
+        ],
+      ),
+    );
+  }
+}

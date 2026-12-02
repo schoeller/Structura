@@ -220,6 +220,13 @@ class ArDepthRenderer(
       return
     }
 
+    val tracking = frame.camera.trackingState == TrackingState.TRACKING
+    // Session-quality statistics: one System.nanoTime() sample per rendered
+    // frame — the interval to the previous sample is classified by the state
+    // at its END (see SessionStats), so tracking interruptions and depth
+    // availability are measured in real active-session time and shipped with
+    // the scan's finish diagnostics.
+    plugin.fusion.sessionStats.onFrame(tracking, freshDepthSeen, System.nanoTime())
     when (frame.camera.trackingState) {
       TrackingState.TRACKING -> if (!depthSeen) status(
           "Tracking ✓ — waiting for depth…", CaptureState.WAITING_FOR_DEPTH)
@@ -284,6 +291,9 @@ class ArDepthRenderer(
       try {
         if (resume) {
           plugin.glSession?.resume()
+          // Re-anchor the session stats so the paused span (update() blocked
+          // here the whole time) is never billed.
+          plugin.fusion.sessionStats.onResume(System.nanoTime())
           // No status here: the next tracking/depth frame re-announces
           // recording/waitingForDepth on its own (the dedup key includes the
           // typed state, so the identical words are still re-emitted).
@@ -292,6 +302,8 @@ class ArDepthRenderer(
           // ARCore's update() blocks while the session is paused, so no
           // per-frame status runs — announce the user pause here, typed, and
           // let resume restore the normal state from the tracking loop.
+          // The stats stop accumulating until the resume is consumed.
+          plugin.fusion.sessionStats.onPause()
           status("Session paused — geometry kept. Resume to continue.",
               CaptureState.PAUSED)
         }
@@ -309,10 +321,14 @@ class ArDepthRenderer(
     // session's freshness, depth, loop-closure, or config-log state may leak.
     lastRawDepthTs = 0L
     depthSeen = false
+    freshDepthSeen = false
     loopTracker.reset()
     loopNotified = false
     loggedAppliedConfig = false
     appliedCameraConfigJson = null
+    // …and a fresh set of session-quality timings: no duration/tracking/depth
+    // nanoseconds from the previous scan may leak into this one's report.
+    plugin.fusion.resetSessionStats()
     // …nor its last status: the fresh generation's first line ("AR session
     // starting…") must not be swallowed by the previous generation's identical
     // last key.
@@ -599,6 +615,10 @@ class ArDepthRenderer(
       val prevTs = lastRawDepthTs
       lastRawDepthTs = ts
       counters.fresh.incrementAndGet()
+      // First genuinely fresh raw-depth frame: from here on depth is
+      // available, which anchors the session stats' depthMs.
+      freshDepthSeen = true
+      plugin.fusion.sessionStats.onFreshDepthFrame()
       if (prevTs != 0L && ts > prevTs) {
         val intervalMs = (ts - prevTs) / 1e6f
         counters.emaMs(counters.depthIntervalMsAvg, intervalMs)
@@ -827,6 +847,10 @@ class ArDepthRenderer(
 
   @Volatile private var depthSeen = false
   private var lastRawDepthTs = 0L
+  /** A genuinely fresh raw-depth frame has been seen this session — the
+    * anchor for the session stats' depthMs (GL thread only, like the other
+    * per-session freshness state above). */
+  private var freshDepthSeen = false
 
   /** Session-open snapshot of the applied camera config as a JSON fragment;
    *  read later on the fusion worker when finish diagnostics are assembled. */

@@ -3,10 +3,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/capture/capture_preset.dart';
+import 'package:structura/capture/synthetic_scan.dart';
 import 'package:structura/storage/scan_store.dart';
 import 'package:structura/ui/capture_screen.dart';
+import 'package:structura/ui/review_screen.dart';
+import 'package:structura/ui/viewer_screen.dart';
 
 /// Widget tests for the rebuilt capture HUD, driven fully in simulate mode:
 /// `CaptureChannel.instance.simulate = true` makes start/pause/resume/cancel
@@ -155,5 +159,202 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
+  });
+
+  /// Drive a NON-simulate capture into the unsaved state: the store root is
+  /// an existing FILE (every `ScanStore.save` throws with a real
+  /// FileSystemException — no mocks involved), the mocked native channel
+  /// answers start/finish like a real plugin (finish hands back the same
+  /// realistic wire scan simulate mode produces), and the mocked event
+  /// stream delivers one integrated frame so Finish is enabled. Returns
+  /// without asserting; callers check the unsaved panel.
+  Future<void> pumpUnsavedSaveFailure(WidgetTester tester) async {
+    final blocker = File('${tmp.path}/blocker')..createSync();
+    ScanStore.setOverrideRoot(Directory(blocker.path));
+    CaptureChannel.instance.simulate = false;
+    const captureMethod = MethodChannel('structura/capture');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      switch (call.method) {
+        case 'start':
+        case 'cancel':
+          return null;
+        case 'finish':
+          final raw = SyntheticScan.room();
+          return <Object?, Object?>{
+            'id': 'unsaved-test',
+            'quality': raw.quality.name,
+            'mesh': MeshCodec.encodeMesh(raw.mesh),
+          };
+      }
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      const EventChannel('structura/capture/events'),
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) => sink.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+        }),
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+    });
+
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget); // the event landed
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    // finish (mocked, immediate) → process on a compute isolate (needs real
+    // event-loop windows, like the disk I/O below) → save throws → unsaved.
+    for (var attempt = 0;
+        attempt < 40 &&
+            find.text('Scan could not be saved').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+  }
+
+  testWidgets(
+      'a failed save shows the explicit unsaved panel and never navigates; '
+      'a Retry that saves reaches review', (tester) async {
+    await pumpUnsavedSaveFailure(tester);
+
+    // The whole scan sits in an explicit UNSAVED state — not a snackbar
+    // followed by navigation.
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(find.text('Export'), findsOneWidget);
+    expect(find.text('Discard'), findsOneWidget);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(ViewerScreen), findsNothing);
+
+    // Make the store healthy again and Retry: the scan must reach review,
+    // exactly like a first-attempt save would have.
+    final good = Directory('${tmp.path}/good')..createSync(recursive: true);
+    ScanStore.setOverrideRoot(good);
+    await tester.tap(find.text('Retry'));
+    for (var attempt = 0;
+        attempt < 64 && find.byType(ReviewScreen).evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Review scan'), findsOneWidget);
+    expect(find.text('3D'), findsOneWidget);
+    expect(find.text('Report'), findsOneWidget);
+    expect(
+      File(p.join(good.path, 'unsaved-test', 'scan.json')).existsSync(),
+      isTrue, // the Retry really persisted the scan
+    );
+  });
+
+  testWidgets(
+      'Export on the unsaved panel opens the format sheet over the '
+      'in-memory scan', (tester) async {
+    await pumpUnsavedSaveFailure(tester);
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+
+    await tester.tap(find.text('Export'));
+    await tester.pumpAndSettle();
+    expect(find.text('Export unsaved scan to…'), findsOneWidget);
+    expect(find.text('PLY (point cloud / MeshLab)'), findsOneWidget);
+    expect(find.text('GLB (web, single file)'), findsOneWidget);
+
+    // Close the sheet without exporting (the share sheet itself needs a
+    // platform channel no test host answers): the unsaved state must remain.
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(find.text('Export unsaved scan to…'), findsNothing);
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Discard on the unsaved panel confirms and pops without saving',
+      (tester) async {
+    await pumpUnsavedSaveFailure(tester);
+
+    // Point the store at a healthy root: a save WOULD succeed now, and the
+    // discard path must still not write anything.
+    final good = Directory('${tmp.path}/good')..createSync(recursive: true);
+    ScanStore.setOverrideRoot(good);
+
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard unsaved scan?'), findsOneWidget);
+
+    // Keep scan → the unsaved state stays on screen.
+    await tester.tap(find.text('Keep scan'));
+    await tester.pumpAndSettle();
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+
+    // Open the dialog again; its Discard (not the panel's) confirms → pops
+    // back, nothing saved.
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Discard'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget); // back at the base route
+    expect(good.listSync(), isEmpty); // nothing was persisted
+  });
+
+  testWidgets(
+      'simulate finish opens the review screen (not the viewer); Done '
+      'returns to the library', (tester) async {
+    await pumpRecording(tester);
+    await tester.pump(const Duration(milliseconds: 200)); // one synthetic tick → geometry
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    // `_finish` first awaits the event-subscription teardown, whose
+    // generator is suspended on its pending ~175 ms synthetic tick — only
+    // fake-time advance can complete it.
+    await tester.pump(const Duration(milliseconds: 200));
+    // Simulated scans never save — review opens directly. Processing runs
+    // on a compute isolate, so alternate real event-loop windows and pumps.
+    for (var attempt = 0;
+        attempt < 40 && find.byType(ReviewScreen).evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Review scan'), findsOneWidget);
+    expect(find.text('3D'), findsOneWidget);
+    expect(find.text('Report'), findsOneWidget);
+    expect(find.byType(ViewerScreen), findsNothing);
+
+    // Done closes review, then the capture route itself — the library is
+    // back, having received a plain done result. (Two "Done" texts are up:
+    // the review button and the capture screen's finished processing stage
+    // label underneath — tap the review's.)
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // both pops finish
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
   });
 }

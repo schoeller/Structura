@@ -13,11 +13,13 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
+import '../export/export_service.dart';
+import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
+import 'review_screen.dart';
 import 'theme.dart';
-import 'viewer_screen.dart';
 
 /// HUD accent colours. Fixed values, deliberately not theme-derived: they sit
 /// over the live camera feed, which can be any brightness regardless of the
@@ -47,6 +49,18 @@ const Color _hudPanel = Color(0xF00A0C10);
 /// in `error` (never back to a live-scan look): the native side closes ARCore
 /// during every finalization, so the session is genuinely gone.
 ///
+/// A failed SAVE after a successful finish is deliberately different and
+/// lives OUTSIDE the phase table (a failed write is not a failed capture):
+/// the phase stays in `finishing` and the screen shows the explicit unsaved
+/// state (`_unsavedScan` — Retry the save / Export the mesh / Discard). It
+/// navigates nowhere until the save succeeds (→ review) or the user
+/// discards, so one failed write can never lose a finished scan.
+///
+/// On success the finished scan opens [ReviewScreen] ON TOP of this route;
+/// the review outcome is popped back to the library as a
+/// [CaptureScreenResult] (`scanAgain` → the home screen reopens the setup
+/// sheet immediately).
+///
 /// Backgrounding while live (starting/recording/paused) cancels the session
 /// exactly once — see `didChangeAppLifecycleState`.
 enum CapturePhase {
@@ -73,6 +87,24 @@ enum CapturePhase {
   /// A channel call threw (start, pause, resume or finish). Offers Retry
   /// (a fresh start generation) and Close.
   error,
+}
+
+/// What the capture screen hands back to the route that pushed it (the home
+/// library) when the session ends. The value travels as this route's pop
+/// result. After a successful save the user first moves through
+/// [ReviewScreen], whose outcome is translated 1:1: `done`/`discarded`
+/// simply return to the library, while `scanAgain` makes the home screen
+/// reopen the capture setup sheet straight away.
+enum CaptureScreenResult {
+  /// Reviewed and kept — back at the library.
+  done,
+
+  /// Deleted from review — back at the library, nothing stored.
+  discarded,
+
+  /// The user wants another capture right away: the home screen reopens the
+  /// setup sheet (same real/simulated path as the original entry).
+  scanAgain,
 }
 
 /// Events the capture UI feeds into the phase machine.
@@ -165,14 +197,17 @@ enum CaptureStatusKind {
 
 /// Pure mapping from the TYPED native capture state (the `state` field on the
 /// event, a [CaptureState] name from the Android plugin) to a chip state.
-/// Returns null for "busy" (non-fatal worker/preview notices that must never
-/// move the chip), and for null/unknown names (older native builds, iOS) —
-/// the caller then falls back to [captureStatusKindFromNative].
+/// `limitedTracking` is the iOS ARKit LIMITED tracking state — Android never
+/// reports it, and it renders as the same "Limited tracking" chip as
+/// `trackingLost`. Returns null for "busy" (non-fatal worker/preview notices
+/// that must never move the chip), and for null/unknown names (older native
+/// builds) — the caller then falls back to [captureStatusKindFromNative].
 CaptureStatusKind? captureStatusKindFromState(String? state) => switch (state) {
       'starting' => CaptureStatusKind.starting,
       'recording' => CaptureStatusKind.recording,
       'waitingForDepth' => CaptureStatusKind.waitingForDepth,
       'trackingLost' => CaptureStatusKind.trackingLost,
+      'limitedTracking' => CaptureStatusKind.limitedTracking,
       'paused' => CaptureStatusKind.paused,
       'error' => CaptureStatusKind.error,
       _ => null, // "busy", null, or a name this build doesn't know
@@ -307,6 +342,25 @@ class _CaptureScreenState extends State<CaptureScreen>
   ProcessStage? _processStage;
   ProcessMetrics? _processMetrics;
   ScanGeo? _scanGeo;
+
+  /// The UNSAVED state, deliberately separate from [CapturePhase] — the phase
+  /// table stays pure, and a failed save is not a failed capture. Set when
+  /// `ScanStore.save` throws after a successful finish: the processed scan
+  /// plus its raw wire blobs stay in memory, the HUD shows the unsaved panel
+  /// (Retry the save / Export the mesh / Discard), and nothing navigates
+  /// until the save succeeds (→ review) or the user discards. One failed
+  /// write can never lose the scan.
+  Scan? _unsavedScan;
+  Uint8List? _unsavedRawMeshBlob;
+  Uint8List? _unsavedRawCloudBlob;
+
+  /// True while an unsaved-scan save (first attempt or Retry) is in flight —
+  /// the unsaved panel shows progress instead of a second tappable Retry.
+  bool _saveBusy = false;
+
+  /// The same share/export pipeline the viewer screen uses, driven directly
+  /// from the in-memory scan when persistence failed.
+  final ExportService _export = ExportService();
 
   /// Geometry exists when the live field has vertices OR any frame was
   /// integrated.
@@ -580,11 +634,15 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
   }
 
-  /// Finish + process + save + navigate. An empty field never reaches the
+  /// Finish + process + save + review. An empty field never reaches the
   /// channel: the user is asked whether to keep scanning or discard (a silent
   /// empty archive is the worst outcome). Typed native failures land in the
   /// error state with Retry/Close — the native side has already torn the
-  /// session down, so the honest UI never claims a live scan afterwards.
+  /// session down, so the honest UI never claims a live scan afterwards. A
+  /// failed SAVE is different: the session is over and the processed scan is
+  /// real, so the screen stays put in the explicit unsaved state (Retry /
+  /// Export / Discard) instead of navigating away — one failed write must
+  /// never lose a finished capture.
   Future<void> _finish() async {
     if (!_geometryExists) {
       await _confirmEmptyFinish();
@@ -595,15 +653,17 @@ class _CaptureScreenState extends State<CaptureScreen>
     });
     _elapsedTicker?.cancel();
     await _sub?.cancel();
+    final CaptureFinish raw;
+    final Scan scan;
     try {
       // 1. Native fuses + returns the RAW scan (and its exact wire blobs).
-      final raw = await _channel.finish();
+      raw = await _channel.finish();
       // 2. Process it — raw depth fusion is dense and noisy; ScanProcessor
       //    welds, de-speckles, decimates, and rebuilds normals on a background
-      //    isolate before the viewer sees it. Automatic de-drift merging stays
+      //    isolate before review sees it. Automatic de-drift merging stays
       //    OFF (measured, reported — the viewer banner is the explicit path
       //    until a merge is proven to help).
-      final scan = await ScanProcessor.process(
+      scan = await ScanProcessor.process(
         raw.scan,
         onStage: (stage) {
           if (mounted) setState(() => _processStage = stage);
@@ -626,43 +686,6 @@ class _CaptureScreenState extends State<CaptureScreen>
           }
         },
       );
-      // Auto-save: a finished scan is never lost to a forgotten tap. Assign
-      // the geotag (if any), persist — WITH the raw artifacts for comparison —
-      // and surface failures without blocking. Simulated scans stay unsaved.
-      scan.geo = _scanGeo;
-      final m = _processMetrics;
-      if (m != null) {
-        scan.processMetricsJson = json.encode({
-          'verticesBefore': m.verticesBefore,
-          'trianglesBefore': m.trianglesBefore,
-          'verticesAfter': m.verticesAfter,
-          'trianglesAfter': m.trianglesAfter,
-          'weldMerged': m.weldMerged,
-          'islandTrianglesDropped': m.islandTrianglesDropped,
-          'decimated': m.decimated,
-          'componentsBefore': m.componentsBefore,
-          'componentsAfter': m.componentsAfter,
-        });
-      }
-      if (!_channel.simulate) {
-        try {
-          await ScanStore.save(
-            scan,
-            rawMeshBlob: raw.rawMeshBlob,
-            rawCloudBlob: raw.rawCloudBlob,
-          );
-        } catch (e) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('Scan could not be saved: $e')),
-            );
-          }
-        }
-      }
-      if (!mounted) return;
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => ViewerScreen(scan: scan)),
-      );
     } on CaptureFailure catch (f) {
       // Typed native outcome: the native side has ALREADY closed ARCore
       // (every finalization tears the session down), so the honest response
@@ -680,6 +703,7 @@ class _CaptureScreenState extends State<CaptureScreen>
               'start a new scan when ready.'),
         ),
       );
+      return;
     } catch (e) {
       // Native finalization has already torn down ARCore. A Dart timeout or a
       // decode/process error must not leave a scanning UI over that dead
@@ -690,6 +714,214 @@ class _CaptureScreenState extends State<CaptureScreen>
         _processStage = null;
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
       });
+      return;
+    }
+    if (!mounted) return;
+    // Auto-save: a finished scan is never lost to a forgotten tap. Assign the
+    // geotag (if any) and persist — WITH the raw artifacts for comparison —
+    // before review opens. Simulated scans stay unsaved and go straight to
+    // review.
+    scan.geo = _scanGeo;
+    final m = _processMetrics;
+    if (m != null) {
+      scan.processMetricsJson = json.encode({
+        'verticesBefore': m.verticesBefore,
+        'trianglesBefore': m.trianglesBefore,
+        'verticesAfter': m.verticesAfter,
+        'trianglesAfter': m.trianglesAfter,
+        'weldMerged': m.weldMerged,
+        'islandTrianglesDropped': m.islandTrianglesDropped,
+        'decimated': m.decimated,
+        'componentsBefore': m.componentsBefore,
+        'componentsAfter': m.componentsAfter,
+      });
+    }
+    if (!_channel.simulate) {
+      try {
+        await ScanStore.save(
+          scan,
+          rawMeshBlob: raw.rawMeshBlob,
+          rawCloudBlob: raw.rawCloudBlob,
+        );
+      } catch (e) {
+        // The old flow surfaced this in a snackbar and navigated to the
+        // viewer anyway — a scan that existed nowhere but that viewer
+        // session. Now the processed scan (and its raw artifacts) stay in
+        // memory and the HUD shows the explicit unsaved state: Retry the
+        // save, Export the mesh, or Discard. No navigation until the save
+        // succeeds or the user chooses to throw it away.
+        if (!mounted) return;
+        setState(() {
+          _unsavedScan = scan;
+          _unsavedRawMeshBlob = raw.rawMeshBlob;
+          _unsavedRawCloudBlob = raw.rawCloudBlob;
+        });
+        return;
+      }
+    }
+    await _openReview(scan);
+  }
+
+  /// The scan is processed and persisted (or simulated, which never
+  /// persists): open the review screen. The review route opens ON TOP of
+  /// this one rather than replacing it — this route must still exist when
+  /// review closes, so its outcome can be popped onward to the library as a
+  /// [CaptureScreenResult] (`scanAgain` → the home screen immediately
+  /// reopens the setup sheet).
+  Future<void> _openReview(Scan scan) async {
+    final ReviewResult? review = await Navigator.of(context).push(
+      MaterialPageRoute<ReviewResult>(builder: (_) => ReviewScreen(scan: scan)),
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop(
+      switch (review ?? ReviewResult.done) {
+        ReviewResult.done => CaptureScreenResult.done,
+        ReviewResult.discarded => CaptureScreenResult.discarded,
+        ReviewResult.scanAgain => CaptureScreenResult.scanAgain,
+      },
+    );
+  }
+
+  /// Re-attempt persisting the unsaved scan (its raw artifacts travel with
+  /// it, exactly as the first save would have written them). Success →
+  /// review, as a normal finish; another failure keeps the unsaved state on
+  /// screen — the scan is still not lost.
+  Future<void> _retrySave() async {
+    final scan = _unsavedScan;
+    if (scan == null || _saveBusy) return;
+    setState(() => _saveBusy = true);
+    try {
+      await ScanStore.save(
+        scan,
+        rawMeshBlob: _unsavedRawMeshBlob,
+        rawCloudBlob: _unsavedRawCloudBlob,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saveBusy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Scan could not be saved: $e')),
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _unsavedScan = null;
+      _unsavedRawMeshBlob = null;
+      _unsavedRawCloudBlob = null;
+      _saveBusy = false;
+    });
+    await _openReview(scan);
+  }
+
+  /// Throw the unsaved scan away — with confirmation, because nothing was
+  /// ever persisted. The capture session already ended (every finalization
+  /// tears it down), so leaving is a plain pop; nothing is saved on this
+  /// path.
+  Future<void> _discardUnsaved() async {
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Discard unsaved scan?'),
+        content: const Text(
+          'The processed scan was never saved to this device — discarding '
+          'deletes it permanently.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Keep scan'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (!(discard ?? false)) return;
+    setState(() {
+      _unsavedScan = null;
+      _unsavedRawMeshBlob = null;
+      _unsavedRawCloudBlob = null;
+    });
+    if (mounted) {
+      Navigator.of(context).pop(CaptureScreenResult.discarded);
+    }
+  }
+
+  /// Export sheet for the UNSAVED scan: the same formats the viewer offers,
+  /// driven straight from the in-memory scan — no persistence required, so a
+  /// copy can leave the device even though the save failed.
+  void _showUnsavedExportSheet() {
+    final scan = _unsavedScan;
+    if (scan == null) return;
+    final cloudOnly = scan.mesh.isEmpty;
+    final theme = Theme.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor:
+          theme.bottomSheetTheme.modalBackgroundColor ??
+          theme.colorScheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        final sheetTheme = Theme.of(sheetContext);
+        return SafeArea(
+          // Scrollable, unlike the viewer's sheet: the format list must fit
+          // short screens (a modal sheet is capped at ~9/16 of the height).
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: Insets.s),
+                const Text(
+                  'Export unsaved scan to…',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: Insets.s),
+                for (final f in ExportService.offered)
+                  ListTile(
+                    enabled: !cloudOnly || !ExportService.formatNeedsMesh(f),
+                    title: Text(
+                      f.label,
+                      style: TextStyle(
+                        color: cloudOnly && ExportService.formatNeedsMesh(f)
+                            ? sheetTheme.colorScheme.onSurface
+                                  .withValues(alpha: 0.38)
+                            : null,
+                      ),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: (cloudOnly && ExportService.formatNeedsMesh(f))
+                        ? null
+                        : () {
+                            Navigator.of(sheetContext).pop();
+                            _exportUnsavedAs(f);
+                          },
+                  ),
+                const SizedBox(height: Insets.s),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Share the unsaved scan's mesh via the system share sheet — the same
+  /// [ExportService] path the viewer uses.
+  Future<void> _exportUnsavedAs(ExportFormat format) async {
+    final scan = _unsavedScan;
+    if (scan == null) return;
+    try {
+      await _export.shareToTools(scan, format);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Export failed: $e')),
+      );
     }
   }
 
@@ -720,11 +952,17 @@ class _CaptureScreenState extends State<CaptureScreen>
     if (discard ?? false) await _cancel();
   }
 
-  /// Top-left Close. On a live session with geometry, confirm the discard
+  /// Top-left Close. With an unsaved processed scan, route to the same
+  /// confirmed discard the unsaved panel offers (no save, no navigation with
+  /// geometry in hand). On a live session with geometry, confirm the discard
   /// first; otherwise close immediately as today. (An errored session closes
   /// immediately too: the field is already gone, so "discard?" would be a
   /// lie about something that can still be kept.)
   Future<void> _onCloseTapped() async {
+    if (_unsavedScan != null) {
+      await _discardUnsaved();
+      return;
+    }
     final liveScan =
         _phase == CapturePhase.recording || _phase == CapturePhase.paused;
     if (liveScan && _geometryExists) {
@@ -770,11 +1008,15 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   @override
   Widget build(BuildContext context) {
-    final chip = captureStatusKind(
-      _status,
-      state: _statusState,
-      phase: _phase,
-    );
+    // An unsaved processed scan is the one condition the phase machine can't
+    // express: the session is over and something is wrong. The chip says so.
+    final chip = _unsavedScan != null
+        ? CaptureStatusKind.error
+        : captureStatusKind(
+            _status,
+            state: _statusState,
+            phase: _phase,
+          );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -812,7 +1054,11 @@ class _CaptureScreenState extends State<CaptureScreen>
                       _HudIconButton(
                         icon: Icons.close,
                         tooltip: 'Close',
-                        onPressed: _phase == CapturePhase.finishing
+                        // Disabled mid-finish; live again in the unsaved
+                        // state, where it routes to the confirmed discard.
+                        onPressed:
+                            _phase == CapturePhase.finishing &&
+                                _unsavedScan == null
                             ? null
                             : _onCloseTapped,
                       ),
@@ -890,11 +1136,16 @@ class _CaptureScreenState extends State<CaptureScreen>
                     elapsedSeconds: _elapsedSeconds,
                     processStage: _processStage,
                     errorDetail: _errorDetail,
+                    unsaved: _unsavedScan != null,
+                    saveBusy: _saveBusy,
                     onPause: _pause,
                     onResume: _resume,
                     onFinish: _finish,
                     onRetry: _startCapture,
                     onClose: _cancel,
+                    onRetrySave: _retrySave,
+                    onExportUnsaved: _showUnsavedExportSheet,
+                    onDiscardUnsaved: _discardUnsaved,
                   ),
                 ),
               ),
@@ -910,8 +1161,9 @@ class _CaptureScreenState extends State<CaptureScreen>
 
 /// The bottom HUD column. Every visible/enable decision derives from [phase]:
 /// recording → Pause + Finish; paused → Resume + Finish (clock frozen);
-/// starting → both visible but disabled; finishing → the processing indicator
-/// only; error → the recovery panel.
+/// starting → both visible but disabled; finishing → the processing
+/// indicator, or the unsaved recovery panel while a processed scan awaits
+/// persistence; error → the recovery panel.
 class _BottomHud extends StatelessWidget {
   const _BottomHud({
     required this.phase,
@@ -920,11 +1172,16 @@ class _BottomHud extends StatelessWidget {
     required this.elapsedSeconds,
     this.processStage,
     this.errorDetail,
+    this.unsaved = false,
+    this.saveBusy = false,
     required this.onPause,
     required this.onResume,
     required this.onFinish,
     required this.onRetry,
     required this.onClose,
+    required this.onRetrySave,
+    required this.onExportUnsaved,
+    required this.onDiscardUnsaved,
   });
 
   final CapturePhase phase;
@@ -933,11 +1190,22 @@ class _BottomHud extends StatelessWidget {
   final int elapsedSeconds;
   final ProcessStage? processStage;
   final String? errorDetail;
+
+  /// A processed scan is waiting to be persisted — shown instead of the
+  /// finishing indicator (the save failed; Retry/Export/Discard are live).
+  final bool unsaved;
+
+  /// True while the unsaved scan's save is in flight.
+  final bool saveBusy;
+
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onFinish;
   final VoidCallback onRetry;
   final VoidCallback onClose;
+  final VoidCallback onRetrySave;
+  final VoidCallback onExportUnsaved;
+  final VoidCallback onDiscardUnsaved;
 
   @override
   Widget build(BuildContext context) {
@@ -988,7 +1256,14 @@ class _BottomHud extends StatelessWidget {
         ],
         const SizedBox(height: Insets.s),
         if (phase == CapturePhase.finishing)
-          _FinishingIndicator(stage: processStage)
+          unsaved
+              ? _UnsavedPanel(
+                  busy: saveBusy,
+                  onRetry: onRetrySave,
+                  onExport: onExportUnsaved,
+                  onDiscard: onDiscardUnsaved,
+                )
+              : _FinishingIndicator(stage: processStage)
         else if (phase == CapturePhase.error)
           _ErrorPanel(detail: errorDetail, onRetry: onRetry, onClose: onClose)
         else
@@ -1321,6 +1596,128 @@ class _ErrorPanel extends StatelessWidget {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The UNSAVED recovery panel: the processed scan could not be persisted, so
+/// the HUD stays on it instead of navigating away — one failed save must
+/// never lose a finished capture. Retry re-attempts the save, Export shares
+/// the in-memory mesh, Discard throws it away (with confirmation).
+class _UnsavedPanel extends StatelessWidget {
+  const _UnsavedPanel({
+    required this.onRetry,
+    required this.onExport,
+    required this.onDiscard,
+    this.busy = false,
+  });
+
+  final VoidCallback onRetry;
+  final VoidCallback onExport;
+  final VoidCallback onDiscard;
+
+  /// True while the save attempt is in flight: progress instead of buttons,
+  /// so a slow save can't be double-fired.
+  final bool busy;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Insets.m),
+      decoration: BoxDecoration(
+        color: _hudPanel,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.save_as_outlined, color: _hudAmber),
+              SizedBox(width: Insets.s),
+              Text(
+                'Scan could not be saved',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Insets.s),
+          const Text(
+            'The processed scan is only in memory. Retry the save, export it '
+            'to keep a copy, or discard it.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: Colors.white70,
+              fontSize: 13,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: Insets.m),
+          if (busy)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: Insets.s),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: Insets.s),
+                  Text(
+                    'Saving…',
+                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ],
+              ),
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: onRetry,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _hudGreen,
+                      foregroundColor: Colors.black,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: Insets.s),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: onExport,
+                    icon: const Icon(Icons.ios_share),
+                    label: const Text('Export'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white38),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: Insets.s),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: onDiscard,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _hudRed,
+                      side: const BorderSide(color: Colors.white38),
+                    ),
+                    child: const Text('Discard'),
+                  ),
+                ),
+              ],
+            ),
         ],
       ),
     );

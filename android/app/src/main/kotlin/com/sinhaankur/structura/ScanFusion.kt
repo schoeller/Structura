@@ -54,6 +54,21 @@ class ScanFusion(
     private val sessionCounters = FusionCounters()
     val counters: FusionCounters get() = sessionCounters
 
+    /**
+     * Real capture-session quality timings (duration/tracking/depth, lost
+     * transitions — see [SessionStats]). The GL renderer samples once per
+     * rendered frame; [configure]/[reset] — and the renderer's own session
+     * reopen via [resetSessionStats] — install a fresh zeroed instance, and
+     * the finish diagnostics serialize it as the top-level `"sessionStats"`
+     * object of the diagnostics JSON.
+     */
+    @Volatile var sessionStats: SessionStats = SessionStats()
+        private set
+
+    /** Install zeroed session stats (also called when the renderer reopens
+     *  the AR session for a new scan). */
+    fun resetSessionStats() { sessionStats = SessionStats() }
+
     /** Worker-confined grid — recreated by [configure]. */
     private var grid: TsdfGrid = TsdfGrid(settings, sessionCounters)
 
@@ -107,6 +122,7 @@ class ScanFusion(
             // and a new generation so stale queued work is dropped untouched.
             generation++
             sessionCounters.reset()
+            resetSessionStats()
             grid = TsdfGrid(settings, sessionCounters)
             lastRecordingStats = null
             recordingFailed = false
@@ -402,6 +418,7 @@ class ScanFusion(
             "\"poolInFlight\":${pool.inFlight}," +
             "\"recordingFailed\":$recordingFailed," +
             "\"recordingRequested\":$recordingRequested," +
+            "\"sessionStats\":${sessionStats.toJson()}," +
             "\"recording\":${(recording?.stats ?: lastRecordingStats)?.toJson() ?: "null"}}"
     }
 
@@ -413,6 +430,7 @@ class ScanFusion(
             recordingRequested = false
             recordingFailed = false
             sessionCounters.reset()
+            resetSessionStats()
             grid = TsdfGrid(settings, sessionCounters)
             framesSinceProgress = 0
             framesSinceSnapshot = 0

@@ -23,6 +23,27 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private var meshAnchors: [UUID: ARMeshAnchor] = [:]
   private var frameCount = 0
 
+  /// Typed state strings that ride beside "status" in the capture event stream —
+  /// the same vocabulary Android's `CaptureState` object sends. The Dart HUD
+  /// (`captureStatusKindFromState`) recognises exactly these spellings and
+  /// ignores anything else. iOS never emits `waitingForDepth`: with the LiDAR
+  /// scene mesh there is no separate "waiting for depth" phase — `.normal`
+  /// simply means recording.
+  private enum CaptureState {
+    static let starting = "starting"
+    static let recording = "recording"
+    static let waitingForDepth = "waitingForDepth"
+    static let trackingLost = "trackingLost"
+    static let limitedTracking = "limitedTracking"
+    static let paused = "paused"
+    static let error = "error"
+  }
+
+  /// The last typed state announced to the HUD: the per-frame event carries
+  /// status/state only when this CHANGES (Android dedupes the same way).
+  /// Reset in start() so a fresh scan re-announces.
+  private var lastState: String?
+
   /// The most recent frame, kept so finish() can fuse a depth point cloud and, as
   /// a fallback, sample colors. Cleared on finish/cancel so we never pin buffers.
   private var lastFrame: ARFrame?
@@ -58,9 +79,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       result(nil)
     case "pause":
       session?.pause()
+      emitStatus("Session paused — geometry kept. Resume to continue.",
+                 state: CaptureState.paused)
       result(nil)
     case "resume":
       if let cfg = makeConfig() { session?.run(cfg) }
+      // ARKit needs a moment to re-localise after run(); the next didUpdate
+      // frame re-announces the real tracking state.
+      emitStatus("Resuming tracking…", state: CaptureState.starting)
       result(nil)
     case "finish":
       result(finish())
@@ -116,6 +142,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     self.meshAnchors.removeAll()
     self.keyframes.removeAll()
     self.lastKeyframePosition = nil
+    self.lastState = nil
   }
 
   // MARK: - ARSessionDelegate
@@ -137,14 +164,19 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // throttle events ~6×/sec
     if frameCount % 10 != 0 { return }
     self.lastFrame = frame
-    let verts = meshAnchors.values.reduce(0) { $0 + $1.geometry.vertices.count }
-    let coverage = min(1.0, Double(meshAnchors.count) / 40.0)
-    eventSink?([
-      "coverage": coverage,
-      "frameCount": frameCount,
-      "vertexCount": verts,
-      "keyframes": keyframes.count,
-    ])
+    var event = metricsEvent()
+    // Typed HUD state, ONLY while a capture is live (`self.session` is the
+    // plugin's active flag — the `session` parameter shadows the property) and
+    // ONLY when it changed since the last announcement.
+    if self.session != nil {
+      let (state, status) = trackingStatus(for: frame)
+      if state != lastState {
+        lastState = state
+        event["status"] = status
+        event["state"] = state
+      }
+    }
+    eventSink?(event)
   }
 
   /// True when the camera has moved at least `keyframeSpacingMeters` from the last
@@ -174,6 +206,66 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
     for a in anchors { meshAnchors.removeValue(forKey: a.identifier) }
+  }
+
+  /// ARKit interrupted the session (app backgrounded, incoming call, …). No
+  /// frames arrive until it ends, so announce the outage now.
+  func sessionWasInterrupted(_ session: ARSession) {
+    emitStatus("Tracking interrupted — resume when ready.",
+               state: CaptureState.trackingLost)
+  }
+
+  /// ARKit resumed, but it needs a moment to re-localise: announce "starting"
+  /// and let the next didUpdate frame restore the real state.
+  func sessionInterruptionEnded(_ session: ARSession) {
+    emitStatus("Resuming tracking…", state: CaptureState.starting)
+  }
+
+  // MARK: - HUD status
+
+  /// The metrics baseline every capture event carries (Android's emitStatus
+  /// sends the same fields). capture_screen.dart applies vertexCount on every
+  /// event unconditionally and defaults missing keys to 0, so one-off status
+  /// events must carry fresh values too — a status-only map would visibly zero
+  /// the HUD counters.
+  private func metricsEvent() -> [String: Any] {
+    let verts = meshAnchors.values.reduce(0) { $0 + $1.geometry.vertices.count }
+    let coverage = min(1.0, Double(meshAnchors.count) / 40.0)
+    return [
+      "coverage": coverage,
+      "frameCount": frameCount,
+      "vertexCount": verts,
+      "keyframes": keyframes.count,
+    ]
+  }
+
+  /// Map the camera's tracking state to the typed (state, status) pair the HUD
+  /// consumes. `.limited` carries an associated `Reason` we don't need — the
+  /// bare pattern matches all of them. iOS has no `waitingForDepth`: the LiDAR
+  /// scene mesh needs no warm-up beyond tracking itself.
+  private func trackingStatus(for frame: ARFrame) -> (state: String, status: String) {
+    switch frame.camera.trackingState {
+    case .normal:
+      return (CaptureState.recording, "Tracking — scanning…")
+    case .limited:
+      return (CaptureState.limitedTracking,
+              "Limited tracking — move slowly and keep surfaces in view.")
+    case .notAvailable:
+      return (CaptureState.trackingLost,
+              "Waiting for motion tracking — point the camera at a surface and move slowly.")
+    }
+  }
+
+  /// One-off status emission (pause/resume, session interruption). Only while a
+  /// capture is live; updates `lastState` so the next per-frame event doesn't
+  /// swallow the return to a previous state.
+  private func emitStatus(_ status: String, state: String) {
+    guard session != nil else { return }
+    lastState = state
+    var event = metricsEvent()
+    event["status"] = status
+    event["state"] = state
+    eventSink?(event)
   }
 
   // MARK: - Finalize → STM1 blob
