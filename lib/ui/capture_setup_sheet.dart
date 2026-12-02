@@ -1,0 +1,379 @@
+import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+import '../capture/capture_channel.dart';
+import '../capture/capture_preset.dart';
+import '../model/scan.dart';
+import '../storage/scan_store.dart';
+import 'theme.dart';
+
+/// What the shared geotag flip decided, so both entry points (the home
+/// app-bar button and [CaptureSetupSheet]) can say exactly what happened.
+enum GeotagToggleResult { enabled, disabled, permissionDenied }
+
+/// The ONE permission-aware geotag toggle, shared by the home app-bar button
+/// and the capture setup sheet — two entry points, one behaviour, no drift.
+///
+/// Enabling asks for location permission right away: a scan-time prompt would
+/// be too late to be useful. Denying keeps geotagging off, honestly.
+/// [requestLocationPermission] is injectable so tests can fake the OS prompt;
+/// production goes through permission_handler, and a platform without the
+/// plugin (tests / desktop) also keeps geotagging off instead of faking
+/// success.
+Future<GeotagToggleResult> toggleGeotagSetting({
+  Future<bool> Function()? requestLocationPermission,
+}) async {
+  final enabled = !(await ScanStore.geotagEnabled());
+  if (enabled) {
+    final granted = requestLocationPermission != null
+        ? await requestLocationPermission()
+        : await _requestLocationPermission();
+    if (!granted) return GeotagToggleResult.permissionDenied;
+  }
+  await ScanStore.setGeotagEnabled(enabled);
+  return enabled ? GeotagToggleResult.enabled : GeotagToggleResult.disabled;
+}
+
+Future<bool> _requestLocationPermission() async {
+  try {
+    return (await Permission.locationWhenInUse.request()).isGranted;
+  } catch (_) {
+    // No permission plugin on this platform build — stay off, honestly.
+    return false;
+  }
+}
+
+/// The one line each toggle outcome surfaces to the user.
+String geotagToggleMessage(GeotagToggleResult result) => switch (result) {
+      GeotagToggleResult.enabled =>
+        'Geotagging on — new scans store GPS position.',
+      GeotagToggleResult.disabled => 'Geotagging off.',
+      GeotagToggleResult.permissionDenied =>
+        'Location permission denied — geotagging stays off.',
+    };
+
+/// The capture settings the native side ACTUALLY applies per mode — the same
+/// numbers the chooser in `capture_screen.dart` surfaces ("30 mm voxels · up
+/// to 12 m"). Keep in sync with the native defaults; never invent values here.
+String captureModeDetails(CaptureMode mode) => switch (mode) {
+      CaptureMode.room => 'Walls, floors, corners · 30 mm voxels · up to 12 m',
+      CaptureMode.object => 'Small objects · 5 mm voxels · up to 2.5 m',
+    };
+
+/// The honest capability line from the SAME source as the home screen's device
+/// card: what `querySupport()` measured, never a dressed-up claim.
+String captureCapabilityLabel(CaptureQuality quality) => switch (quality) {
+      CaptureQuality.lidar => 'LiDAR',
+      CaptureQuality.depthFromMotion =>
+        'Depth from motion — approximate geometry',
+      CaptureQuality.unknown => 'Capability unknown',
+    };
+
+/// The one technique tip before a scan: smooth TRANSLATION beats pivoting in
+/// place — the tracker needs to see surfaces from several angles.
+const String captureTechniqueTip =
+    'Move slowly sideways so the phone can see surfaces from several angles.';
+
+/// Sheet content padding: roomy top, roomier bottom above the home indicator.
+const _sheetPad = EdgeInsets.fromLTRB(Insets.l, Insets.m, Insets.l, Insets.l);
+
+/// Pre-capture setup, opened from "New Scan": Room vs Object, the honest
+/// capability line, geotagging, and the opt-in frame recording — everything
+/// worth deciding BEFORE capture starts. Resolves with a [CapturePreset] for
+/// `CaptureScreen`; null means the user closed it and nothing starts.
+class CaptureSetupSheet extends StatefulWidget {
+  const CaptureSetupSheet({super.key, this.querySupport, this.toggleGeotag});
+
+  /// Overridable for tests: where the capability answer comes from. Defaults
+  /// to the real [CaptureChannel.instance.querySupport].
+  final Future<CaptureSupport> Function()? querySupport;
+
+  /// Overridable for tests: performs the permission-aware toggle. Defaults to
+  /// the shared [toggleGeotagSetting].
+  final Future<GeotagToggleResult> Function()? toggleGeotag;
+
+  /// Opens the sheet over [context] and resolves with the chosen preset, or
+  /// null when dismissed.
+  static Future<CapturePreset?> show(BuildContext context) =>
+      showModalBottomSheet<CapturePreset>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => const CaptureSetupSheet(),
+      );
+
+  @override
+  State<CaptureSetupSheet> createState() => _CaptureSetupSheetState();
+}
+
+class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
+  CaptureMode _mode = CaptureMode.room;
+  bool _record = false;
+  bool _detailsOpen = false;
+  bool _geotag = false;
+
+  bool _loadingSupport = true;
+
+  /// Set when the capability query itself failed — shown as "Capability
+  /// unknown", never guessed around.
+  bool _supportFailed = false;
+  CaptureSupport? _support;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSupport();
+    _loadGeotag();
+  }
+
+  Future<void> _loadSupport() async {
+    try {
+      final s =
+          await (widget.querySupport ?? CaptureChannel.instance.querySupport)();
+      if (mounted) {
+        setState(() {
+          _support = s;
+          _loadingSupport = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _supportFailed = true;
+          _loadingSupport = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _loadGeotag() async {
+    final on = await ScanStore.geotagEnabled();
+    if (mounted) setState(() => _geotag = on);
+  }
+
+  Future<void> _toggleGeotag() async {
+    final result = await (widget.toggleGeotag ?? toggleGeotagSetting)();
+    if (!mounted) return;
+    setState(() {
+      switch (result) {
+        case GeotagToggleResult.enabled:
+          _geotag = true;
+        case GeotagToggleResult.disabled:
+          _geotag = false;
+        case GeotagToggleResult.permissionDenied:
+          break; // stays off, honestly
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(geotagToggleMessage(result))),
+    );
+  }
+
+  String get _capabilityText {
+    if (_loadingSupport) return 'Checking this device…';
+    final s = _support;
+    if (!_supportFailed && s != null) return captureCapabilityLabel(s.quality);
+    return 'Capability unknown';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    // Capability icon + tint follow the same quality mapping as the home
+    // device card, but through the theme so a light theme stays legible.
+    final (capIcon, capTint) = switch (_support?.quality) {
+      CaptureQuality.lidar => (Icons.sensors, cs.primary),
+      CaptureQuality.depthFromMotion => (Icons.motion_photos_on, cs.secondary),
+      _ => (Icons.help_outline, cs.onSurfaceVariant),
+    };
+
+    return SafeArea(
+      child: ConstrainedBox(
+        // Tall content (big text, small screens) scrolls instead of clipping.
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.85,
+        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: _sheetPad,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'New scan',
+                        style: tt.titleLarge
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    // Close affordance: pops null — no capture starts.
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Insets.xs),
+
+                // a. Room / Object — an explicit decision before capture.
+                Text('What are you scanning?', style: tt.titleSmall),
+                const SizedBox(height: Insets.xs),
+                Semantics(
+                  label: 'Scan type: Room or Object',
+                  child: SegmentedButton<CaptureMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: CaptureMode.room,
+                        label: Text('Room'),
+                        icon: Icon(Icons.meeting_room_outlined),
+                      ),
+                      ButtonSegment(
+                        value: CaptureMode.object,
+                        label: Text('Object'),
+                        icon: Icon(Icons.category_outlined),
+                      ),
+                    ],
+                    selected: {_mode},
+                    onSelectionChanged: (s) => setState(() => _mode = s.first),
+                  ),
+                ),
+
+                // Optional expandable details: the real per-mode settings.
+                InkWell(
+                  onTap: () => setState(() => _detailsOpen = !_detailsOpen),
+                  child: Semantics(
+                    button: true,
+                    label: _detailsOpen
+                        ? 'Hide ${_mode.name} capture settings'
+                        : 'Show ${_mode.name} capture settings',
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: Insets.xs),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _detailsOpen
+                                ? Icons.expand_less
+                                : Icons.expand_more,
+                            size: 18,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '${_mode == CaptureMode.room ? 'Room' : 'Object'} settings',
+                            style: tt.bodySmall
+                                ?.copyWith(color: cs.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                // AnimatedSize (not AnimatedCrossFade): the collapsed content
+                // is REMOVED from the tree, not just faded out, so the sheet
+                // stays honest for finders, screen order, and hit testing.
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 150),
+                  alignment: Alignment.topLeft,
+                  child: _detailsOpen
+                      ? Align(
+                          alignment: Alignment.centerLeft,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: Insets.xs),
+                            child: Text(
+                              captureModeDetails(_mode),
+                              style: tt.bodySmall
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                        )
+                      : const SizedBox(width: double.infinity),
+                ),
+
+                // b. Honest capability, straight from querySupport().
+                Row(
+                  children: [
+                    Icon(capIcon, size: 18, color: capTint),
+                    const SizedBox(width: Insets.xs),
+                    Expanded(
+                      child: Text(
+                        _capabilityText,
+                        style:
+                            tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Insets.xs),
+
+                // c. Geotagging — the shared permission-aware toggle.
+                SwitchListTile(
+                  value: _geotag,
+                  onChanged: (_) => _toggleGeotag(),
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(
+                    _geotag ? Icons.location_on : Icons.location_off_outlined,
+                  ),
+                  title: Text(_geotag ? 'Geotagging on' : 'Geotagging off'),
+                  subtitle: Text(
+                    'Store GPS position with new scans',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ),
+
+                // d. One technique tip: translation, not pivoting.
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.tips_and_updates_outlined,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: Insets.xs),
+                    Expanded(
+                      child: Text(
+                        captureTechniqueTip,
+                        style:
+                            tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Insets.xs),
+
+                // e. Opt-in frame recording (STR1), default off.
+                SwitchListTile(
+                  value: _record,
+                  onChanged: (v) => setState(() => _record = v),
+                  contentPadding: EdgeInsets.zero,
+                  secondary: const Icon(Icons.fiber_manual_record_outlined),
+                  title: const Text('Record frames'),
+                  subtitle: Text(
+                    'Opt-in. Saves the exact frames the fusion integrates, so '
+                    'a bad scan can be replayed and analyzed offline.',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ),
+                const SizedBox(height: Insets.m),
+
+                // f. Start — pops the preset; close/dismiss pops null.
+                FilledButton.icon(
+                  onPressed: () => Navigator.of(context).pop(
+                    CapturePreset(mode: _mode, record: _record),
+                  ),
+                  icon: const Icon(Icons.view_in_ar_outlined),
+                  label: const Text('Start Scan'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
