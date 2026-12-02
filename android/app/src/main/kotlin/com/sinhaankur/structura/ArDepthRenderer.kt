@@ -46,23 +46,13 @@ class ArDepthRenderer(
   private var frameIndex = 0
   private var cameraTexture = 0
 
-  // DEPTH16 copy handed to the fusion worker (reused per-size).
-  private var depthCopy: ByteBuffer? = null
-  private var depthCopyW = 0
-  private var depthCopyH = 0
-  private var depthCopyStride = 0
-
-  // CPU camera image plane copies (Y, U, V) — real object colour per point.
-  private var camYBuf: ByteBuffer? = null
-  private var camUBuf: ByteBuffer? = null
-  private var camVBuf: ByteBuffer? = null
-  private var camBufW = 0
-  private var camBufH = 0
-
-  // Raw-depth confidence copy (8-bit/px) — gates motion-smear pixels.
-  private var confBuf: ByteBuffer? = null
-  private var confBufW = 0
-  private var confBufStride = 0
+  // Immutable packets get buffers from the fusion's OWNED pool; this thread
+  // acquires before copying and the worker releases after reading. There are
+  // deliberately NO renderer-owned reusable buffers left: the old reused
+  // depth/conf/YUV ByteBuffers could be overwritten by the next frame while a
+  // delayed worker was still reading them.
+  private var packetIdCounter = 0L
+  private var loggedAppliedConfig = false
 
   // Loop-closure detection (360° scans): tracks the walked path and measures
   // the drift when the camera returns to its start — the seam offset.
@@ -207,16 +197,30 @@ class ArDepthRenderer(
           """{"closed":true,"driftMeters":${loopTracker.driftMeters},""" +
               """"pathMeters":${loopTracker.pathMeters}}"""
       } else null
-      // Real mesh from the TSDF field (Surface Nets), plus the coloured cloud.
-      plugin.fusion.extractMesh { mesh ->
-        plugin.fusion.pack { positions, colors ->
-          finishReq.complete(
-              StructuraCapturePlugin.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
-              StructuraCapturePlugin.encodeStc1(positions, colors),
-              planesJson,
-              loopJson)
+      // Real mesh from the TSDF field (Surface Nets) + the SURFACE-ONLY cloud.
+      // Extraction/packing failures are TYPED — the plugin turns them into a
+      // PlatformException with a code the Dart side maps to a CaptureFailure.
+      plugin.fusion.extractMesh(object : ScanFusion.ExtractCallback {
+        override fun onReady(result: MeshResult) {
+          plugin.fusion.pack({ positions, colors ->
+            plugin.fusion.diagnostics { diag ->
+              finishReq.complete(
+                  StmCodec.encodeStm1(result.positions, result.normals, result.indices, result.colors),
+                  StmCodec.encodeStc1(positions, colors),
+                  planesJson,
+                  loopJson,
+                  diag)
+            }
+          }, { code, msg -> finishReq.fail(code, msg) })
         }
-      }
+
+        override fun onFailed(code: String, message: String) {
+          finishReq.fail(code, message)
+        }
+      })
+      // FIFO note: endRecording lands after every queued append (the worker is
+      // FIFO), so the recording file is complete when it closes.
+      plugin.fusion.endRecording { path -> finishReq.recordingPath = path }
       closeSession()
       return
     }
@@ -412,8 +416,24 @@ class ArDepthRenderer(
     ptCount = count
   }
 
-  // ── depth: copy → fusion ─────────────────────────────────────────────────
+  // ── depth: acquire → immutable packet → fusion ───────────────────────────
 
+  /**
+   * Acquire one capture frame as an IMMUTABLE [RawFramePacket]:
+   *
+   *  1. fresh-gate on the depth timestamp (ARCore reprojects the previous
+   *     depth image between real updates — integrating those adds nothing);
+   *  2. acquire depth + confidence + CPU camera ARCore images;
+   *  3. ACQUIRE pool buffers for every copy — if the pool is exhausted the
+   *     frame is dropped HERE, before anything is copied (never a torn frame);
+   *  4. copy the raw bytes, capture pose/intrinsics/timestamps/tracking state
+   *     and the ARCore depth→CPU-image pixel mapping as plain values;
+   *  5. hand the packet to [ScanFusion.submit] (false → drop, buffers returned).
+   *
+   * Back-projection intrinsics: camera.TEXTURE intrinsics — the depth image
+   * coincides with the GPU texture image (Google's official raw-depth sample
+   * does the same) — scaled to the depth image resolution by the engine.
+   */
   private fun copyDepth(frame: Frame) {
     if (frame.camera.trackingState != TrackingState.TRACKING) return
     // Loop-closure detection: feed the camera pose. When the user walks back
@@ -424,156 +444,231 @@ class ArDepthRenderer(
       loopNotified = true
       plugin.onLoopClosed(loopTracker.driftMeters, loopTracker.pathMeters)
     }
-    // Raw Depth (unsmoothed, higher per-pixel accuracy + confidence) — the
-    // full Depth API's smoothing/interpolation is the wrong source for fusion.
+
     val depth = try {
       frame.acquireRawDepthImage16Bits()
     } catch (_: Exception) {
       return // NotYetAvailable in the first seconds, or NotTracking
     }
-    // Fresh-data gate: between real raw-depth updates (~10 Hz) ARCore hands
-    // back a reprojection of the PREVIOUS depth image (same depth timestamp).
-    // Integrating those adds nothing. Compare against OUR last-seen depth
-    // timestamp — depth and camera timestamps are different streams and must
-    // not be compared to each other.
-    val ts = depth.timestamp
-    if (ts == lastRawDepthTs) {
-      depth.close()
-      return
-    }
-    lastRawDepthTs = ts
+    var camImage: android.media.Image? = null
+    var confImage: android.media.Image? = null
     try {
+      // Fresh-data gate: compare against OUR last-seen depth timestamp —
+      // depth and camera timestamps are different streams and must not be
+      // compared to each other.
+      val ts = depth.timestamp
+      plugin.fusion.counters.acquired.incrementAndGet()
+      if (ts == lastRawDepthTs) {
+        plugin.fusion.counters.staleSkipped.incrementAndGet()
+        return
+      }
+      lastRawDepthTs = ts
+      plugin.fusion.counters.fresh.incrementAndGet()
+
       val plane = depth.planes[0]
       val w = depth.width
       val h = depth.height
       val stride = plane.rowStride
-      if (depthCopy == null || depthCopyW != w || depthCopyH != h || depthCopyStride != stride) {
-        depthCopy = ByteBuffer.allocateDirect(stride * h).order(ByteOrder.nativeOrder())
-        depthCopyW = w
-        depthCopyH = h
-        depthCopyStride = stride
-      }
-      val copy = depthCopy!!
-      copy.clear()
-      // Image plane buffers hold rowStride*(h-1) + pixelStride*w bytes — NOT
-      // rowStride*h. Over-limiting a duplicate throws IllegalArgumentException,
-      // so clamp to what the plane actually has.
-      val src = plane.buffer.duplicate()
-      src.position(0)
-      src.limit(minOf(src.capacity(), stride * h))
-      copy.put(src)
-      copy.flip()
+      val depthBytes = stride * (h - 1) + 2 * w
 
-      val intr = frame.camera.imageIntrinsics
-      val focal = intr.focalLength
-      val center = intr.principalPoint
-      val dims = intr.imageDimensions
-      val sx = if (dims[0] > 0) w.toFloat() / dims[0] else 1f
-      val sy = if (dims[1] > 0) h.toFloat() / dims[1] else 1f
-
-      // Real object colour: acquire the CPU camera image and copy its YUV
-      // planes; the worker projects each fused point back into this image and
-      // samples it. NotYetAvailable for the first frames → grey fallback.
-      var camY: ByteBuffer? = null
-      var camU: ByteBuffer? = null
-      var camV: ByteBuffer? = null
-      var camW = 0
-      var camH = 0
-      var camYRow = 0
-      var camURow = 0
-      var camVRow = 0
-      var camYPix = 1
-      var camUPix = 1
-      var camVPix = 1
-      val camImage = try {
+      // Real object colour: acquire the CPU camera image (YUV_420_888). Null
+      // for the first frames (NotYetAvailable) → the packet has no YUV planes
+      // and the fusion keeps voxels neutral instead of guessing.
+      camImage = try {
         frame.acquireCameraImage()
       } catch (_: Exception) {
         null
       }
-      if (camImage != null) {
-        try {
-          val yP = camImage.planes[0]
-          val uP = camImage.planes[1]
-          val vP = camImage.planes[2]
-          camW = camImage.width
-          camH = camImage.height
-          camYRow = yP.rowStride
-          camURow = uP.rowStride
-          camVRow = vP.rowStride
-          camYPix = yP.pixelStride
-          camUPix = uP.pixelStride
-          camVPix = vP.pixelStride
-          val needY = camYRow * camH
-          val needU = camURow * (camH / 2)
-          if (camBufW != camW || camBufH != camH || camYBuf == null ||
-              camYBuf!!.capacity() < needY || camUBuf!!.capacity() < needU) {
-            camYBuf = ByteBuffer.allocateDirect(needY).order(ByteOrder.nativeOrder())
-            camUBuf = ByteBuffer.allocateDirect(needU).order(ByteOrder.nativeOrder())
-            camVBuf = ByteBuffer.allocateDirect(needU).order(ByteOrder.nativeOrder())
-            camBufW = camW
-            camBufH = camH
-          }
-          fun copyPlane(src: java.nio.ByteBuffer, dst: ByteBuffer, bytes: Int) {
-            src.position(0)
-            src.limit(minOf(src.capacity(), bytes))
-            dst.clear()
-            dst.put(src)
-            dst.flip()
-          }
-          copyPlane(yP.buffer.duplicate(), camYBuf!!, needY)
-          copyPlane(uP.buffer.duplicate(), camUBuf!!, needU)
-          copyPlane(vP.buffer.duplicate(), camVBuf!!, needU)
-          camY = camYBuf
-          camU = camUBuf
-          camV = camVBuf
-        } finally {
-          camImage.close()
-        }
-      }
-
-      // Confidence image (same dimensions as depth): gates motion-smear
-      // pixels in the fusion worker. NotYetAvailable early → no gating.
-      var conf: ByteBuffer? = null
-      var confRow = 0
-      val confImage = try {
+      // Confidence image (same dimensions as depth): gates motion-smear pixels.
+      confImage = try {
         frame.acquireRawDepthConfidenceImage()
       } catch (_: Exception) {
         null
       }
-      if (confImage != null) {
-        try {
-          val cp = confImage.planes[0]
-          confRow = cp.rowStride
-          if (confBuf == null || confBufW != w || confBufStride != confRow) {
-            confBuf = ByteBuffer.allocateDirect(confRow * h).order(ByteOrder.nativeOrder())
-            confBufW = w
-            confBufStride = confRow
+
+      val pool = plugin.fusion.pool
+      val settings = plugin.fusion.settings
+      var depthBuf: PooledBuffer? = null
+      var confBuf: PooledBuffer? = null
+      var yBuf: PooledBuffer? = null
+      var uBuf: PooledBuffer? = null
+      var vBuf: PooledBuffer? = null
+      // Ownership flag: true only while the buffers have NO owner (between
+      // acquire and packet construction/submit). submit() transfers ownership
+      // to the fusion in BOTH branches (accepted → worker releases after
+      // reading; rejected → submit released immediately).
+      var owned = false
+      try {
+        // ── ACQUIRE EVERYTHING FIRST: drop before copying when any buffer is
+        // unavailable — a partial packet would be a lie about the frame.
+        owned = true
+        depthBuf = pool.acquire(depthBytes) ?: return dropNoBuffer(confImage, camImage)
+        var confRow = 0
+        if (confImage != null) {
+          confRow = confImage.planes[0].rowStride
+          confBuf = pool.acquire(confRow * h) ?: return dropNoBuffer(confImage, camImage)
+        }
+        var yRow = 0; var uRow = 0; var vRow = 0
+        var yPix = 1; var uPix = 1; var vPix = 1
+        var camW = 0; var camH = 0
+        var yBytes = 0; var uvBytes = 0
+        if (camImage != null) {
+          val yP = camImage.planes[0]; val uP = camImage.planes[1]; val vP = camImage.planes[2]
+          camW = camImage.width; camH = camImage.height
+          yRow = yP.rowStride; uRow = uP.rowStride; vRow = vP.rowStride
+          yPix = yP.pixelStride; uPix = uP.pixelStride; vPix = vP.pixelStride
+          yBytes = yRow * (camH - 1) + yPix * camW
+          uvBytes = uRow * (camH / 2 - 1) + uPix * (camW / 2)
+          yBuf = pool.acquire(yBytes) ?: return dropNoBuffer(confImage, camImage)
+          uBuf = pool.acquire(uvBytes) ?: return dropNoBuffer(confImage, camImage)
+          vBuf = pool.acquire(uvBytes) ?: return dropNoBuffer(confImage, camImage)
+        }
+
+        // ── all buffers owned — copy ─────────────────────────────────────────
+        copyInto(depthBuf.buffer, plane.buffer, depthBytes)
+        if (confBuf != null && confImage != null) {
+          copyInto(confBuf.buffer, confImage.planes[0].buffer, confRow * h)
+        }
+        if (camImage != null && yBuf != null && uBuf != null && vBuf != null) {
+          copyInto(yBuf.buffer, camImage.planes[0].buffer, yBytes)
+          copyInto(uBuf.buffer, camImage.planes[1].buffer, uvBytes)
+          copyInto(vBuf.buffer, camImage.planes[2].buffer, uvBytes)
+        }
+
+        // ── depth→CPU-image colour mapping, straight from ARCore ────────────
+        // The depth image coincides with the camera TEXTURE; the CPU image can
+        // differ in crop/rotation — transformCoordinates2d handles all of it.
+        // TEXTURE_NORMALIZED is GL-convention (origin bottom-left), so texture
+        // t = 1 − (v + 0.5)/h for top-origin image row v.
+        var uvGrid: FloatArray? = null
+        if (camImage != null) {
+          try {
+            val n = w * h
+            val grid = FloatArray(n * 2)
+            var i = 0
+            var v = 0
+            while (v < h) {
+              var u = 0
+              while (u < w) {
+                grid[i++] = (u + 0.5f) / w
+                grid[i++] = 1f - (v + 0.5f) / h
+                u++
+              }
+              v++
+            }
+            frame.transformCoordinates2d(
+                Coordinates2d.TEXTURE_NORMALIZED, grid,
+                Coordinates2d.IMAGE_PIXELS, grid)
+            uvGrid = grid
+          } catch (e: Exception) {
+            // No mapping this frame (display geometry not ready etc.) — the
+            // packet integrates depth, colour stays neutral. Logged, not fatal.
+            FusionLog.w(TAG, "colour mapping unavailable: ${e.message}")
           }
-          val src = cp.buffer.duplicate()
-          src.position(0)
-          src.limit(minOf(src.capacity(), confRow * h))
-          confBuf!!.clear()
-          confBuf!!.put(src)
-          confBuf!!.flip()
-          conf = confBuf
-        } finally {
-          confImage.close()
+        }
+
+        // Intrinsics: texture intrinsics (depth's FOV) scaled to depth pixels;
+        // CPU image intrinsics ride along for diagnostics/replay audit.
+        val tex = frame.camera.textureIntrinsics
+        val texFocal = tex.focalLength
+        val texCenter = tex.principalPoint
+        val texDims = tex.imageDimensions
+        val depthIntr = Intrinsics(
+            texFocal[0], texFocal[1], texCenter[0], texCenter[1],
+            if (texDims[0] > 0) texDims[0] else w,
+            if (texDims[1] > 0) texDims[1] else h,
+        ).scaledTo(w, h)
+        val cpu = try {
+          val ci = frame.camera.imageIntrinsics
+          val cf = ci.focalLength; val cc = ci.principalPoint; val cd = ci.imageDimensions
+          Intrinsics(cf[0], cf[1], cc[0], cc[1], cd[0], cd[1])
+        } catch (_: Exception) {
+          null
+        }
+
+        val pose = frame.camera.pose
+        val packet = RawFramePacket(
+            packetId = ++packetIdCounter,
+            frameTimestampNanos = frame.timestamp,
+            depthTimestampNanos = ts,
+            cameraTimestampNanos = camImage?.timestamp ?: 0L,
+            trackingState = TrackingStates.TRACKING,
+            pose = FramePose.fromTranslationRotation(pose.translation, pose.rotationQuaternion),
+            depthIntrinsics = depthIntr,
+            cpuIntrinsics = cpu,
+            depth = depthBuf!!,
+            depthWidth = w,
+            depthHeight = h,
+            depthRowStride = stride,
+            confidence = confBuf,
+            confidenceRowStride = confRow,
+            cameraYuv = if (camImage != null && yBuf != null && uBuf != null && vBuf != null) {
+              CameraYuvPlanes(yBuf, uBuf, vBuf, camW, camH, yRow, uRow, vRow, yPix, uPix, vPix)
+            } else null,
+            depthToCameraPixels = uvGrid,
+            settings = settings,
+        )
+
+        if (!loggedAppliedConfig) {
+          loggedAppliedConfig = true
+          val s = settings
+          FusionLog.i(
+              TAG,
+              "applied capture config: mode=${s.modeLabel} voxel=${s.voxelSizeMeters} " +
+                  "depth=[${s.minDepthMeters},${s.maxDepthMeters}]m conf>=${s.minConfidence} " +
+                  "incidence=${s.incidenceEnabled}/${s.minIncidenceCos} mode2=${s.integrationMode} | " +
+                  "ARCore depth ${w}x${h} stride=$stride | " +
+                  "cpu ${camW}x${camH} | $depthIntr | cpu=$cpu")
+          plugin.onAppliedConfig(
+              "Capture config: ${s.modeLabel} · ${(s.voxelSizeMeters * 100).toInt().toString()}mm voxels · " +
+                  "depth ${s.minDepthMeters}–${s.maxDepthMeters} m · depth img ${w}×${h} · " +
+                  "camera ${camW}×${camH}")
+        }
+
+        val accepted = plugin.fusion.submit(packet)
+        owned = false // ownership transferred in both branches
+        if (accepted) {
+          depthSeen = true
+          status("Depth ✓ — scanning…")
+        } else {
+          status("Worker behind — frame dropped (scan stays consistent).")
+        }
+      } finally {
+        // On ANY exit path where the packet did NOT take ownership, return
+        // what we acquired. When submit() ran, ownership already moved to the
+        // fusion (worker releases after reading) — releasing here would alias
+        // a live packet's buffers, so `owned` gates it.
+        if (owned) {
+          releaseIfUnowned(depthBuf, confBuf, yBuf, uBuf, vBuf)
         }
       }
-
-      plugin.fusion.submit(
-          ScanFusion.DepthFrame(
-              copy, w, h, stride, frame.camera.pose,
-              focal[0] * sx, focal[1] * sy, center[0] * sx, center[1] * sy,
-              camY, camU, camV, camW, camH,
-              camYRow, camURow, camVRow, camYPix, camUPix, camVPix,
-              focal[0], focal[1], center[0], center[1],
-              conf, confRow))
-      depthSeen = true
-      status("Depth ✓ — scanning…")
     } finally {
       depth.close()
+      confImage?.close()
+      camImage?.close()
     }
+  }
+
+  private fun dropNoBuffer(confImage: android.media.Image?, camImage: android.media.Image?) {
+    plugin.fusion.counters.droppedNoBuffer.incrementAndGet()
+    status("Buffer pool exhausted — frame dropped before copy.")
+    confImage?.close()
+    camImage?.close()
+  }
+
+  private fun releaseIfUnowned(
+    vararg bufs: PooledBuffer?,
+  ) {
+    for (b in bufs) if (b != null) plugin.fusion.pool.release(b)
+  }
+
+  private fun copyInto(dst: ByteBuffer, src: java.nio.ByteBuffer, bytes: Int) {
+    val dup = src.duplicate()
+    dup.position(0)
+    dup.limit(minOf(dup.capacity(), bytes))
+    dst.clear()
+    dst.put(dup)
+    dst.flip()
   }
 
   @Volatile private var depthSeen = false
@@ -609,6 +704,7 @@ class ArDepthRenderer(
           .apply { put(values); position(0) }
 
   companion object {
+    private const val TAG = "ArDepthRenderer"
     private val NDC_QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
 
     private const val BG_VERTEX = """

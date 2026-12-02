@@ -18,11 +18,8 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * Android capture bridge — ARCore Depth API.
@@ -58,11 +55,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile private var glResumeRequested = false
   @Volatile private var cancelRequested = false
   @Volatile private var finishRequest: FinishRequest? = null
-  @Volatile private var pendingVoxelSize = 0.03f
+  private val finishLock = Any()
 
   fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
     MethodChannel(messenger, "structura/capture").setMethodCallHandler(this)
     EventChannel(messenger, "structura/capture/events").setStreamHandler(this)
+    // The engine logs through the seam so JVM tests stay android-free.
+    FusionLog.sink = FusionLog.Sink { priority, tag, msg ->
+      when (priority) {
+        FusionLog.ERROR -> Log.e(tag, msg)
+        FusionLog.WARN -> Log.w(tag, msg)
+        FusionLog.INFO -> Log.i(tag, msg)
+        else -> Log.d(tag, msg)
+      }
+    }
   }
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -70,29 +76,172 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "querySupport" -> querySupport(result)
       "start" -> {
         start(
-            (call.argument<Any>("voxelSize") as? Number)?.toFloat() ?: 0.03f,
-            (call.argument<Any>("minDepth") as? Number)?.toFloat() ?: 0.2f,
-            (call.argument<Any>("maxDepth") as? Number)?.toFloat() ?: 12f)
+            (call.argument<Any>("mode") as? String) ?: "room",
+            (call.argument<Any>("voxelSize") as? Number)?.toFloat(),
+            (call.argument<Any>("minDepth") as? Number)?.toFloat(),
+            (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
+            (call.argument<Any>("record") as? Boolean) ?: false,
+            call.argument<String>("recordDir"))
         result.success(null)
       }
       "pause" -> { glPauseRequested = true; result.success(null) }
       "resume" -> { glResumeRequested = true; result.success(null) }
       "finish" -> finish(result)
-      "cancel" -> { cancelRequested = true; result.success(null) }
+      "cancel" -> cancel(result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
+      "replayRecording" -> replayRecording(
+          call.argument<String>("path") ?: "", result)
       else -> result.notImplemented()
     }
   }
 
-  private fun start(voxelSize: Float, minDepth: Float, maxDepth: Float) {
-    pendingVoxelSize = voxelSize
-    fusion.voxelSizeMeters = voxelSize
-    fusion.minDepthMeters = minDepth
-    fusion.maxDepthMeters = maxDepth
-    fusion.reset()
+  /**
+   * Room/Object selection is EXPLICIT before capture starts, and the native
+   * values actually applied are logged here (Logcat) and echoed to the HUD
+   * (`startInfo` on the events stream). Explicit per-field overrides win;
+   * anything absent falls back to the mode preset.
+   */
+  private fun start(
+    mode: String,
+    voxelSize: Float?,
+    minDepth: Float?,
+    maxDepth: Float?,
+    record: Boolean,
+    recordDir: String?,
+  ) {
+    val room = mode != "object"
+    val voxel = voxelSize ?: (if (room) 0.03f else 0.005f)
+    val minD = minDepth ?: (if (room) 0.2f else 0.15f)
+    val maxD = maxDepth ?: (if (room) 12f else 2.5f)
+    val settings = CaptureSettings(
+        modeLabel = if (room) "room" else "object",
+        voxelSizeMeters = voxel,
+        minDepthMeters = minD,
+        maxDepthMeters = maxD,
+    )
+    // The values ACTUALLY applied — logged verbatim, not what was requested.
+    Log.i("StructuraCapture",
+        "start applied: ${settings.toJson()} record=$record dir=$recordDir")
+    mainHandler.post {
+      eventSink?.success(
+          mapOf(
+              "coverage" to lastCoverage,
+              "frameCount" to frameCount,
+              "vertexCount" to lastVertexCount,
+              "startInfo" to mapOf(
+                  "mode" to settings.modeLabel,
+                  "voxelSize" to settings.voxelSizeMeters.toDouble(),
+                  "minDepth" to settings.minDepthMeters.toDouble(),
+                  "maxDepth" to settings.maxDepthMeters.toDouble(),
+                  "record" to record,
+                  "recordDir" to (recordDir ?: ""),
+                  "settingsJson" to settings.toJson(),
+              ),
+          ))
+    }
+    fusion.configure(settings)
+    if (record && recordDir != null) {
+      val dir = java.io.File(recordDir)
+      dir.mkdirs()
+      fusion.beginRecording(java.io.File(dir, "frames.str1").absolutePath)
+    }
     frameCount = 0
     glStartRequested = true
+  }
+
+  // ── finish/cancel: single-flight, timeout, typed failures ────────────────
+
+  /**
+   * ONE finish at a time. A second `finish` while one is in flight is a typed
+   * error (`finish-in-progress`), never a queued duplicate. The GL thread
+   * completes the request; a watchdog fails it after [FINISH_TIMEOUT_MS] so a
+   * stuck GL worker can never wedge the Dart side forever.
+   */
+  private fun finish(result: MethodChannel.Result) {
+    val req: FinishRequest = synchronized(finishLock) {
+      val existing = finishRequest
+      if (existing != null) {
+        result.error("finish-in-progress",
+            "A finish is already running — wait for it to settle.", null)
+        return
+      }
+      FinishRequest().also { finishRequest = it }
+    }
+    // Reply ASYNC: Surface-Nets extraction over a dense field can take
+    // seconds — blocking the platform thread here would ANR the app.
+    req.onComplete = { payload -> mainHandler.post { result.success(payload) } }
+    req.onFail = { code, message ->
+      mainHandler.post { result.error(code, message, null) }
+    }
+    val watchdog = Runnable { req.fail("finish-timeout",
+        "Native fusion did not complete within ${FINISH_TIMEOUT_MS / 1000}s.") }
+    req.onFirstSettle = { mainHandler.removeCallbacks(watchdog) }
+    mainHandler.postDelayed(watchdog, FINISH_TIMEOUT_MS)
+  }
+
+  /**
+   * Cancel discards the session. If a finish is in flight it is FAILED with a
+   * typed `cancelled` code (single-flight: cancel supersedes, it doesn't queue).
+   */
+  private fun cancel(result: MethodChannel.Result) {
+    synchronized(finishLock) {
+      finishRequest?.fail("cancelled", "Capture cancelled.")
+    }
+    cancelRequested = true
+    result.success(null)
+  }
+
+  /**
+   * Deterministic replay of an opt-in STR1 recording through the PRODUCTION
+   * fusion, extractors, packers and encoders. Reply shape matches `finish`
+   * (mesh/pointCloud blobs + diagnostics), plus a `replay` report.
+   */
+  private fun replayRecording(path: String, result: MethodChannel.Result) {
+    if (path.isBlank()) {
+      result.error("replay-failed", "No recording path given.", null)
+      return
+    }
+    Thread {
+      val reply: Map<String, Any> = try {
+        val data = RecordingReader.read(path)
+        val grid = TsdfGrid(data.settings)
+        var integrated = 0
+        var failed = 0
+        for (p in data.packets) {
+          try {
+            grid.integrate(p)
+            integrated++
+          } catch (_: Throwable) {
+            failed++
+          }
+        }
+        val mesh = SurfaceExtractor.extract(grid)
+        val (positions, colors) = SurfaceExtractor.packSurfaceCloud(grid)
+        val report = JSONObject()
+            .put("frames", data.packets.size)
+            .put("integrated", integrated)
+            .put("failed", failed)
+            .put("voxels", grid.voxels.size)
+            .put("vertices", mesh.vertexCount)
+            .put("triangles", mesh.triangleCount)
+            .put("settings", JSONObject(data.settings.toJson()))
+        mapOf(
+            "id" to ("replay-" + UUID.randomUUID().toString()),
+            "quality" to "depthFromMotion",
+            "gravityAligned" to true,
+            "mesh" to StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors),
+            "pointCloud" to StmCodec.encodeStc1(positions, colors),
+            "replay" to report.toString(),
+        )
+      } catch (t: Throwable) {
+        mainHandler.post {
+          result.error("replay-failed", "${t.javaClass.simpleName}: ${t.message}", null)
+        }
+        return@Thread
+      }
+      mainHandler.post { result.success(reply) }
+    }.start()
   }
 
   // ── support query (async availability — see querySupport docs) ───────────
@@ -221,14 +370,6 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   // ── finish: fuse handshake with the GL thread ────────────────────────────
 
-  private fun finish(result: MethodChannel.Result) {
-    // Reply ASYNC: Surface-Nets extraction over a dense field can take
-    // seconds — blocking the platform thread here would ANR the app.
-    val req = FinishRequest()
-    finishRequest = req
-    req.onDeliver = { payload -> mainHandler.post { result.success(payload) } }
-  }
-
   class FinishRequest {
     val latch = CountDownLatch(1)
     @Volatile var meshBlob: ByteArray? = null
@@ -239,13 +380,27 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var loopJson: String? = null
       private set
-    var onDeliver: ((Map<String, Any>) -> Unit)? = null
+    @Volatile var diagnosticsJson: String? = null
+      private set
+    @Volatile var recordingPath: String? = null
+    @Volatile private var settled = false
+    var onComplete: ((Map<String, Any>) -> Unit)? = null
+    var onFail: ((String, String) -> Unit)? = null
+    var onFirstSettle: (() -> Unit)? = null
 
-    fun complete(mesh: ByteArray, cloud: ByteArray, planes: String?, loop: String? = null) {
+    fun complete(
+      mesh: ByteArray,
+      cloud: ByteArray,
+      planes: String?,
+      loop: String?,
+      diagnostics: String? = null,
+    ) {
+      if (!beginSettle()) return
       meshBlob = mesh
       cloudBlob = cloud
       planesJson = planes
       loopJson = loop
+      diagnosticsJson = diagnostics
       val out = linkedMapOf<String, Any>(
           "id" to UUID.randomUUID().toString(),
           "quality" to "depthFromMotion",
@@ -255,17 +410,33 @@ class StructuraCapturePlugin(private val activity: Activity) :
       cloudBlob?.let { out["pointCloud"] = it }
       planesJson?.let { out["planes"] = it }
       loopJson?.let { out["loop"] = it }
-      onDeliver?.invoke(out)
+      diagnosticsJson?.let { out["diagnostics"] = it }
+      recordingPath?.let { out["recordingPath"] = it }
+      onComplete?.invoke(out)
       latch.countDown()
+    }
+
+    /** Typed failure: the Dart side maps [code] to a [CaptureFailure]-class error. */
+    fun fail(code: String, message: String) {
+      if (!beginSettle()) return
+      onFail?.invoke(code, message)
+      latch.countDown()
+    }
+
+    private fun beginSettle(): Boolean = synchronized(this) {
+      if (settled) return false
+      settled = true
+      onFirstSettle?.invoke()
+      true
     }
   }
 
   // ── GL-thread accessors (renderer ↔ plugin handshake) ────────────────────
 
-  fun glTakeFinishRequest(): FinishRequest? {
+  fun glTakeFinishRequest(): FinishRequest? = synchronized(finishLock) {
     val r = finishRequest
-    if (r != null) finishRequest = null
-    return r
+    finishRequest = null
+    r
   }
 
   /**
@@ -336,7 +507,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile private var lastCoverage = 0.0
   @Volatile private var lastVertexCount = 0
 
-  /** Progress from the fusion worker (main thread, throttled by the worker). */
+  /** Progress from the fusion worker (main thread, throttled by the worker).
+   *  Carries the milestone-8 counters: acquired/fresh/submitted/integrated/
+   *  dropped/failed, queue latency, voxel state, per-stage timings. */
   override fun onProgress(
       coverage: Double,
       vertexCount: Int,
@@ -346,6 +519,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     lastCoverage = coverage
     lastVertexCount = vertexCount
     frameCount++
+    val c = fusion.counters
     eventSink?.success(
         mapOf(
             "coverage" to coverage,
@@ -353,8 +527,36 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "vertexCount" to vertexCount,
             "frameMsAvg" to frameMsAvg.toDouble(),
             "frameMsMax" to frameMsMax.toDouble(),
+            "acquired" to c.acquired.get(),
+            "fresh" to c.fresh.get(),
+            "staleSkipped" to c.staleSkipped.get(),
+            "submitted" to c.submitted.get(),
+            "integrated" to c.integrated.get(),
+            "droppedQueueFull" to c.droppedQueueFull.get(),
+            "droppedNoBuffer" to c.droppedNoBuffer.get(),
+            "failedFrames" to c.failedFrames.get(),
+            "queueLatencyMs" to c.queueLatencyAvgMs.get() / 100.0,
+            "voxels" to vertexCount,
         )
     )
+  }
+
+  /**
+   * The native values ACTUALLY applied by `start` (mode, voxel, depth range,
+   * recording) — surfaced once, right after start, so the HUD shows the truth
+   * about the session configuration instead of trusting the request.
+   */
+  fun onAppliedConfig(summary: String) {
+    mainHandler.post {
+      eventSink?.success(
+          mapOf(
+              "coverage" to lastCoverage,
+              "frameCount" to frameCount,
+              "vertexCount" to lastVertexCount,
+              "appliedConfig" to summary,
+          )
+      )
+    }
   }
 
   /** Human-readable capture state (AR session/tracking/depth) for the HUD. */
@@ -408,45 +610,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
   // ── wire format ──────────────────────────────────────────────────────────
 
   companion object {
-    /** STM1 mesh blob: magic, vCount, iCount, flags, positions, [normals],
-     *  [colors], indices. */
-    fun encodeStm1(
-      positions: FloatArray,
-      normals: FloatArray = FloatArray(0),
-      indices: IntArray = IntArray(0),
-      colors: ByteArray? = null,
-    ): ByteArray {
-      val hasNormals = normals.isNotEmpty()
-      val hasColors = colors != null && colors.isNotEmpty()
-      val flags = (if (hasNormals) 0x1 else 0x0) or (if (hasColors) 0x2 else 0x0)
-      val size = 16 + positions.size * 4 + (if (hasNormals) normals.size * 4 else 0) +
-          (if (hasColors) colors.size else 0) + indices.size * 4
-      val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-      buf.putInt(0x53544D31) // 'STM1'
-      buf.putInt(positions.size / 3)
-      buf.putInt(indices.size)
-      buf.putInt(flags)
-      for (f in positions) buf.putFloat(f)
-      if (hasNormals) for (f in normals) buf.putFloat(f)
-      if (hasColors) buf.put(colors)
-      for (i in indices) buf.putInt(i)
-      return buf.array()
-    }
+    /** Finish watchdog: a stuck GL worker must fail the request, not hang Dart. */
+    const val FINISH_TIMEOUT_MS = 60_000L
 
-    /**
-     * STC1 point-cloud blob: magic, pCount, flags (bit0 = has RGBA colours),
-     * positions, then colours (4 bytes/point, matching MeshCodec.decodeCloud).
-     */
-    fun encodeStc1(positions: FloatArray, colors: ByteArray? = null): ByteArray {
-      val hasColors = colors != null && colors.isNotEmpty()
-      val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0)
-      val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-      buf.putInt(0x53544331) // 'STC1'
-      buf.putInt(positions.size / 3)
-      buf.putInt(if (hasColors) 0x1 else 0x0)
-      for (f in positions) buf.putFloat(f)
-      if (hasColors) buf.put(colors)
-      return buf.array()
-    }
+    // STM1/STC1 encoders moved to [StmCodec] (same layout — see Recording.kt)
+    // so the fusion engine, self-test and JVM tests share the production wire
+    // format without loading Flutter classes.
   }
 }
