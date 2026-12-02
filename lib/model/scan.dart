@@ -282,6 +282,9 @@ class Scan {
     this.planes = const [],
     this.loop,
     this.calibration,
+    this.diagnosticsJson,
+    this.recordingPath,
+    this.processMetricsJson,
   });
 
   final String id;
@@ -314,6 +317,19 @@ class Scan {
   /// Provable-scale calibration from a user-measured reference, when set.
   /// Null until the user calibrates; see [ScanCalibration].
   ScanCalibration? calibration;
+
+  /// Native pipeline diagnostics for this capture (counters, timings, voxel
+  /// state) as the JSON the plugin reported at finish — or a replay report.
+  /// Kept verbatim for audit; null on older/simulated scans.
+  String? diagnosticsJson;
+
+  /// Absolute path of the opt-in STR1 frame recording for this scan, when
+  /// recording was enabled — the deterministic replay input.
+  String? recordingPath;
+
+  /// Dart-side processing metrics (weld/islands/decimate before→after counts),
+  /// JSON-encoded for persistence. Null on unprocessed scans.
+  String? processMetricsJson;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.

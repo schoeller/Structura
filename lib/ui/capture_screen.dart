@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show AndroidViewSurfaceController, PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
@@ -13,6 +16,9 @@ import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'theme.dart';
 import 'viewer_screen.dart';
+
+/// The phase before any depth frame is captured.
+enum _CapturePhase { preparing, choosing, scanning }
 
 /// Live capture. Shows the camera + depth-mesh overlay (rendered by the native
 /// AR view behind this Flutter chrome), a coverage ring, and start/stop.
@@ -32,6 +38,15 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double _coverage = 0;
   int _vertexCount = 0;
   String? _status;
+  String? _appliedConfig;
+  String? _counters;
+
+  /// The phases BEFORE any depth frame is captured. Room vs Object is an
+  /// explicit choice the user makes on a panel — capture never starts on a
+  /// default preset — and frame recording is opt-in right there.
+  _CapturePhase _phase = _CapturePhase.preparing;
+  CaptureMode _mode = CaptureMode.room;
+  bool _record = false;
 
   /// Loop-closure seam offset (metres) once the walk returned to its start —
   /// shown in the HUD and shipped with the scan metadata.
@@ -39,35 +54,51 @@ class _CaptureScreenState extends State<CaptureScreen> {
   bool _scanning = false;
   bool _finishing = false;
   ProcessStage? _processStage;
+  ProcessMetrics? _processMetrics;
   ScanGeo? _scanGeo;
-  // Capture preset: small objects need fine voxels + short range; rooms need
-  // the opposite. Feeds straight into the native fusion parameters.
-  bool _objectPreset = false;
 
   @override
   void initState() {
     super.initState();
-    _begin();
+    _prepare();
   }
 
-  Future<void> _begin() async {
-    // ARCore needs the runtime camera permission before the session can resume.
+  /// Camera permission only — capture STARTS on the user's explicit tap.
+  Future<void> _prepare() async {
     final status = await Permission.camera.request();
     if (!status.isGranted) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Camera permission is required to scan.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Camera permission is required to scan.')),);
       Navigator.of(context).pop();
       return;
     }
+    if (mounted) setState(() => _phase = _CapturePhase.choosing);
+  }
+
+  Future<void> _startCapture() async {
+    setState(() => _phase = _CapturePhase.preparing);
     // Opt-in geotag: position + compass at session start give the full
     // ARCore-world → East-North-Up alignment (see ScanGeo). Never blocks,
     // never fails a scan.
     _scanGeo = await _fetchGeo();
+    String? recordDir;
+    if (_record) {
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        recordDir = p.join(
+          docs.path,
+          'recordings',
+          DateTime.now().microsecondsSinceEpoch.toString(),
+        );
+      } catch (_) {
+        recordDir = null; // recording silently unavailable — capture unaffected
+      }
+    }
     await _channel.start(
-      voxelSizeMeters: _objectPreset ? 0.005 : 0.03,
-      minDepthMeters: _objectPreset ? 0.15 : 0.2,
-      maxDepthMeters: _objectPreset ? 2.5 : 12.0,
+      mode: _mode,
+      record: _record && recordDir != null,
+      recordDir: recordDir,
     );
     _sub = _channel.events().listen((e) {
       if (!mounted) return;
@@ -75,7 +106,14 @@ class _CaptureScreenState extends State<CaptureScreen> {
         _coverage = e.coverage;
         _vertexCount = e.vertexCount;
         if (e.status != null) _status = e.status;
+        if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
         if (e.loopClosed) _loopDrift = e.driftMeters;
+        // live acquisition counters — drops and failures are visible, not hidden
+        if (e.acquired != null) {
+          _counters = 'acquired ${e.acquired} · integrated ${e.integrated ?? 0}'
+              '${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0) > 0 ? ' · dropped ${(e.droppedQueueFull ?? 0) + (e.droppedNoBuffer ?? 0)}' : ''}'
+              '${(e.failedFrames ?? 0) > 0 ? ' · failed ${e.failedFrames}' : ''}';
+        }
       });
       // Loop closure is a one-shot, worth saying out loud: the seam at the
       // end of this scan is measured, and processing will fuse it.
@@ -91,7 +129,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
         );
       }
     });
-    setState(() => _scanning = true);
+    setState(() {
+      _scanning = true;
+      _phase = _CapturePhase.scanning;
+    });
   }
 
   /// Position + heading for the geotag, only when the user opted in. Any
@@ -130,44 +171,81 @@ class _CaptureScreenState extends State<CaptureScreen> {
     setState(() => _finishing = true);
     await _sub?.cancel();
     try {
-      // 1. Native fuses + returns the RAW scan.
+      // 1. Native fuses + returns the RAW scan (and its exact wire blobs).
       final raw = await _channel.finish();
       // 2. Process it — the step that was missing. Raw depth fusion is dense and
       //    noisy; ScanProcessor welds, de-speckles, decimates, and rebuilds
       //    normals on a background isolate before the viewer sees it. Quality-tuned.
+      //    Automatic de-drift merging stays OFF (measured, reported — the viewer
+      //    banner is the explicit path until a merge is proven to help).
       final scan = await ScanProcessor.process(
-        raw,
+        raw.scan,
         onStage: (stage) {
           if (mounted) setState(() => _processStage = stage);
         },
+        onMetrics: (metrics) {
+          if (mounted) _processMetrics = metrics;
+        },
         onDrift: (factor, merged) {
-          // De-drift fired during the pipeline — say so honestly, with the
-          // measured duplication factor, not a vague "cleaned" message.
-          if (mounted && merged) {
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          // De-drift analysis is honest: report the measured duplication even
+          // though automatic merging is off — the viewer offers the fix.
+          if (mounted && !merged && factor >= 1.4) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
                 content: Text(
-                    'Drift doubling detected (${factor.toStringAsFixed(1)}× overlap) — '
-                    'fused the overlapping copies into one surface.')));
+                  'Drift doubling detected (${factor.toStringAsFixed(1)}× overlap) — '
+                  'you can fuse the copies from the viewer.',
+                ),
+              ),
+            );
           }
         },
       );
       // Auto-save: a finished scan is never lost to a forgotten tap. Assign
-      // the geotag (if any), persist, and surface failures without blocking.
-      // Simulated scans stay unsaved — they're demos, not captures.
+      // the geotag (if any), persist — WITH the raw artifacts for comparison —
+      // and surface failures without blocking. Simulated scans stay unsaved.
       scan.geo = _scanGeo;
+      final m = _processMetrics;
+      if (m != null) {
+        scan.processMetricsJson = json.encode({
+          'verticesBefore': m.verticesBefore,
+          'trianglesBefore': m.trianglesBefore,
+          'verticesAfter': m.verticesAfter,
+          'trianglesAfter': m.trianglesAfter,
+          'weldMerged': m.weldMerged,
+          'islandTrianglesDropped': m.islandTrianglesDropped,
+          'decimated': m.decimated,
+        });
+      }
       if (!_channel.simulate) {
         try {
-          await ScanStore.save(scan);
+          await ScanStore.save(
+            scan,
+            rawMeshBlob: raw.rawMeshBlob,
+            rawCloudBlob: raw.rawCloudBlob,
+          );
         } catch (e) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Scan could not be saved: $e')));
+              SnackBar(content: Text('Scan could not be saved: $e')),
+            );
           }
         }
       }
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => ViewerScreen(scan: scan)),
+      );
+    } on CaptureFailure catch (f) {
+      // Typed native outcomes get an honest, specific message — and the
+      // session stays alive so the user can retry with better technique.
+      if (!mounted) return;
+      setState(() {
+        _finishing = false;
+        _processStage = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(f.explanation)),
       );
     } catch (e) {
       // Never wedge the capture screen on a fuse/process failure — surface it and
@@ -217,17 +295,15 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     icon: const Icon(Icons.close),
                   ),
                   const Spacer(),
-                  // Capture preset: voxel size + depth range for the fusion.
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('Room')),
-                      ButtonSegment(value: true, label: Text('Object')),
-                    ],
-                    selected: {_objectPreset},
-                    showSelectedIcon: false,
-                    onSelectionChanged: _scanning
-                        ? null
-                        : (s) => setState(() => _objectPreset = s.first),
+                  // Capture mode label — the choice itself happens BEFORE
+                  // capture starts, on the pre-capture panel.
+                  Text(
+                    _mode == CaptureMode.object ? 'OBJECT' : 'ROOM',
+                    style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        letterSpacing: 1.2,
+                        fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(width: Insets.s),
                   _CoverageChip(coverage: _coverage, verts: _vertexCount),
@@ -236,24 +312,131 @@ class _CaptureScreenState extends State<CaptureScreen> {
             ),
           ),
 
-          // bottom controls
-          SafeArea(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: Insets.l),
-                child: _finishing
-                    ? _FinishingIndicator(stage: _processStage)
-                    : _CaptureButton(
-                        scanning: _scanning,
-                        status: _status,
-                        loopDrift: _loopDrift,
-                        onFinish: _finish,
-                      ),
+          // pre-capture chooser: Room vs Object is EXPLICIT, frame recording
+          // is opt-in, and capture starts only on the user's tap.
+          if (_phase == _CapturePhase.choosing)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: Insets.l),
+                  child: _ModeChooser(
+                    mode: _mode,
+                    record: _record,
+                    onMode: (m) => setState(() => _mode = m),
+                    onRecord: (r) => setState(() => _record = r),
+                    onStart: _startCapture,
+                  ),
+                ),
               ),
             ),
-          ),
+
+          // bottom controls (only once the session is live)
+          if (_phase == _CapturePhase.scanning)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: Insets.l),
+                  child: _finishing
+                      ? _FinishingIndicator(stage: _processStage)
+                      : _CaptureButton(
+                          scanning: _scanning,
+                          status: _status,
+                          appliedConfig: _appliedConfig,
+                          counters: _counters,
+                          loopDrift: _loopDrift,
+                          onFinish: _finish,
+                        ),
+                ),
+              ),
+            ),
         ],
+      ),
+    );
+  }
+}
+
+class _ModeChooser extends StatelessWidget {
+  const _ModeChooser({
+    required this.mode,
+    required this.record,
+    required this.onMode,
+    required this.onRecord,
+    required this.onStart,
+  });
+
+  final CaptureMode mode;
+  final bool record;
+  final void Function(CaptureMode) onMode;
+  final void Function(bool) onRecord;
+  final VoidCallback onStart;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: const Color(0xF00A0C10),
+      child: Padding(
+        padding: const EdgeInsets.all(Insets.l),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'What are you scanning?',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: Insets.m),
+            SegmentedButton<CaptureMode>(
+              segments: const [
+                ButtonSegment(
+                  value: CaptureMode.room,
+                  label: Text('Room'),
+                  icon: Icon(Icons.meeting_room_outlined),
+                ),
+                ButtonSegment(
+                  value: CaptureMode.object,
+                  label: Text('Object'),
+                  icon: Icon(Icons.category_outlined),
+                ),
+              ],
+              selected: {mode},
+              onSelectionChanged: (s) => onMode(s.first),
+            ),
+            const SizedBox(height: Insets.xs),
+            Text(
+              mode == CaptureMode.room
+                  ? 'Walls, floors, corners · 30 mm voxels · up to 12 m. Walk the space slowly.'
+                  : 'Small objects · 5 mm voxels · up to 2.5 m. Circle the object at ~0.5 m.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+            const SizedBox(height: Insets.s),
+            SwitchListTile(
+              value: record,
+              onChanged: onRecord,
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Record frames for diagnostics',
+                  style: TextStyle(color: Colors.white70, fontSize: 13)),
+              subtitle: const Text(
+                  'Opt-in. Saves the exact frames the fusion integrates, so a '
+                  'bad scan can be replayed and analyzed offline.',
+                  style: TextStyle(color: Colors.white38, fontSize: 11)),
+            ),
+            const SizedBox(height: Insets.m),
+            FilledButton.icon(
+              onPressed: onStart,
+              icon: const Icon(Icons.view_in_ar_outlined),
+              label: const Text('Start scanning'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -300,6 +483,8 @@ class _CaptureButton extends StatelessWidget {
     required this.scanning,
     required this.onFinish,
     this.status,
+    this.appliedConfig,
+    this.counters,
     this.loopDrift,
   });
   final bool scanning;
@@ -310,6 +495,12 @@ class _CaptureButton extends StatelessWidget {
   /// stalls, this says why.
   final String? status;
 
+  /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
+  final String? appliedConfig;
+
+  /// Live acquisition counters (acquired · integrated · dropped · failed).
+  final String? counters;
+
   /// Loop-closure seam offset (metres) once the walk returned to start.
   final double? loopDrift;
 
@@ -318,10 +509,22 @@ class _CaptureButton extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (appliedConfig != null) ...[
+          Text(appliedConfig!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFF4CC2FF), fontSize: 12)),
+          const SizedBox(height: Insets.xs),
+        ],
         if (status != null) ...[
           Text(status!,
               textAlign: TextAlign.center,
               style: const TextStyle(color: Color(0xFFFFB454), fontSize: 12)),
+          const SizedBox(height: Insets.xs),
+        ],
+        if (counters != null) ...[
+          Text(counters!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white38, fontSize: 11)),
           const SizedBox(height: Insets.xs),
         ],
         if (loopDrift != null) ...[

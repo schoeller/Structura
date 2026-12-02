@@ -584,7 +584,12 @@ class _MeshPainter extends CustomPainter {
     required List<double> lastClipW,
   }) {
     final dot = Paint()..style = PaintingStyle.fill;
-    if (cloud != null && !cloud.isEmpty) {
+    // A non-empty mesh wins over the cloud: the STC1 cloud is the native
+    // fusion's SURFACE-only sample set, but the mesh's own vertices are the
+    // cleaned/processed surface the user will export — the large-mesh points
+    // fallback must preview THAT, not a different artifact. The cloud renders
+    // only for cloud-only scans (mesh empty).
+    if (cloud != null && !cloud.isEmpty && m.isEmpty) {
       final hasColor = cloud.colors.isNotEmpty;
       for (var i = 0; i < cloud.count; i++) {
         final p = vm.Vector3(

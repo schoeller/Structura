@@ -21,18 +21,25 @@ import 'optimize.dart';
 class ScanProcessor {
   ScanProcessor._();
 
-  /// Process a freshly-finished [scan] in place-returning a new cleaned [Scan].
+  /// Process a freshly-finished [scan], returning a new cleaned [Scan].
   ///
   /// Runs off the UI thread. [onStage] reports human-readable progress for the
   /// capture screen's spinner. [onDrift] fires after processing with the
-  /// duplication analysis: [onDrift] `(factor, merged)` — factor ~1.0 is a
-  /// clean single surface, ≥1.4 is drift-doubled; when [merged] is true the
-  /// pipeline already fused the overlapping copies. Safe on an empty scan
-  /// (returns it untouched).
+  /// duplication analysis: `(factor, merged)` — factor ~1.0 is a clean single
+  /// surface, ≥1.4 is drift-doubled. AUTOMATIC MERGING IS OFF by default
+  /// ([autoDeDrift] = false): the analysis is always measured and reported,
+  /// but the merge only runs when the caller explicitly opts in (or the user
+  /// merges from the viewer banner) — a measured registration improvement has
+  /// not been demonstrated yet, so the raw surface ships untouched.
+  ///
+  /// Metadata (loop, geo, calibration, planes) is carried through UNCHANGED.
+  /// Safe on an empty scan (returns it untouched).
   static Future<Scan> process(
     Scan scan, {
     void Function(ProcessStage stage)? onStage,
     void Function(double factor, bool merged)? onDrift,
+    void Function(ProcessMetrics metrics)? onMetrics,
+    bool autoDeDrift = false,
   }) async {
     if (scan.mesh.isEmpty) {
       onStage?.call(ProcessStage.done);
@@ -52,6 +59,7 @@ class ScanProcessor {
       normals: scan.mesh.normals,
       colors: scan.mesh.colors,
       params: params,
+      autoDeDrift: autoDeDrift,
     );
 
     onStage?.call(ProcessStage.cleaning);
@@ -59,6 +67,7 @@ class ScanProcessor {
     // there. The top-level entry point [_runProcess] must be a free function.
     final result = await compute(_runProcess, request);
     onDrift?.call(result.driftFactor, result.driftMerged);
+    onMetrics?.call(result.metrics);
 
     onStage?.call(ProcessStage.done);
     return Scan(
@@ -69,6 +78,11 @@ class ScanProcessor {
       gravityAligned: scan.gravityAligned,
       pointCloud: scan.pointCloud,
       planes: scan.planes,
+      loop: scan.loop,
+      geo: scan.geo,
+      calibration: scan.calibration,
+      diagnosticsJson: scan.diagnosticsJson,
+      recordingPath: scan.recordingPath,
       mesh: MeshData(
         positions: result.positions,
         indices: result.indices,
@@ -164,12 +178,43 @@ class _ProcessRequest {
     required this.normals,
     required this.colors,
     required this.params,
+    this.autoDeDrift = false,
   });
   final Float32List positions;
   final Uint32List indices;
   final Float32List normals;
   final Uint8List colors;
   final _ProcessParams params;
+  final bool autoDeDrift;
+}
+
+/// Geometry facts measured before/after the clean pipeline — surfaced so a
+/// capture can be audited (the finish diagnostics carry the native side).
+class ProcessMetrics {
+  const ProcessMetrics({
+    required this.verticesBefore,
+    required this.trianglesBefore,
+    required this.verticesAfter,
+    required this.trianglesAfter,
+    required this.weldMerged,
+    required this.islandTrianglesDropped,
+    required this.decimated,
+    required this.componentsBefore,
+    required this.componentsAfter,
+  });
+
+  final int verticesBefore;
+  final int trianglesBefore;
+  final int verticesAfter;
+  final int trianglesAfter;
+  final int weldMerged;
+  final int islandTrianglesDropped;
+  final bool decimated;
+
+  /// Fragmentation of the raw vs cleaned surface (separate connected
+  /// components) — heavily fragmented extractions show up here immediately.
+  final int componentsBefore;
+  final int componentsAfter;
 }
 
 class _ProcessResult {
@@ -180,6 +225,7 @@ class _ProcessResult {
     required this.colors,
     this.driftFactor = 1.0,
     this.driftMerged = false,
+    required this.metrics,
   });
   final Float32List positions;
   final Uint32List indices;
@@ -190,38 +236,81 @@ class _ProcessResult {
   /// the pipeline fused overlapping copies.
   final double driftFactor;
   final bool driftMerged;
+  final ProcessMetrics metrics;
+}
+
+/// Count connected components (by shared vertices) of a mesh — the
+/// fragmentation metric for [ProcessMetrics].
+int _componentCount(MeshData m) {
+  if (m.isEmpty) return 0;
+  final parent = Int32List(m.vertexCount);
+  for (var i = 0; i < parent.length; i++) {
+    parent[i] = i;
+  }
+  int find(int x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  }
+  for (var t = 0; t + 2 < m.indices.length; t += 3) {
+    final ra = find(m.indices[t]), rb = find(m.indices[t + 1]);
+    if (ra != rb) parent[ra] = rb;
+    final rc = find(m.indices[t + 2]);
+    if (rb != rc) parent[rb] = rc;
+  }
+  final roots = <int>{};
+  for (var t = 0; t + 2 < m.indices.length; t += 3) {
+    roots.add(find(m.indices[t]));
+  }
+  return roots.length;
 }
 
 /// Top-level isolate entry — runs the full clean pipeline. Must be a free
 /// function (compute() can't take a closure or a static method with captured
 /// state). Mirrors [MeshOptimizer.autoClean] but with quality-tuned parameters.
+///
+/// NON-DESTRUCTIVE: the request's typed data is never written — every stage
+/// builds new buffers (pinned by test/scan_processor_test.dart).
 _ProcessResult _runProcess(_ProcessRequest req) {
   final p = req.params;
+  final beforeVerts = req.positions.length ~/ 3;
+  final beforeTris = req.indices.length ~/ 3;
   var m = MeshData(
     positions: req.positions,
     indices: req.indices,
     normals: req.normals.isEmpty ? null : req.normals,
     colors: req.colors.isEmpty ? null : req.colors,
   );
+  final componentsBefore = _componentCount(m);
+
+  var weldMerged = 0;
+  var islandsDropped = 0;
+  var decimated = false;
 
   m = MeshOptimizer.weld(m, epsilon: p.weldEpsilon);
+  weldMerged = beforeVerts - m.vertexCount;
+  final trisAfterWeld = m.triangleCount;
   m = MeshOptimizer.removeSmallIslands(m, minTriangles: p.minIslandTriangles);
+  islandsDropped = trisAfterWeld - m.triangleCount;
   if (m.triangleCount > p.triangleBudget) {
     m = MeshOptimizer.decimate(m, targetRatio: p.triangleBudget / m.triangleCount);
+    decimated = true;
   }
 
   // De-drift, last before normals: the density-normalized analysis (see
-  // DeDrift.analyze) only fires on real drift-doubling — tracking loss laying
-  // a second offset copy — which weld (coincident-only) can't touch. Merging
-  // here means the saved scan never ships the "two toilets" artifact; the
-  // viewer's banner remains as the manual fallback for anything that slips
-  // through. Merge drops normals, so it must precede the normals rebuild.
+  // DeDrift.analyze) ALWAYS runs and reports, but merging only happens when
+  // the caller explicitly opted in ([autoDeDrift]) — without a measured
+  // registration-based improvement, an automatic merge silently rewrites
+  // geometry. The raw surface ships; the viewer's banner stays the explicit
+  // path. Merge drops normals, so it must precede the normals rebuild.
   var driftFactor = 1.0;
   var driftMerged = false;
   if (m.triangleCount > 0) {
     final report = DeDrift.analyze(m);
     driftFactor = report.factor;
-    if (report.doubled) {
+    if (report.doubled && req.autoDeDrift) {
       m = DeDrift.merge(m, cell: report.suggestedCell);
       driftMerged = true;
     }
@@ -236,5 +325,16 @@ _ProcessResult _runProcess(_ProcessRequest req) {
     colors: m.colors,
     driftFactor: driftFactor,
     driftMerged: driftMerged,
+    metrics: ProcessMetrics(
+      verticesBefore: beforeVerts,
+      trianglesBefore: beforeTris,
+      verticesAfter: m.vertexCount,
+      trianglesAfter: m.triangleCount,
+      weldMerged: weldMerged,
+      islandTrianglesDropped: islandsDropped,
+      decimated: decimated,
+      componentsBefore: componentsBefore,
+      componentsAfter: _componentCount(m),
+    ),
   );
 }

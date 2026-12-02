@@ -27,7 +27,6 @@ class CaptureChannel {
   static const EventChannel _events = EventChannel('structura/capture/events');
 
   Stream<CaptureEvent>? _stream;
-
   /// Device-free test mode. When true, capture returns a SYNTHETIC raw scan
   /// (`SyntheticScan`) instead of talking to the native plugin — so the whole
   /// capture→process→view→export pipeline runs on a simulator / plain machine /
@@ -117,20 +116,26 @@ class CaptureChannel {
     }
   }
 
-  /// Start a live capture session. Native begins pushing [CaptureEvent]s on the
-  /// event stream (progress, incremental mesh chunks, coverage). In [simulate]
-  /// mode there's no native session — the synthetic coverage stream drives the UI.
-  /// [voxelSizeMeters] and the depth range tune the preset (small object vs room).
+  /// Start a live capture session. [mode] is an EXPLICIT Room/Object choice
+  /// made before capture starts (the native side logs the values it actually
+  /// applies and echoes them as a `startInfo` event). [record] opts into the
+  /// STR1 frame recording under [recordDir] for deterministic replay.
   Future<void> start({
-    double voxelSizeMeters = 0.03,
-    double minDepthMeters = 0.2,
-    double maxDepthMeters = 12.0,
+    CaptureMode mode = CaptureMode.room,
+    double? voxelSizeMeters,
+    double? minDepthMeters,
+    double? maxDepthMeters,
+    bool record = false,
+    String? recordDir,
   }) {
     if (simulate) return Future<void>.value();
     return _method.invokeMethod('start', {
-      'voxelSize': voxelSizeMeters,
-      'minDepth': minDepthMeters,
-      'maxDepth': maxDepthMeters,
+      'mode': mode.name,
+      if (voxelSizeMeters != null) 'voxelSize': voxelSizeMeters,
+      if (minDepthMeters != null) 'minDepth': minDepthMeters,
+      if (maxDepthMeters != null) 'maxDepth': maxDepthMeters,
+      'record': record,
+      if (recordDir != null) 'recordDir': recordDir,
     });
   }
 
@@ -142,15 +147,30 @@ class CaptureChannel {
   Future<void> resume() =>
       simulate ? Future<void>.value() : _method.invokeMethod('resume');
 
-  /// Stop + finalize. Native fuses everything and returns the completed [Scan]
-  /// (mesh + point cloud + quality). Also ends the event stream.
-  Future<Scan> finish() async {
+  /// Stop + finalize. Native fuses everything and returns the completed scan
+  /// plus the RAW wire blobs (the exact STM1/STC1 bytes the native packers
+  /// produced) so the caller can retain raw artifacts for comparison before
+  /// processing rewrites the geometry.
+  ///
+  /// Throws a typed [CaptureFailure] for named native outcomes (empty capture,
+  /// extraction/packing failure, finish-in-progress, watchdog timeout,
+  /// cancellation) so the UI can say exactly what happened.
+  Future<CaptureFinish> finish({Duration timeout = const Duration(seconds: 70)}) async {
     if (simulate) {
       // A realistic noisy raw scan, so the rest of the pipeline runs for real.
-      return SyntheticScan.room();
+      final scan = SyntheticScan.room();
+      return CaptureFinish(scan: scan);
     }
-    final Map<Object?, Object?> r =
-        await _method.invokeMethod('finish') as Map<Object?, Object?>;
+    final Map<Object?, Object?> r;
+    try {
+      r = (await (_method.invokeMethod<Object?>('finish')).timeout(
+        timeout,
+        onTimeout: () => throw TimeoutException(
+            'Native fusion did not answer within ${timeout.inSeconds}s.',),
+      ))! as Map<Object?, Object?>;
+    } on PlatformException catch (e) {
+      throw CaptureFailure.fromPlatform(e);
+    }
     final meshBlob = r['mesh'] as Uint8List?;
     final cloudBlob = r['pointCloud'] as Uint8List?;
     final planesRaw = r['planes'] as String?;
@@ -163,7 +183,7 @@ class CaptureChannel {
     final loop = loopRaw == null
         ? null
         : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
-    return Scan(
+    final scan = Scan(
       id: r['id'] as String? ?? DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
       quality: _qualityFromString(r['quality'] as String?),
@@ -172,6 +192,46 @@ class CaptureChannel {
       gravityAligned: r['gravityAligned'] as bool? ?? false,
       planes: planes,
       loop: loop,
+      diagnosticsJson: r['diagnostics'] as String?,
+      recordingPath: r['recordingPath'] as String?,
+    );
+    return CaptureFinish(
+      scan: scan,
+      rawMeshBlob: meshBlob,
+      rawCloudBlob: cloudBlob,
+    );
+  }
+
+  /// Deterministically replay a recorded STR1 session through the PRODUCTION
+  /// native fusion, extractors, packers and encoders, returning the resulting
+  /// [Scan]. Diagnostics-only — never wired into normal capture. A replay is a
+  /// geometry golden (unlike ARCore MP4 playback).
+  Future<Scan> replayRecording(String path) async {
+    final Map<Object?, Object?> r;
+    try {
+      r = await _method.invokeMethod('replayRecording', {'path': path})
+          as Map<Object?, Object?>;
+    } on PlatformException catch (e) {
+      throw CaptureFailure.fromPlatform(e);
+    } on MissingPluginException {
+      throw const CaptureFailure(
+        code: CaptureFailureCode.replayUnsupported,
+        message: 'Replay needs the Android capture build.',
+      );
+    }
+    final meshBlob = r['mesh'] as Uint8List?;
+    final report = r['replay'] as String?;
+    return Scan(
+      id: r['id'] as String? ?? 'replay',
+      createdAt: DateTime.now(),
+      quality: _qualityFromString(r['quality'] as String?),
+      mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
+      pointCloud:
+          (r['pointCloud'] as Uint8List?) != null
+              ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
+              : null,
+      gravityAligned: true,
+      diagnosticsJson: report,
     );
   }
 
@@ -216,6 +276,88 @@ class CaptureChannel {
       MeshData(positions: Float32List(0), indices: Uint32List(0));
 }
 
+/// Explicit capture scope, chosen BEFORE capture starts. The native side logs
+/// the values it actually applies — the HUD shows those, never the request.
+enum CaptureMode { room, object }
+
+/// Named native failure outcomes for finish/cancel/replay. The Android plugin
+/// answers with matching PlatformException codes; [fromPlatform] maps them.
+enum CaptureFailureCode {
+  captureEmpty,
+  extractEmpty,
+  extractFailed,
+  packFailed,
+  finishInProgress,
+  finishTimeout,
+  cancelled,
+  replayFailed,
+  replayUnsupported,
+  unknown,
+}
+
+class CaptureFailure implements Exception {
+  const CaptureFailure({required this.code, required this.message});
+
+  factory CaptureFailure.fromPlatform(PlatformException e) {
+    final code = switch (e.code) {
+      'no-frames' => CaptureFailureCode.captureEmpty,
+      'extract-empty' => CaptureFailureCode.extractEmpty,
+      'extract-failed' => CaptureFailureCode.extractFailed,
+      'pack-failed' => CaptureFailureCode.packFailed,
+      'finish-in-progress' => CaptureFailureCode.finishInProgress,
+      'finish-timeout' => CaptureFailureCode.finishTimeout,
+      'cancelled' => CaptureFailureCode.cancelled,
+      'replay-failed' => CaptureFailureCode.replayFailed,
+      _ => CaptureFailureCode.unknown,
+    };
+    return CaptureFailure(code: code, message: e.message ?? e.code);
+  }
+
+  final CaptureFailureCode code;
+  final String message;
+
+  /// One honest line for the HUD/snackbar.
+  String get explanation => switch (code) {
+        CaptureFailureCode.captureEmpty =>
+          'No depth frames were captured — move the phone while surfaces are tracked, then try again.',
+        CaptureFailureCode.extractEmpty =>
+          'The fused field produced no surface — the scan covered too little.',
+        CaptureFailureCode.extractFailed =>
+          'Mesh reconstruction failed: $message',
+        CaptureFailureCode.packFailed => 'Point-cloud packing failed: $message',
+        CaptureFailureCode.finishInProgress =>
+          'Still finishing the previous scan — wait for it to settle.',
+        CaptureFailureCode.finishTimeout =>
+          'Reconstruction took too long and was abandoned: $message',
+        CaptureFailureCode.cancelled => 'Capture cancelled.',
+        CaptureFailureCode.replayFailed => 'Replay failed: $message',
+        CaptureFailureCode.replayUnsupported => message,
+        CaptureFailureCode.unknown => message,
+      };
+
+  @override
+  String toString() => 'CaptureFailure(${code.name}): $message';
+}
+
+/// What `finish()` hands back: the raw (pre-processing) scan plus the exact
+/// wire blobs the native packers produced — kept so raw artifacts can be
+/// archived for comparison against the processed result.
+class CaptureFinish {
+  const CaptureFinish({
+    required this.scan,
+    this.rawMeshBlob,
+    this.rawCloudBlob,
+  });
+
+  final Scan scan;
+
+  /// Raw STM1 bytes as returned by the native packer (null in simulate mode).
+  final Uint8List? rawMeshBlob;
+
+  /// Raw STC1 bytes (surface-only cloud) as returned by the native packer.
+  final Uint8List? rawCloudBlob;
+}
+
 /// What capture this device can do, surfaced before the user starts.
 class CaptureSupport {
   const CaptureSupport({
@@ -249,6 +391,17 @@ class CaptureEvent {
     this.pathMeters,
     this.frameMsAvg = 0,
     this.frameMsMax = 0,
+    this.acquired,
+    this.fresh,
+    this.staleSkipped,
+    this.submitted,
+    this.integrated,
+    this.droppedQueueFull,
+    this.droppedNoBuffer,
+    this.failedFrames,
+    this.queueLatencyMs,
+    this.startInfo,
+    this.appliedConfig,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -284,6 +437,24 @@ class CaptureEvent {
   /// Walking distance accumulated before closure, metres.
   final double? pathMeters;
 
+  // ── milestone-8 counters (null when the build doesn't send them) ─────────
+  final int? acquired;
+  final int? fresh;
+  final int? staleSkipped;
+  final int? submitted;
+  final int? integrated;
+  final int? droppedQueueFull;
+  final int? droppedNoBuffer;
+  final int? failedFrames;
+  final double? queueLatencyMs;
+
+  /// The native values ACTUALLY applied at start (mode/voxel/depth/record) —
+  /// shown once by the HUD so the session config is never assumed.
+  final Map<Object?, Object?>? startInfo;
+
+  /// One-line summary of the applied capture config, emitted right after start.
+  final String? appliedConfig;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
@@ -298,6 +469,17 @@ class CaptureEvent {
       pathMeters: (m['pathMeters'] as num?)?.toDouble(),
       frameMsAvg: (m['frameMsAvg'] as num?)?.toDouble() ?? 0,
       frameMsMax: (m['frameMsMax'] as num?)?.toDouble() ?? 0,
+      acquired: (m['acquired'] as num?)?.toInt(),
+      fresh: (m['fresh'] as num?)?.toInt(),
+      staleSkipped: (m['staleSkipped'] as num?)?.toInt(),
+      submitted: (m['submitted'] as num?)?.toInt(),
+      integrated: (m['integrated'] as num?)?.toInt(),
+      droppedQueueFull: (m['droppedQueueFull'] as num?)?.toInt(),
+      droppedNoBuffer: (m['droppedNoBuffer'] as num?)?.toInt(),
+      failedFrames: (m['failedFrames'] as num?)?.toInt(),
+      queueLatencyMs: (m['queueLatencyMs'] as num?)?.toDouble(),
+      startInfo: m['startInfo'] as Map<Object?, Object?>?,
+      appliedConfig: m['appliedConfig'] as String?,
     );
   }
 }

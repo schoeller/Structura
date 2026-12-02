@@ -50,10 +50,22 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             ),
             const SizedBox(height: Insets.xs),
             const Text(
-              'The self-test fuses a synthetic 20 cm cube through the real '
-              'TSDF pipeline — no camera involved — and reports each stage’s '
-              'error against ground truth. It runs for a few seconds.',
+              'The self-test fuses a synthetic ASYMMETRIC box (0.42 × 0.17 × '
+              '0.29 m, off-centre) through the real TSDF pipeline — no camera '
+              'involved — from poses with yaw, pitch and roll, and reports each '
+              'stage’s error against ground truth. It runs for a few seconds.',
               style: TextStyle(color: Colors.white60, fontSize: 13),
+            ),
+            const SizedBox(height: Insets.s),
+            const Text(
+              'What a PASS means — and what it does not: a pass proves the '
+              'pipeline maths is correct on IDEAL synthetic input. It does NOT '
+              'prove that real ARCore depth or tracking is good on your scene, '
+              'and a pass with bad real scans is NOT evidence that the sensor '
+              'is at fault. Evaluate real input with a frame recording '
+              '(opt-in on the capture screen) replayed through the production '
+              'pipeline, and a known-size target.',
+              style: TextStyle(color: Color(0xFFFFB454), fontSize: 13),
             ),
             const SizedBox(height: Insets.l),
             if (o?.device case final DeviceDiagnostics d) ...[

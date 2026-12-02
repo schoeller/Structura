@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' show Size;
 
 import 'package:path/path.dart' as p;
@@ -63,11 +64,18 @@ class ScanStore {
   // ── save ─────────────────────────────────────────────────────────────────
 
   /// Persist [scan]. Creates the directory, writes metadata + geometry + a
-  /// best-effort thumbnail + a GeoJSON sidecar when geotagged. Returns the
-  /// scan's directory path. Throws on I/O failure — callers decide how hard
-  /// to treat that (the capture screen shows a snackbar, the viewer keeps the
-  /// scan open).
-  static Future<String> save(Scan scan) async {
+  /// best-effort thumbnail + a GeoJSON sidecar when geotagged. When
+  /// [rawMeshBlob]/[rawCloudBlob] are given (the exact bytes the native packers
+  /// produced at finish), they are archived as `raw_mesh.stm1`/`raw_cloud.stc1`
+  /// NEXT TO the processed geometry — the raw surface stays comparable even
+  /// after processing. Returns the scan's directory path. Throws on I/O
+  /// failure — callers decide how hard to treat that (the capture screen shows
+  /// a snackbar, the viewer keeps the scan open).
+  static Future<String> save(
+    Scan scan, {
+    Uint8List? rawMeshBlob,
+    Uint8List? rawCloudBlob,
+  }) async {
     final base = await root();
     await base.create(recursive: true);
     final dir = _scanDir(base, scan.id);
@@ -79,6 +87,20 @@ class ScanStore {
     if (scan.pointCloud != null) {
       await File(p.join(dir.path, 'cloud.stc1'))
           .writeAsBytes(MeshCodec.encodeCloud(scan.pointCloud!), flush: true);
+    }
+    // raw artifacts for raw-vs-processed comparison (milestone 9)
+    if (rawMeshBlob != null) {
+      await File(p.join(dir.path, 'raw_mesh.stm1')).writeAsBytes(rawMeshBlob, flush: true);
+    }
+    if (rawCloudBlob != null) {
+      await File(p.join(dir.path, 'raw_cloud.stc1')).writeAsBytes(rawCloudBlob, flush: true);
+    }
+    if (scan.recordingPath != null) {
+      // The STR1 recording stays where the capture session wrote it; note the
+      // absolute path so a replay can find it later.
+      final note = {'recordingPath': scan.recordingPath};
+      await File(p.join(dir.path, 'recording.json'))
+          .writeAsString(json.encode(note), flush: true);
     }
 
     // thumbnail — best effort; a failed render must never lose a scan
@@ -113,6 +135,11 @@ class ScanStore {
       'planes': scan.planes.map((p) => p.toJson()).toList(),
       if (scan.loop != null) 'loop': scan.loop!.toJson(),
       if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
+      if (scan.diagnosticsJson != null)
+        'diagnostics': json.decode(scan.diagnosticsJson!),
+      if (scan.recordingPath != null) 'recordingPath': scan.recordingPath,
+      if (scan.processMetricsJson != null)
+        'processMetrics': json.decode(scan.processMetricsJson!),
     };
     await File(p.join(dir.path, 'scan.json'))
         .writeAsString(json.encode(meta), flush: true);

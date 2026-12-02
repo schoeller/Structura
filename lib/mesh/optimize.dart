@@ -15,6 +15,11 @@ class MeshOptimizer {
   /// index buffer. Depth fusion emits many near-duplicate verts along chunk
   /// seams; welding them is the cheapest big win and a prerequisite for good
   /// decimation. Default 1mm.
+  ///
+  /// The spatial hash is searched over the 3×3×3 CELL NEIGHBOURHOOD of each
+  /// vertex: two verts within epsilon can sit in adjacent cells (epsilon-sized
+  /// cells, rounded keys), and the shipped same-cell-only search silently
+  /// missed every merge across a cell boundary.
   static MeshData weld(MeshData m, {double epsilon = 0.001}) {
     if (m.isEmpty) return m;
     final inv = 1.0 / epsilon;
@@ -24,13 +29,16 @@ class MeshOptimizer {
     final newCol = <int>[];
     final hasColors = m.hasColors;
 
+    int hashCells(int ix, int iy, int iz) =>
+        (ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791);
+
     int hash(double x, double y, double z) {
       final ix = (x * inv).round();
       final iy = (y * inv).round();
       final iz = (z * inv).round();
       // 3D → 1D hash (large primes). XOR collisions between distant cells are
       // possible — candidates are distance-checked below before merging.
-      return (ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791);
+      return hashCells(ix, iy, iz);
     }
 
     double d2(int a, double x, double y, double z) {
@@ -42,20 +50,36 @@ class MeshOptimizer {
       final x = m.positions[v * 3];
       final y = m.positions[v * 3 + 1];
       final z = m.positions[v * 3 + 2];
-      final key = hash(x, y, z);
-      final bucket = buckets[key];
+      final cx = (x * inv).round();
+      final cy = (y * inv).round();
+      final cz = (z * inv).round();
+      final eps2 = epsilon * epsilon;
       int? found;
-      if (bucket != null) {
-        // verify the candidate is genuinely within epsilon (hash collisions
-        // between distant cells would otherwise weld unrelated vertices)
-        final eps2 = epsilon * epsilon;
-        for (final cand in bucket) {
-          if (d2(cand, x, y, z) <= eps2) { found = cand; break; }
+      // nearest-cell-first ordering: (0,0,0), then ring distance outward, so
+      // when several candidates are within epsilon the closest cell wins —
+      // deterministic and the best merge target.
+      for (var ring = 0; ring <= 1 && found == null; ring++) {
+        for (var dx = -ring; dx <= ring && found == null; dx++) {
+          for (var dy = -ring; dy <= ring && found == null; dy++) {
+            for (var dz = -ring; dz <= ring && found == null; dz++) {
+              // only the shell of this ring (interior cells were searched at
+              // ring−1)
+              if (ring > 0 &&
+                  dx.abs() != ring && dy.abs() != ring && dz.abs() != ring) {
+                continue;
+              }
+              final bucket = buckets[hashCells(cx + dx, cy + dy, cz + dz)];
+              if (bucket == null) continue;
+              for (final cand in bucket) {
+                if (d2(cand, x, y, z) <= eps2) { found = cand; break; }
+              }
+            }
+          }
         }
       }
       if (found == null) {
         final ni = newPos.length ~/ 3;
-        buckets.putIfAbsent(key, () => <int>[]).add(ni);
+        buckets.putIfAbsent(hash(x, y, z), () => <int>[]).add(ni);
         remap[v] = ni;
         newPos..add(x)..add(y)..add(z);
         if (hasColors) {
@@ -88,6 +112,13 @@ class MeshOptimizer {
 
   /// Remove floating islands smaller than [minTriangles] triangles — the specks
   /// of noise depth sensors throw off. Uses union-find over shared vertices.
+  ///
+  /// Component-relative fallback: the corrected Surface-Nets output can be
+  /// legitimately FRAGMENTED (unobserved cells split the surface into many
+  /// pieces), and a fixed threshold then deletes the scan except one fragment.
+  /// When no component reaches [minTriangles], components under 10% of the
+  /// LARGEST are treated as specks instead — the biggest piece and its real
+  /// neighbours survive; isolated 1–4 triangle specks still drop.
   static MeshData removeSmallIslands(MeshData m, {int minTriangles = 40}) {
     if (m.isEmpty) return m;
     final parent = Int32List(m.vertexCount);
@@ -117,24 +148,22 @@ class MeshOptimizer {
       final root = find(m.indices[t]);
       triPerComp[root] = (triPerComp[root] ?? 0) + 1;
     }
-    // keep triangles whose component is big enough. Safety net: a non-empty
-    // mesh must never process to EMPTY — if every component is under the
-    // threshold (heavily fragmented noise), keep the largest component,
-    // which is the scan, not speckle.
-    var largestRoot = -1;
     var largestSize = 0;
     for (final e in triPerComp.entries) {
       if (e.value > largestSize) {
         largestSize = e.value;
-        largestRoot = e.key;
       }
     }
     final anyQualifies = triPerComp.values.any((s) => s >= minTriangles);
+    // when the scan is fragmented below the fixed threshold, fall back to a
+    // size RELATIVE to the largest piece (never 0 — keep at least the largest)
+    final fallbackThreshold = largestSize < 10 ? largestSize : largestSize ~/ 10;
+    final effectiveMin = anyQualifies ? minTriangles : fallbackThreshold;
     final keep = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
       final root = find(m.indices[t]);
       final size = triPerComp[root] ?? 0;
-      if (size >= minTriangles || (!anyQualifies && root == largestRoot)) {
+      if (size >= effectiveMin) {
         keep..add(m.indices[t])..add(m.indices[t + 1])..add(m.indices[t + 2]);
       }
     }
