@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -24,7 +25,7 @@ void main() {
     if (await tmp.exists()) await tmp.delete(recursive: true);
   });
 
-  Scan makeScan() {
+  Scan makeScan({ScanPreset? preset}) {
     final mesh = MeshData(
       positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
       indices: Uint32List.fromList([0, 1, 2]),
@@ -41,6 +42,7 @@ void main() {
       pointCloud: cloud,
       name: 'Test scan',
       gravityAligned: true,
+      preset: preset,
       geo: ScanGeo(
         latitude: 48.2082,
         longitude: 16.3738,
@@ -80,6 +82,53 @@ void main() {
     expect(loaded.geo!.longitude, closeTo(16.3738, 1e-9));
     expect(loaded.geo!.worldYawOffsetDegrees, closeTo(273.5, 1e-9));
     expect(loaded.geo!.capturedAt, DateTime(2026, 1, 1, 12, 30, 5));
+  });
+
+  test('capture preset round-trips: present, missing, and unknown', () async {
+    // Present: the exact value survives save → load.
+    await ScanStore.save(makeScan(preset: ScanPreset.object));
+    expect((await ScanStore.load('test-1')).preset, ScanPreset.object);
+
+    // Missing (simulated/old-style scan without a preset): null, not a guess.
+    await ScanStore.save(makeScan());
+    expect((await ScanStore.load('test-1')).preset, isNull);
+
+    // Unknown value (a newer build's mode this build doesn't know): null,
+    // never a throw.
+    final metaFile = File('${(await ScanStore.root()).path}/test-1/scan.json');
+    final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    j['preset'] = 'palace';
+    await metaFile.writeAsString(json.encode(j), flush: true);
+    expect((await ScanStore.load('test-1')).preset, isNull);
+  });
+
+  test('old scans derive the preset from diagnostics settings.mode', () async {
+    // The scan.json shape from BEFORE presets existed: no `preset` key, but
+    // the native finish diagnostics have always carried settings.mode.
+    final old = makeScan()
+      ..diagnosticsJson = json.encode({
+        'settings': {'mode': 'outdoor', 'voxelCap': 900000},
+        'counters': {'acquired': 10},
+      });
+    await ScanStore.save(old);
+    final loaded = await ScanStore.load('test-1');
+    expect(loaded.preset, ScanPreset.outdoor);
+
+    // An explicit preset always wins over the diagnostics' mode.
+    final explicit = makeScan(preset: ScanPreset.room)
+      ..diagnosticsJson = json.encode({
+        'settings': {'mode': 'object'},
+      });
+    await ScanStore.save(explicit);
+    expect((await ScanStore.load('test-1')).preset, ScanPreset.room);
+
+    // Unknown mode names in diagnostics degrade to null, never throw.
+    final odd = makeScan()
+      ..diagnosticsJson = json.encode({
+        'settings': {'mode': 'underwater'},
+      });
+    await ScanStore.save(odd);
+    expect((await ScanStore.load('test-1')).preset, isNull);
   });
 
   test('loop-closure metadata round-trips through scan.json', () async {

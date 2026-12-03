@@ -23,6 +23,53 @@ extension CaptureQualityLabel on CaptureQuality {
       };
 }
 
+/// The capture preset a scan was made with (Room / Object / Outdoor).
+///
+/// Deliberately declared HERE and not in `capture_channel.dart`: that file
+/// already imports this one for [Scan]/[ScanPlaneInfo], so importing it back
+/// would be a cycle. The values mirror `CaptureMode`'s names one-to-one;
+/// `capture_channel.dart` maps between the two ([captureModeAsPreset] /
+/// [ScanPreset.asCaptureMode]).
+enum ScanPreset {
+  room,
+  object,
+  outdoor;
+
+  /// Parse a persisted/transport name ("room" | "object" | "outdoor").
+  /// Unknown or missing names → null, never throws — old scan.json files
+  /// carry no preset at all and future natives may add modes this build
+  /// doesn't know.
+  static ScanPreset? tryFromName(String? name) {
+    for (final v in ScanPreset.values) {
+      if (v.name == name) return v;
+    }
+    return null;
+  }
+
+  /// The preset recorded in a native diagnostics JSON object — the
+  /// `settings.mode` entry the Android plugin serializes at start. Tolerant:
+  /// anything but a decoded map with a known mode name yields null, so old
+  /// files and replay reports without settings degrade cleanly.
+  static ScanPreset? fromDiagnostics(Object? diagnostics) {
+    if (diagnostics is! Map) return null;
+    final settings = diagnostics['settings'];
+    if (settings is! Map) return null;
+    final mode = settings['mode'];
+    return mode is String ? ScanPreset.tryFromName(mode) : null;
+  }
+
+  /// Display label, matching [captureModeLabel]'s wording ("Room",
+  /// "Object", "Outdoor").
+  String get label => switch (this) {
+        ScanPreset.room => 'Room',
+        ScanPreset.object => 'Object',
+        ScanPreset.outdoor => 'Outdoor',
+      };
+
+  /// The honest one-liner for reports: "Captured as Room" etc.
+  String get capturedAsLabel => 'Captured as $label';
+}
+
 /// A triangle mesh in Structura's canonical form. Right-handed, Y-up, metres.
 ///
 /// Buffers are flat and typed so they cross the platform channel and feed the GL
@@ -309,6 +356,7 @@ class Scan {
     this.name = 'Scan',
     this.gravityAligned = false,
     this.geo,
+    this.preset,
     this.planes = const [],
     this.loop,
     this.calibration,
@@ -320,6 +368,13 @@ class Scan {
   final String id;
   final DateTime createdAt;
   final CaptureQuality quality;
+
+  /// The capture preset this scan was made with (Room / Object / Outdoor) —
+  /// the same choice the native `start` applied. Null for scans captured
+  /// before presets were recorded and for sources without a preset; old saved
+  /// files derive it from the diagnostics' `settings.mode` at load time
+  /// ([ScanPreset.fromDiagnostics]).
+  final ScanPreset? preset;
 
   /// The reconstructed mesh — the primary artifact.
   MeshData mesh;

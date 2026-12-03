@@ -278,6 +278,32 @@ class CaptureSettings(
      * were the most trusted. They now weigh half a normal observation.
      */
     val edgeWeight: Float = 0.5f,
+    /**
+     * Depth-difference threshold that classifies a pixel as a depth edge is
+     * DISTANCE-SCALED: a fixed 6 cm step is a silhouette at 0.5 m and mere
+     * noise at 8 m. [edgeThresholdMeters] takes
+     * max([edgeThresholdMinMeters], [edgeThresholdRelative]·z), so the
+     * historical behaviour is preserved at z = 3 m (0.02·3 = 6 cm).
+     */
+    val edgeThresholdRelative: Float = 0.02f,
+    val edgeThresholdMinMeters: Float = 0.006f,
+    /**
+     * Weight of observations from a packet that carries NO confidence image
+     * while gating is configured (minConfidence > 0). Such pixels cannot
+     * prove their quality; they used to pass UNGATED at full weight — the
+     * least verifiable observations were the most trusted. 0 disables the
+     * missing-confidence contributions entirely; 1 restores full trust.
+     */
+    val missingConfidenceWeight: Float = 0.5f,
+    /**
+     * Skip a frame whose depth image timestamp is far from its camera pose
+     * timestamp: pairing the CURRENT pose with an OLD depth image smears the
+     * geometry along the camera path. The gap limit is 2× the measured
+     * fresh-depth interval (see [FusionCounters.depthIntervalMsAvg]); until
+     * an interval is measured the gate stays open. Applies to live capture
+     * (renderer) and replay (packet frame/depth timestamps).
+     */
+    val rejectStalePoseDepthPairs: Boolean = true,
     val integrationMode: IntegrationMode = IntegrationMode.RAY_BAND,
 ) {
     init {
@@ -290,7 +316,14 @@ class CaptureSettings(
         require(minConfidence in 0..255) { "minConfidence out of range" }
         require(minIncidenceCos in 0f..1f) { "minIncidenceCos out of range" }
         require(edgeWeight in 1e-3f..1f) { "edgeWeight must be in (0, 1]" }
+        require(edgeThresholdRelative >= 0f) { "edgeThresholdRelative must be >= 0" }
+        require(edgeThresholdMinMeters >= 0f) { "edgeThresholdMinMeters must be >= 0" }
+        require(missingConfidenceWeight in 0f..1f) { "missingConfidenceWeight out of range" }
     }
+
+    /** Distance-scaled depth-edge threshold at depth [z] (metres). */
+    fun edgeThresholdMeters(z: Float): Float =
+        maxOf(edgeThresholdMinMeters, edgeThresholdRelative * z)
 
     companion object {
         /**
@@ -301,7 +334,9 @@ class CaptureSettings(
          * Per-mode choices, and WHY:
          * - room: the shipped defaults themselves (30 mm voxels, 0.2–12 m).
          *   Values here are byte-identical to the legacy inline mapping.
-         * - object: close range (5 mm voxels, 0.15–2.5 m) — fine detail wins.
+         * - object: close range (5 mm voxels, 0.15–2.5 m, every depth
+         *   pixel) — fine detail wins; see the measured evidence at
+         *   [depthStepPixels] above.
          * - outdoor: large outdoor structures (roads, buildings, bridges,
          *   pits, sheet-pile walls).
          *   * voxel 50 mm — the coarsest setting: big surfaces, distant
@@ -332,6 +367,15 @@ class CaptureSettings(
                 voxelSizeMeters = 0.005f,
                 minDepthMeters = 0.15f,
                 maxDepthMeters = 2.5f,
+                // Full pixel density (precision review E): at Object range the
+                // subject fills the frame, and decimation starves Surface
+                // Nets — measured on the synthetic fixture at 5 mm voxels,
+                // step 2 leaves ≈49% of the mesh boundary open and volume at
+                // ≈31% of truth; step 1 closes it to ≈6% open / ≈90% volume
+                // and improves the fusion RMS (2.0 → 1.48 mm) for ≈3×
+                // integration cost (≈1.4 → ≈4 ms/frame on the JVM for 7
+                // frames — far under the frame budget at Object range).
+                depthStepPixels = 1,
             )
             "outdoor" -> CaptureSettings(
                 modeLabel = "outdoor",
@@ -357,6 +401,10 @@ class CaptureSettings(
         b.append(",\"minIncidenceCos\":$minIncidenceCos")
         b.append(",\"edgePolicy\":\"$edgePolicy\"")
         b.append(",\"edgeWeight\":$edgeWeight")
+        b.append(",\"edgeThresholdRelative\":$edgeThresholdRelative")
+        b.append(",\"edgeThresholdMinMeters\":$edgeThresholdMinMeters")
+        b.append(",\"missingConfidenceWeight\":$missingConfidenceWeight")
+        b.append(",\"rejectStalePoseDepthPairs\":$rejectStalePoseDepthPairs")
         b.append(",\"integrationMode\":\"$integrationMode\"")
         b.append("}")
         return b.toString()
@@ -704,6 +752,11 @@ class FusionCounters {
     val integrated = AtomicLong()      // packets fused without error
     val failedFrames = AtomicLong()    // packets that threw during integration
 
+    /** Frames skipped because the depth image timestamp is far from the
+     *  camera pose timestamp (older than 2× the measured fresh-depth
+     *  interval) while [CaptureSettings.rejectStalePoseDepthPairs] is on. */
+    val stalePairSkipped = AtomicLong()
+
     val queueLatencyAvgMs = AtomicLong(0) // submit → process start, EMA ×100
     val queueLatencyMaxMs = AtomicLong(0)
 
@@ -733,6 +786,7 @@ class FusionCounters {
         "droppedNoBuffer" to droppedNoBuffer.get(),
         "integrated" to integrated.get(),
         "failedFrames" to failedFrames.get(),
+        "stalePairSkipped" to stalePairSkipped.get(),
         "queueLatencyAvgMs" to queueLatencyAvgMs.get(),
         "queueLatencyMaxMs" to queueLatencyMaxMs.get(),
         "acquireMsAvg" to acquireMsAvg.get(),
@@ -745,6 +799,7 @@ class FusionCounters {
     fun reset() {
         acquired.set(0); fresh.set(0); staleSkipped.set(0); submitted.set(0)
         droppedQueueFull.set(0); droppedNoBuffer.set(0); integrated.set(0); failedFrames.set(0)
+        stalePairSkipped.set(0)
         queueLatencyAvgMs.set(0); queueLatencyMaxMs.set(0)
         acquireMsAvg.set(0); copyMsAvg.set(0); recordMsAvg.set(0)
         depthIntervalMsAvg.set(0); depthIntervalMsMax.set(0)
@@ -1094,12 +1149,18 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             return null
         }
         val conf = f.confidence
+        // A packet with NO confidence image cannot prove pixel quality: when
+        // gating is configured its observations carry
+        // [CaptureSettings.missingConfidenceWeight] instead of full trust
+        // (1.0). The gap stays counted per frame (framesNoConfidence).
+        var confWeightScale = 1f
         if (s.minConfidence > 0) {
             if (conf == null) {
                 // Explicit, measurable: gating is configured but this packet
-                // carries no confidence image — pixels pass UNGATED and the
-                // gap is counted.
+                // carries no confidence image — the pixel passes, but its
+                // integration weight is discounted.
                 frameNoConf[0]++
+                confWeightScale = s.missingConfidenceWeight
             } else {
                 val c = conf.buffer.get(v * f.confidenceRowStride + u).toInt() and 0xFF
                 if (c < s.minConfidence) {
@@ -1110,6 +1171,10 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             }
         }
         val z = mm / 1000f
+        // Distance-scaled depth-edge threshold: a fixed 6 cm step is a
+        // silhouette at 0.5 m and mere sensor noise at 8 m. The relative
+        // default preserves the historical 6 cm at z = 3 m.
+        val edgeThresh = s.edgeThresholdMeters(z)
         // Corrected back-projection: image row (top-origin) → +Y up.
         val dx = (u + 0.5f - cx) / fx
         val dy = (cy - v - 0.5f) / fy
@@ -1128,13 +1193,13 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val haveX = centralX || zl != null || zr != null
         val haveY = centralY || zu != null || zd != null
         val edgeX = if (centralX) {
-            abs(zl!! - z) > 0.06f || abs(zr!! - z) > 0.06f
-        } else if (zr != null) abs(zr - z) > 0.06f
-        else if (zl != null) abs(zl - z) > 0.06f else true
+            abs(zl!! - z) > edgeThresh || abs(zr!! - z) > edgeThresh
+        } else if (zr != null) abs(zr - z) > edgeThresh
+        else if (zl != null) abs(zl - z) > edgeThresh else true
         val edgeY = if (centralY) {
-            abs(zu!! - z) > 0.06f || abs(zd!! - z) > 0.06f
-        } else if (zd != null) abs(zd - z) > 0.06f
-        else if (zu != null) abs(zu - z) > 0.06f else true
+            abs(zu!! - z) > edgeThresh || abs(zd!! - z) > edgeThresh
+        } else if (zd != null) abs(zd - z) > edgeThresh
+        else if (zu != null) abs(zu - z) > edgeThresh else true
         val wInc: Float
         if (!haveX || !haveY || edgeX || edgeY) {
             if (s.edgePolicy == DepthEdgePolicy.DROP) {
@@ -1201,7 +1266,11 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
                 haveColour = true
             }
         }
-        return PixelObservation(dx, dy, z, wInc, r, g, b, haveColour)
+        // The observation's final weight: incidence/edge quality discounted
+        // by the missing-confidence scale (exactly 1.0 unless this packet
+        // had no confidence image while gating was configured).
+        val wFinal = wInc * confWeightScale
+        return PixelObservation(dx, dy, z, wFinal, r, g, b, haveColour)
     }
 
     /** RAY_BAND baseline: per-pixel ray march, sdf = t − z. Semantics fixes

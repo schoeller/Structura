@@ -773,4 +773,118 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 100));
   });
+
+  testWidgets(
+      'voxel-grid warning: hidden below 0.8, almost-full from 0.85, full '
+      'message when the cap is hit — replacing the coverage guidance line',
+      (tester) async {
+    // Real (non-simulate) channel with a mock: the synthetic event stream
+    // never carries voxel keys, and the warning keys may be absent on
+    // iOS/older builds anyway — absent keys must simply never warn.
+    CaptureChannel.instance.simulate = false;
+    MockStreamHandlerEventSink? sink;
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      switch (call.method) {
+        case 'resume':
+          return false;
+      }
+      return null; // start / cancel succeed
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(onListen: (arguments, events) {
+        sink = events;
+        events.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+          'voxelFill': 0.5, // comfortably below the threshold
+        });
+      },),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    await pumpRecording(tester);
+    // The event lands through the real event loop (same as every mocked-
+    // stream wait in this file): alternate windows and pumps until it does.
+    for (var attempt = 0;
+        attempt < 16 && find.text('900 pts').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('900 pts'), findsOneWidget);
+
+    // Below 0.8: no warning — the normal recording guidance shows.
+    expect(find.textContaining('Scan almost full'), findsNothing);
+    expect(find.textContaining('Scan is full'), findsNothing);
+    expect(
+      find.text('Move slowly sideways to cover every surface'),
+      findsOneWidget,
+    );
+
+    // 0.85: the almost-full warning REPLACES the coverage guidance line —
+    // one message at a time.
+    sink!.success(<Object?, Object?>{'vertexCount': 900, 'voxelFill': 0.85});
+    await tester.pump();
+    expect(find.textContaining('Scan almost full'), findsOneWidget);
+    expect(
+      find.text('Move slowly sideways to cover every surface'),
+      findsNothing,
+    );
+
+    // Cap reached: the full message takes over (both conditions hold, one
+    // line shows).
+    sink!.success(<Object?, Object?>{
+      'vertexCount': 900,
+      'voxelFill': 1.0,
+      'voxelCapReached': true,
+    });
+    await tester.pump();
+    expect(find.textContaining('Scan is full'), findsOneWidget);
+    expect(find.textContaining('Scan almost full'), findsNothing);
+
+    // A later event WITHOUT the voxel keys (an iOS-style event on the same
+    // stream) keeps the last known state — the grid cannot un-fill.
+    sink!.success(<Object?, Object?>{'vertexCount': 950});
+    await tester.pump();
+    expect(find.textContaining('Scan is full'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
+  });
+
+  test('voxelGridWarning picks exactly one line, or none', () {
+    // Pure picker: absent fill and no cap (iOS / older builds) → quiet.
+    expect(voxelGridWarning(voxelFill: null, voxelCapReached: false), isNull);
+    // Below the threshold → quiet.
+    expect(voxelGridWarning(voxelFill: 0.0, voxelCapReached: false), isNull);
+    expect(voxelGridWarning(voxelFill: 0.79, voxelCapReached: false), isNull);
+    // From 0.8 (inclusive): almost full.
+    expect(
+      voxelGridWarning(voxelFill: 0.8, voxelCapReached: false),
+      'Scan almost full — distant or new areas may be missed. '
+      'Finish soon or scan a smaller area.',
+    );
+    expect(
+      voxelGridWarning(voxelFill: 0.85, voxelCapReached: false),
+      isNotNull,
+    );
+    // Cap wins when both hold — one message at a time.
+    expect(
+      voxelGridWarning(voxelFill: 1.0, voxelCapReached: true),
+      'Scan is full — new geometry is no longer being added. '
+      'Finish the scan.',
+    );
+  });
 }

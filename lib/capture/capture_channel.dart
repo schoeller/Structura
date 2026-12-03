@@ -353,6 +353,17 @@ class CaptureChannel {
 /// and never claim a longer reach than the sensor delivers.
 enum CaptureMode { room, object, outdoor }
 
+/// Map a [CaptureMode] to the scan-model preset enum ([ScanPreset] lives in
+/// `model/scan.dart`, which this file already imports — the reverse import
+/// would be a cycle, so the mappers live on this side of the boundary).
+extension CaptureModeAsPreset on CaptureMode {
+  ScanPreset get asScanPreset => switch (this) {
+        CaptureMode.room => ScanPreset.room,
+        CaptureMode.object => ScanPreset.object,
+        CaptureMode.outdoor => ScanPreset.outdoor,
+      };
+}
+
 /// Named native failure outcomes for finish/cancel/replay. The Android plugin
 /// answers with matching PlatformException codes; [fromPlatform] maps them.
 enum CaptureFailureCode {
@@ -506,6 +517,8 @@ class CaptureEvent {
     this.floorCoverage,
     this.ceilingCoverage,
     this.cameraYawDeg,
+    this.voxelFill,
+    this.voxelCapReached,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -598,6 +611,16 @@ class CaptureEvent {
   /// frame as [sectorCoverage] — lets the UI show gaps relative to the user.
   final double? cameraYawDeg;
 
+  // ── native voxel-grid headroom (null when the build doesn't send them) ───
+  /// How full the fused voxel grid is (0..1) — occupancy against the hard
+  /// cap the capture preset configured. Null on iOS and older Android builds
+  /// that don't report it; the HUD simply stays quiet then.
+  final double? voxelFill;
+
+  /// True once the grid hit its hard cap: new geometry is no longer being
+  /// added, so the scan should be finished. Null when unreported.
+  final bool? voxelCapReached;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
@@ -634,6 +657,8 @@ class CaptureEvent {
       floorCoverage: (m['floorCoverage'] as num?)?.toDouble(),
       ceilingCoverage: (m['ceilingCoverage'] as num?)?.toDouble(),
       cameraYawDeg: (m['cameraYawDeg'] as num?)?.toDouble(),
+      voxelFill: (m['voxelFill'] as num?)?.toDouble(),
+      voxelCapReached: m['voxelCapReached'] as bool?,
     );
   }
 }

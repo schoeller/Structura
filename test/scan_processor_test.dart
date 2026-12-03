@@ -32,6 +32,67 @@ Scan _rawScan(CaptureQuality quality) {
   );
 }
 
+Scan _presetScan(ScanPreset? preset, MeshData mesh) => Scan(
+      id: 'preset-test',
+      createdAt: DateTime(2026),
+      quality: CaptureQuality.depthFromMotion,
+      preset: preset,
+      mesh: mesh,
+    );
+
+/// A dense shared-vertex grid (n×n quads → 2n² triangles at 1 cm spacing, in
+/// the XY plane) plus a detached 30-triangle island (5×3 quads at 5 cm
+/// spacing) in a parallel plane 3 m away. All spacing exceeds the loosest
+/// depth-from-motion weld (6 mm), so weld is a no-op and the preset
+/// differences come purely from island culling and the triangle budget: room
+/// drops the island and decimates; object keeps both.
+MeshData _gridWithIsland({int n = 250}) {
+  const spacing = 0.01;
+  final positions = <double>[];
+  final indices = <int>[];
+  for (var y = 0; y <= n; y++) {
+    for (var x = 0; x <= n; x++) {
+      positions..add(x * spacing)..add(y * spacing)..add(0.0);
+    }
+  }
+  int at(int x, int y) => y * (n + 1) + x;
+  for (var y = 0; y < n; y++) {
+    for (var x = 0; x < n; x++) {
+      indices..add(at(x, y))..add(at(x + 1, y))..add(at(x + 1, y + 1));
+      indices..add(at(x, y))..add(at(x + 1, y + 1))..add(at(x, y + 1));
+    }
+  }
+  // 30-triangle island, in its own plane clear of the grid (which spans
+  // 0..2.5 m at n=250).
+  const islandVertsX = 6, islandVertsY = 4; // 5×3 quads = 30 tris
+  const islandSpacing = 0.05;
+  const islandOriginX = 5.0, islandOriginZ = 3.0;
+  final islandBase = positions.length ~/ 3;
+  for (var y = 0; y < islandVertsY; y++) {
+    for (var x = 0; x < islandVertsX; x++) {
+      positions
+        ..add(islandOriginX + x * islandSpacing)
+        ..add(y * islandSpacing)
+        ..add(islandOriginZ);
+    }
+  }
+  int islandAt(int x, int y) => islandBase + y * islandVertsX + x;
+  for (var y = 0; y < islandVertsY - 1; y++) {
+    for (var x = 0; x < islandVertsX - 1; x++) {
+      final a = islandAt(x, y),
+          b = islandAt(x + 1, y),
+          c = islandAt(x, y + 1),
+          d = islandAt(x + 1, y + 1);
+      indices..add(a)..add(b)..add(d);
+      indices..add(a)..add(d)..add(c);
+    }
+  }
+  return MeshData(
+    positions: Float32List.fromList(positions),
+    indices: Uint32List.fromList(indices),
+  );
+}
+
 void main() {
   group('ScanProcessor', () {
     test('welds duplicate seam verts and drops speckle islands', () async {
@@ -124,6 +185,95 @@ void main() {
       // Decimation is approximate, so allow generous headroom, but it must have
       // meaningfully reduced from the dense original (3200 tris).
       expect(out.triangleCount, lessThan(dense.triangleCount));
+    });
+  });
+
+  group('ScanProcessor per-preset parameters', () {
+    test(
+        'depth-from-motion + object keeps small islands and more triangles '
+        'than room on the same mesh', () async {
+      final mesh = _gridWithIsland();
+      const gridTriangles = 250 * 250 * 2; // 125000
+      const islandTriangles = 30;
+      expect(mesh.triangleCount, gridTriangles + islandTriangles);
+
+      final roomOut = await ScanProcessor.process(
+        _presetScan(ScanPreset.room, mesh),
+      );
+      final objectOut = await ScanProcessor.process(
+        _presetScan(ScanPreset.object, mesh),
+      );
+
+      // Room (historical defaults): the 30-tri island is below the 80-tri
+      // threshold → dropped, and the grid exceeds the 120000 budget →
+      // decimated. Never emptied, though — the largest island always survives.
+      expect(roomOut.mesh.triangleCount, lessThan(gridTriangles));
+      expect(roomOut.mesh.triangleCount, lessThanOrEqualTo(120000));
+      expect(roomOut.mesh.triangleCount, greaterThan(0));
+
+      // Object: the island survives (30 ≥ 20) and the 400000 budget never
+      // engages, so the full geometry comes through — strictly more than room.
+      expect(objectOut.mesh.triangleCount, gridTriangles + islandTriangles);
+      expect(
+        objectOut.mesh.triangleCount,
+        greaterThan(roomOut.mesh.triangleCount),
+      );
+    });
+
+    test('depth-from-motion + outdoor welds seam duplicates room keeps',
+        () async {
+      // A quad whose triangles carry per-vertex copies offset by 5 mm — the
+      // seam duplication depth fusion emits. Room's 4 mm epsilon keeps both
+      // copies of the two duplicated corners; outdoor's 6 mm welds them.
+      final mesh = MeshData(
+        positions: Float32List.fromList(const [
+          // tri A: corners (0,0) (1,0) (1,1)
+          0, 0, 0, 1, 0, 0, 1, 1, 0,
+          // tri B: corners (0,0) (1,1) (0,1), each copied +5 mm on x
+          0.005, 0, 0, 1.005, 1, 0, 0.005, 1, 0,
+        ]),
+        indices: Uint32List.fromList(const [0, 1, 2, 3, 4, 5]),
+      );
+      expect(mesh.triangleCount, 2);
+
+      final roomOut = await ScanProcessor.process(
+        _presetScan(ScanPreset.room, mesh),
+      );
+      final outdoorOut = await ScanProcessor.process(
+        _presetScan(ScanPreset.outdoor, mesh),
+      );
+
+      expect(roomOut.mesh.vertexCount, 6); // nothing within 4 mm
+      expect(outdoorOut.mesh.vertexCount, 4); // the two seam pairs welded
+      // Welding fuses the copies — it must not destroy the surface.
+      expect(outdoorOut.mesh.triangleCount, 2);
+      expect(outdoorOut.mesh.triangleCount, greaterThan(0));
+    });
+
+    test('room and absent presets keep the historical defaults', () async {
+      // A 800-triangle body plus a 30-tri island: the 10%-of-largest ceiling
+      // sits exactly at the historical 80-tri threshold here, so the island
+      // drops via the ABSOLUTE threshold — and both the room and the
+      // no-preset paths drop it, while object would keep it.
+      final body = _gridWithIsland(n: 20);
+      expect(body.triangleCount, 20 * 20 * 2 + 30);
+
+      final roomOut = await ScanProcessor.process(
+        _presetScan(ScanPreset.room, body),
+      );
+      final nullOut = await ScanProcessor.process(
+        _presetScan(null, body),
+      );
+
+      expect(roomOut.mesh.triangleCount, 20 * 20 * 2); // island dropped
+      expect(nullOut.mesh.triangleCount, roomOut.mesh.triangleCount);
+    });
+
+    test('the preset survives processing onto the cleaned scan', () async {
+      final out = await ScanProcessor.process(
+        _presetScan(ScanPreset.outdoor, _gridWithIsland(n: 12)),
+      );
+      expect(out.preset, ScanPreset.outdoor);
     });
   });
 }

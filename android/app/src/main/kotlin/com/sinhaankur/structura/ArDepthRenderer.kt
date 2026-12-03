@@ -22,6 +22,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.tan
 
 /** Pure plane I/O kept separate from the Android renderer for JVM contract tests. */
@@ -704,6 +705,25 @@ class ArDepthRenderer(
         counters.depthIntervalMsMax.accumulateAndGet((intervalMs * 100).toLong()) { a, b -> maxOf(a, b) }
       }
 
+      // Pose/depth pair gate: `frame` carries the CURRENT camera pose while
+      // `ts` is the depth image's own timestamp. ARCore can hand the two
+      // streams far apart; integrating an old depth image under a new pose
+      // smears the geometry along the camera path. When the fresh-depth
+      // interval is known, a gap beyond 2× that interval means the pair is
+      // torn — skip BEFORE any pool buffer is acquired or byte copied.
+      // (Each stream keeps its own time base; the limit is derived from the
+      // measured depth cadence for exactly that reason.)
+      if (plugin.fusion.settings.rejectStalePoseDepthPairs) {
+        val intervalMs = counters.depthIntervalMsAvg.get() / 100.0
+        if (intervalMs > 0.0) {
+          val gapMs = abs(frame.timestamp - ts) / 1e6
+          if (gapMs > 2.0 * intervalMs) {
+            counters.stalePairSkipped.incrementAndGet()
+            return
+          }
+        }
+      }
+
       val plane = depth.planes[0]
       val w = depth.width
       val h = depth.height
@@ -871,6 +891,9 @@ class ArDepthRenderer(
               TAG,
               "applied capture config: mode=${s.modeLabel} voxel=${s.voxelSizeMeters} " +
                   "depth=[${s.minDepthMeters},${s.maxDepthMeters}]m conf>=${s.minConfidence} " +
+                  "confMissingW=${s.missingConfidenceWeight} " +
+                  "edgeThresh=${s.edgeThresholdMinMeters}m+${s.edgeThresholdRelative}·z " +
+                  "stalePairGate=${s.rejectStalePoseDepthPairs} " +
                   "incidence=${s.incidenceEnabled}/${s.minIncidenceCos} mode2=${s.integrationMode} | " +
                   "ARCore depth ${w}x${h} stride=$stride | " +
                   "camera id=${safe { plugin.glSession?.cameraConfig?.cameraId }} | " +

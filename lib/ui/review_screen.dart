@@ -379,6 +379,7 @@ class _ReviewScreenState extends State<ReviewScreen>
             title: 'Capture',
             rows: [
               _Row('Technology', r.technologyLabel),
+              _Row('Preset', r.presetCaption ?? CaptureReport.unavailable),
               _Row('Camera', r.camera?.summary ?? CaptureReport.unavailable),
               _Row(
                 'Session duration',
@@ -427,6 +428,10 @@ class _ReviewScreenState extends State<ReviewScreen>
               _Row(
                 'Structural planes',
                 CaptureReport.formatCount(r.planeCount),
+              ),
+              _Row(
+                'Voxel grid fill',
+                CaptureReport.formatRatio01(r.voxelFill),
               ),
             ],
           ),

@@ -185,13 +185,28 @@ class StructuraCapturePlugin(private val activity: Activity) :
     cancelCaptureInternals()
     // The named preset is the single source of the numbers (room / object /
     // outdoor — see CaptureSettings.forMode); explicit Dart overrides win
-    // per field on top of it.
+    // per field on top of it. Every other field is inherited from the preset
+    // verbatim — when a preset changes more than voxel/depth, live capture
+    // must apply exactly what the preset says.
     val preset = CaptureSettings.forMode(mode)
     val settings = CaptureSettings(
         modeLabel = preset.modeLabel,
         voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
         minDepthMeters = minDepth ?: preset.minDepthMeters,
         maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
+        maxWeight = preset.maxWeight,
+        hardVoxelCap = preset.hardVoxelCap,
+        depthStepPixels = preset.depthStepPixels,
+        minConfidence = preset.minConfidence,
+        incidenceEnabled = preset.incidenceEnabled,
+        minIncidenceCos = preset.minIncidenceCos,
+        edgePolicy = preset.edgePolicy,
+        edgeWeight = preset.edgeWeight,
+        edgeThresholdRelative = preset.edgeThresholdRelative,
+        edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
+        missingConfidenceWeight = preset.missingConfidenceWeight,
+        rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
+        integrationMode = preset.integrationMode,
     )
     // The values ACTUALLY applied — logged verbatim, not what was requested.
     Log.i("StructuraCapture",
@@ -494,6 +509,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
         },
         edgeWeight = (call.argument<Any>("edgeWeight") as? Number)?.toFloat(),
         depthStepPixels = (call.argument<Any>("depthStep") as? Number)?.toInt(),
+        edgeThresholdRelative = (call.argument<Any>("edgeThresholdRelative") as? Number)?.toFloat(),
+        edgeThresholdMinMeters = (call.argument<Any>("edgeThresholdMinMeters") as? Number)?.toFloat(),
+        missingConfidenceWeight = (call.argument<Any>("missingConfidenceWeight") as? Number)?.toFloat(),
+        rejectStalePoseDepthPairs = (call.argument<Any>("rejectStalePoseDepthPairs") as? Boolean),
     )
     Thread {
       val reply: Map<String, Any> = try {
@@ -936,6 +955,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "acquired" to c.acquired.get(),
             "fresh" to c.fresh.get(),
             "staleSkipped" to c.staleSkipped.get(),
+            "stalePairSkipped" to c.stalePairSkipped.get(),
             "submitted" to c.submitted.get(),
             "integrated" to c.integrated.get(),
             "droppedQueueFull" to c.droppedQueueFull.get(),
@@ -947,6 +967,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "recordMs" to c.recordMsAvg.get() / 100.0,
             "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
             "voxels" to vertexCount,
+            // Hard-voxel-cap visibility: fill level 0..1 and whether the cap
+            // refused a NEW voxel. Read from the worker-published volatiles.
+            "voxelFill" to fusion.lastVoxelFill,
+            "voxelCapReached" to fusion.lastVoxelCapReached,
             // Spatial coverage — which directions around the scan have been
             // observed (scores RELATIVE to the scan itself, not % of the room)
             // plus where the camera points, so the HUD can draw gaps relative

@@ -72,6 +72,7 @@ void main() {
     List<ScanPlaneInfo> planes = const [],
     ScanGeo? geo,
     String id = 'scan-1',
+    ScanPreset? preset,
   }) =>
       Scan(
         id: id,
@@ -80,6 +81,7 @@ void main() {
         mesh: mesh ?? unitCube(),
         planes: planes,
         geo: geo,
+        preset: preset,
         diagnosticsJson:
             diagnostics == null ? null : jsonEncode(diagnostics),
       );
@@ -233,6 +235,10 @@ void main() {
         'sessionStats': [1, 2, 3],
         'depthStats': null,
         'cameraConfig': {'cpuWidth': 'wide', 'cameraId': true},
+        'voxelCapReached': 'yes',
+        'voxels': 'many',
+        'settings': 'none',
+        'preset-ish': {'mode': 7},
       });
       expect(report.frames, isNull);
       expect(report.session, isNull);
@@ -240,6 +246,9 @@ void main() {
       expect(report.camera, isNotNull);
       expect(report.camera?.cpuWidth, isNull);
       expect(report.camera?.summary, isNull);
+      expect(report.voxelCapReached, isNull);
+      expect(report.voxelFill, isNull);
+      expect(report.preset, isNull);
     });
 
     test('empty map: nothing measured, technology unknown', () {
@@ -431,6 +440,151 @@ void main() {
     });
   });
 
+  group('preset label', () {
+    test('a scan with a preset reports "Captured as …"', () {
+      expect(
+        CaptureReport.fromScan(makeScan(preset: ScanPreset.room))
+            .presetCaption,
+        'Captured as Room',
+      );
+      expect(
+        CaptureReport.fromScan(makeScan(preset: ScanPreset.object))
+            .presetCaption,
+        'Captured as Object',
+      );
+      expect(
+        CaptureReport.fromScan(makeScan(preset: ScanPreset.outdoor))
+            .presetCaption,
+        'Captured as Outdoor',
+      );
+    });
+
+    test('no preset anywhere: null, shown as "—" — never invented', () {
+      final report = CaptureReport.fromScan(makeScan());
+      expect(report.preset, isNull);
+      expect(report.presetCaption, isNull);
+    });
+
+    test('old scans derive the preset from diagnostics settings.mode', () {
+      final derived = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: {
+            'settings': {'mode': 'object', 'voxelCap': 900000},
+          },
+        ),
+      );
+      expect(derived.preset, ScanPreset.object);
+      expect(derived.presetCaption, 'Captured as Object');
+
+      // The scan's own preset wins over the diagnostics.
+      final explicit = CaptureReport.fromScan(
+        makeScan(
+          preset: ScanPreset.room,
+          diagnostics: {
+            'settings': {'mode': 'outdoor'},
+          },
+        ),
+      );
+      expect(explicit.preset, ScanPreset.room);
+
+      // Unknown mode names degrade to null instead of throwing.
+      final odd = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: {
+            'settings': {'mode': 'underwater'},
+          },
+        ),
+      );
+      expect(odd.preset, isNull);
+    });
+  });
+
+  group('voxel-grid cap', () {
+    test('cap recommendation fires exactly when voxelCapReached', () {
+      final hit = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: {
+            'voxelCapReached': true,
+            'voxels': 900000,
+            'settings': {'voxelCap': 900000},
+          },
+        ),
+      );
+      expect(
+        hit.recommendations,
+        contains(CaptureReport.voxelCapRecommendation),
+      );
+      expect(hit.voxelCapReached, isTrue);
+      expect(hit.voxelFill, 1.0);
+
+      final notHit = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: {
+            'voxelCapReached': false,
+            'voxels': 100,
+            'settings': {'voxelCap': 900000},
+          },
+        ),
+      );
+      expect(
+        notHit.recommendations,
+        isNot(contains(CaptureReport.voxelCapRecommendation)),
+      );
+
+      // Key absent (old files / iOS): no recommendation, no crash.
+      final absent = CaptureReport.fromScan(makeScan());
+      expect(absent.voxelCapReached, isNull);
+      expect(
+        absent.recommendations,
+        isNot(contains(CaptureReport.voxelCapRecommendation)),
+      );
+    });
+
+    test('voxelFill is measured from voxels ÷ settings.voxelCap', () {
+      CaptureReport reportWith(Map<String, dynamic> diag) =>
+          CaptureReport.fromScan(makeScan(diagnostics: diag));
+
+      expect(
+        reportWith({
+          'voxels': 720000,
+          'settings': {'voxelCap': 900000},
+        }).voxelFill,
+        closeTo(0.8, 1e-9),
+      );
+      expect(
+        reportWith({
+          'voxels': 720000,
+          'settings': {'voxelCap': 900000},
+        }).voxelFillSummary,
+        '80%',
+      );
+      // Either side missing → not measured.
+      expect(reportWith({'voxels': 100}).voxelFill, isNull);
+      expect(
+        reportWith({
+          'settings': {'voxelCap': 100},
+        }).voxelFill,
+        isNull,
+      );
+      // Degenerate cap → not measured, never divides by zero or throws.
+      expect(
+        reportWith({
+          'voxels': 5,
+          'settings': {'voxelCap': 0},
+        }).voxelFill,
+        isNull,
+      );
+      // Over-cap counts clamp to 1 — the value is a 0..1 ratio.
+      expect(
+        reportWith({
+          'voxels': 10,
+          'settings': {'voxelCap': 5},
+        }).voxelFill,
+        1.0,
+      );
+    });
+  });
+
   group('formatting helpers', () {
     test('durations', () {
       expect(CaptureReport.formatClock(null), '—');
@@ -454,6 +608,14 @@ void main() {
       expect(CaptureReport.formatMeters(null), '—');
       expect(CaptureReport.formatMeters(2.5), '2.50 m');
       expect(CaptureReport.formatMeters(0.123), '0.12 m');
+    });
+
+    test('0..1 ratios as whole percentages', () {
+      expect(CaptureReport.formatRatio01(null), '—');
+      expect(CaptureReport.formatRatio01(0), '0%');
+      expect(CaptureReport.formatRatio01(0.8), '80%');
+      expect(CaptureReport.formatRatio01(0.806), '81%');
+      expect(CaptureReport.formatRatio01(1), '100%');
     });
   });
 }

@@ -131,9 +131,14 @@ class TsdfConvergenceTest {
             abs(after - before) < 1e-9f,
         )
         // …and the field is stable between late counts.
+        // (Tolerance 1e-5: since the missing-confidence discount (review A)
+        // this packet — which carries no confidence image — weighs half per
+        // observation, so the capped EMA rate α halves to 0.02 and the
+        // bounded tail needs more observations to settle. The movement stays
+        // bounded and → 0, which is the pinned property.)
         assertTrue(
             "|sdf(500) − sdf(100)| = ${abs(sdfAt[500]!! - sdfAt[100]!!)} must be negligible",
-            abs(sdfAt[500]!! - sdfAt[100]!!) < 1e-6f,
+            abs(sdfAt[500]!! - sdfAt[100]!!) < 1e-5f,
         )
         assertTrue(
             "|sdf(100) − sdf(26)| = ${abs(sdfAt[100]!! - sdfAt[26]!!)} must be tiny " +

@@ -137,6 +137,7 @@ class ScanStore {
           'z': bbox[2],
         },
       if (scan.geo != null) 'geo': scan.geo!.toJson(),
+      if (scan.preset != null) 'preset': scan.preset!.name,
       'planes': scan.planes.map((p) => p.toJson()).toList(),
       if (scan.loop != null) 'loop': scan.loop!.toJson(),
       if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
@@ -225,6 +226,7 @@ class ScanStore {
         orElse: () => CaptureQuality.unknown,
       ),
       gravityAligned: j['gravityAligned'] as bool? ?? false,
+      preset: _presetFromMeta(j),
       geo: j['geo'] == null
           ? null
           : ScanGeo.fromJson(j['geo'] as Map<String, dynamic>),
@@ -367,6 +369,15 @@ class ScanStore {
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────
+
+  /// The persisted capture preset: the explicit `preset` key when it names a
+  /// known value; otherwise derived from the stored diagnostics'
+  /// `settings.mode` so scans saved BEFORE presets existed benefit too.
+  /// Unknown/missing names yield null — loading never throws on them.
+  static ScanPreset? _presetFromMeta(Map<String, dynamic> j) {
+    final direct = ScanPreset.tryFromName(j['preset'] as String?);
+    return direct ?? ScanPreset.fromDiagnostics(j['diagnostics']);
+  }
 
   /// Vector3 extents → [x, y, z] list for the metadata JSON.
   static List<double> _extents(vm.Vector3 d) => [d.x, d.y, d.z];

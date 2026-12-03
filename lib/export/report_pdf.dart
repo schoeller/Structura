@@ -204,6 +204,7 @@ List<pw.Widget> _reportWidgets(
 
   section('Capture', [
     ('Technology', r.technologyLabel),
+    ('Preset', r.presetCaption ?? CaptureReport.unavailable),
     ('Camera', r.camera?.summary ?? CaptureReport.unavailable),
     ('Keyframes', CaptureReport.formatCount(r.keyframeCount)),
   ]);
@@ -231,6 +232,7 @@ List<pw.Widget> _reportWidgets(
     ('Points', CaptureReport.formatCount(r.pointCount)),
     ('Triangles', CaptureReport.formatCount(r.triangleCount)),
     ('Structural planes', CaptureReport.formatCount(r.planeCount)),
+    ('Voxel grid fill', CaptureReport.formatRatio01(r.voxelFill)),
   ]);
 
   section('Depth', [

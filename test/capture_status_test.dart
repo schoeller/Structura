@@ -271,6 +271,21 @@ void main() {
       expect(e.state, isNull);
       expect(e.status, isNull);
     });
+
+    test('voxel-grid keys parse when present and stay null when absent', () {
+      final full = CaptureEvent.fromMap({
+        'coverage': 0.5,
+        'voxelFill': 0.83,
+        'voxelCapReached': true,
+      });
+      expect(full.voxelFill, closeTo(0.83, 1e-9));
+      expect(full.voxelCapReached, isTrue);
+
+      // Absent keys (iOS / older builds) → null: the HUD stays quiet.
+      final bare = CaptureEvent.fromMap({'coverage': 0.5});
+      expect(bare.voxelFill, isNull);
+      expect(bare.voxelCapReached, isNull);
+    });
   });
 
   group('captureGuidance', () {

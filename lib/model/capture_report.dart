@@ -15,6 +15,7 @@ class CaptureReport {
   const CaptureReport({
     required this.quality,
     this.simulated = false,
+    this.preset,
     this.camera,
     this.session,
     this.frames,
@@ -26,6 +27,8 @@ class CaptureReport {
     this.dimensionsMeters,
     this.approximateDimensions = true,
     this.geoAccuracyMeters,
+    this.voxelFill,
+    this.voxelCapReached,
     this.recommendations = const <String>[],
   });
 
@@ -36,6 +39,11 @@ class CaptureReport {
   /// (`SyntheticScan` ids are prefixed `sim-`). The [Scan] model itself
   /// carries `lidar` for these — the id prefix is the only durable marker.
   final bool simulated;
+
+  /// The capture preset the scan was made with (Room / Object / Outdoor),
+  /// when known — from the [Scan] itself, or derived from the diagnostics'
+  /// `settings.mode` for older scans. Null when neither is available.
+  final ScanPreset? preset;
 
   /// The camera config the native side actually applied, when reported.
   final CaptureCameraInfo? camera;
@@ -76,6 +84,16 @@ class CaptureReport {
   /// "fix unavailable" — the UI labels both "No geotag".
   final double? geoAccuracyMeters;
 
+  /// Native voxel-grid occupancy against the capture's hard cap (0..1),
+  /// computed from the diagnostics' `voxels` and `settings.voxelCap` when
+  /// BOTH are present. Null when either is missing (old files, iOS) — never
+  /// guessed.
+  final double? voxelFill;
+
+  /// True when the diagnostics report the fused grid reached its hard cap:
+  /// new geometry stopped being added. Null when the build didn't report it.
+  final bool? voxelCapReached;
+
   /// Actionable advice derived from the measured facts — never invented
   /// scores. Exactly one of: at least one triggered recommendation, or the
   /// single all-clear line [allClearMessage].
@@ -84,6 +102,13 @@ class CaptureReport {
   /// The one line shown when no measured trigger fired.
   static const String allClearMessage =
       'No issues detected in the capture session.';
+
+  /// The recommendation printed when the diagnostics report the fused grid
+  /// hit its hard voxel cap: geometry after that point was silently dropped
+  /// by the native grid, so the review must say what that means.
+  static const String voxelCapRecommendation =
+      'The scan reached the grid limit — some later surfaces may be missing. '
+      'Scan a smaller area next time.';
 
   /// The honest technology line for this scan's quality.
   String get technologyLabel => simulated
@@ -94,6 +119,16 @@ class CaptureReport {
             'Depth from motion — approximate geometry',
           CaptureQuality.unknown => 'Unknown',
         };
+
+  /// "Captured as Room / Object / Outdoor" — the preset label the Report tab
+  /// and the PDF both print. Null when the preset is unknown (old scans
+  /// without diagnostics to derive it from); the UI shows "—" instead.
+  String? get presetCaption => preset?.capturedAsLabel;
+
+  /// The measured voxel-grid fill as a percentage ("82%"), or null when the
+  /// diagnostics carried no voxel count + cap pair.
+  String? get voxelFillSummary =>
+      voxelFill == null ? null : formatRatio01(voxelFill);
 
   /// "GPS · ±N m" for a geotagged scan, "No geotag" otherwise.
   String get geoSummary => geoAccuracyMeters == null
@@ -125,6 +160,7 @@ class CaptureReport {
     return CaptureReport(
       quality: scan.quality,
       simulated: scan.id.startsWith('sim-'),
+      preset: scan.preset ?? base.preset,
       camera: base.camera,
       session: base.session,
       frames: base.frames,
@@ -138,10 +174,13 @@ class CaptureReport {
           : (cloud != null && !cloud.isEmpty ? cloud.dimensions() : null),
       approximateDimensions: scan.quality != CaptureQuality.lidar,
       geoAccuracyMeters: scan.geo?.horizontalAccuracy,
+      voxelFill: base.voxelFill,
+      voxelCapReached: base.voxelCapReached,
       recommendations: recommendationsFor(
         session: base.session,
         frames: base.frames,
         meshPresent: !m.isEmpty,
+        voxelCapReached: base.voxelCapReached ?? false,
       ),
     );
   }
@@ -151,10 +190,13 @@ class CaptureReport {
   /// values become null instead of throwing.
   factory CaptureReport.fromJson(Map<String, dynamic> j) => CaptureReport(
         quality: CaptureQuality.unknown,
+        preset: ScanPreset.fromDiagnostics(j),
         camera: CaptureCameraInfo.fromJson(_map(j['cameraConfig'])),
         session: CaptureSessionStats.fromJson(_map(j['sessionStats'])),
         frames: CaptureFrameCounters.fromJson(_map(j['counters'])),
         depth: CaptureDepthStats.fromJson(_map(j['depthStats'])),
+        voxelFill: _voxelFillFrom(j),
+        voxelCapReached: _bool(j['voxelCapReached']),
       );
 
   static Map<String, dynamic>? _map(Object? v) =>
@@ -163,6 +205,19 @@ class CaptureReport {
   static int? _int(Object? v) => v is num ? v.toInt() : null;
 
   static double? _double(Object? v) => v is num ? v.toDouble() : null;
+
+  static bool? _bool(Object? v) => v is bool ? v : null;
+
+  /// Voxel-grid fill (0..1) from the diagnostics' `voxels` count and
+  /// `settings.voxelCap`, when both are present and the cap is positive.
+  /// Anything missing or mistyped → null; never throws.
+  static double? _voxelFillFrom(Map<String, dynamic> j) {
+    final voxels = _int(j['voxels']);
+    final cap = _map(j['settings'])?['voxelCap'];
+    final capValue = _int(cap);
+    if (voxels == null || capValue == null || capValue <= 0) return null;
+    return (voxels / capValue).clamp(0.0, 1.0);
+  }
 
   // ── recommendations ───────────────────────────────────────────────────────
 
@@ -173,8 +228,13 @@ class CaptureReport {
     required CaptureSessionStats? session,
     required CaptureFrameCounters? frames,
     required bool meshPresent,
+    bool voxelCapReached = false,
   }) {
     final out = <String>[];
+
+    if (voxelCapReached) {
+      out.add(voxelCapRecommendation);
+    }
 
     final lost = session?.trackingLostTransitions ?? 0;
     if (lost > 0) {
@@ -267,6 +327,10 @@ class CaptureReport {
       : '${d.x.toStringAsFixed(2)} × '
           '${d.y.toStringAsFixed(2)} × '
           '${d.z.toStringAsFixed(2)} m';
+
+  /// A 0..1 ratio → whole percent ("82%"); null → "—".
+  static String formatRatio01(double? ratio) =>
+      ratio == null ? unavailable : '${(ratio * 100).round()}%';
 }
 
 /// The camera configuration the native side reported applying at start.
