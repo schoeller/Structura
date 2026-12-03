@@ -34,11 +34,19 @@ void main() {
   /// A small in-memory scan: unit-cube mesh, one plane, a geotag, and a
   /// diagnostics payload with session stats + counters (no depthStats, no
   /// cameraConfig — those must render as "—").
-  Scan makeScan() => Scan(
+  Scan makeScan({
+    bool gravityAligned = false,
+    List<ScanPlaneInfo>? planes,
+    ScanLoopInfo? loop,
+    String? diagnosticsJson,
+  }) =>
+      Scan(
         id: 'review-test-1',
         createdAt: DateTime(2026, 1, 1, 12, 30),
         quality: CaptureQuality.depthFromMotion,
         name: 'Review test scan',
+        gravityAligned: gravityAligned,
+        loop: loop,
         mesh: MeshData(
           positions: Float32List.fromList(const [
             0,
@@ -81,20 +89,21 @@ void main() {
             7,
           ]),
         ),
-        planes: [
-          const ScanPlaneInfo(
-            type: 'VERTICAL',
-            cx: 0,
-            cy: 1,
-            cz: 0,
-            nx: 0,
-            ny: 0,
-            nz: 1,
-            extentX: 4,
-            extentZ: 2.5,
-            polygonVertices: 4,
-          ),
-        ],
+        planes: planes ??
+            [
+              const ScanPlaneInfo(
+                type: 'VERTICAL',
+                cx: 0,
+                cy: 1,
+                cz: 0,
+                nx: 0,
+                ny: 0,
+                nz: 1,
+                extentX: 4,
+                extentZ: 2.5,
+                polygonVertices: 4,
+              ),
+            ],
         geo: ScanGeo(
           latitude: 48.2,
           longitude: 16.3,
@@ -104,7 +113,8 @@ void main() {
           worldYawOffsetDegrees: 90,
           capturedAt: DateTime(2026, 1, 1, 12, 30),
         ),
-        diagnosticsJson: '''
+        diagnosticsJson: diagnosticsJson ??
+            '''
 {
   "sessionStats": {"durationMs": 65000, "trackingMs": 10000,
     "trackingLostTransitions": 0, "depthMs": 2000, "freshDepthFrames": 123},
@@ -245,6 +255,11 @@ void main() {
     expect(find.text('GPS · ±3.0 m'), findsOneWidget);
     expect(find.text('1.00 × 1.00 × 1.00 m'), findsOneWidget);
     expect(
+      find.text('Bounding box (all points)'),
+      findsOneWidget,
+      reason: 'the bounding box is labelled as the all-points extent',
+    );
+    expect(
       find.text('approximate — measured from depth-from-motion capture'),
       findsOneWidget,
     );
@@ -254,9 +269,94 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('dropped 15 frames'), findsOneWidget);
+    // The Accuracy section, from the same measured values the PDF prints.
+    expect(find.text('Accuracy'), findsOneWidget);
+    expect(find.textContaining('mm RMS'), findsOneWidget);
+    expect(find.text('Loop check'), findsOneWidget);
+    expect(
+      find.text('No loop check performed (scan did not return to its start).'),
+      findsOneWidget,
+    );
+    expect(find.text('Scale'), findsOneWidget);
+    // The scale line shows twice: the Accuracy row AND the scale-check
+    // recommendation (both print the same honest status).
+    expect(
+      find.text(
+        'Scale not checked — measure a known length in the viewer to verify.',
+      ),
+      findsNWidgets(2),
+    );
+    expect(find.text('Depth usable (share of tracked time)'), findsOneWidget);
+    expect(find.text('20%'), findsOneWidget); // 2000 ms of 10000 ms
+    // The Keyframes row is gone for good (it could never be filled).
+    expect(find.text('Keyframes'), findsNothing);
+    // This scan HAS counters, so the Android-only footnote does not apply.
+    expect(
+      find.text('Some pipeline counters are only recorded on Android.'),
+      findsNothing,
+    );
 
     // Never-measured values are "—", not invented zeros.
     expect(find.text('—'), findsWidgets);
+  });
+
+  testWidgets(
+      'Accuracy section: floor tilt, wall-to-wall spans, loop closure and '
+      'the Android counters footnote', (tester) async {
+    // A gravity-aligned scan with a tilted floor, two opposing walls, a
+    // closed loop — and diagnostics WITHOUT counters (iOS-style).
+    final scan = makeScan(
+      gravityAligned: true,
+      loop: const ScanLoopInfo(
+        closed: true,
+        driftMeters: 0.12,
+        pathMeters: 18.4,
+      ),
+      planes: const [
+        ScanPlaneInfo(
+          type: 'HORIZONTAL_UPWARD',
+          cx: 0.5, cy: 0, cz: 0.5,
+          nx: 0.0349, ny: 0.9994, nz: 0, // ≈ 2° off level
+          extentX: 4, extentZ: 4, polygonVertices: 0,
+        ),
+        ScanPlaneInfo(
+          type: 'VERTICAL',
+          cx: -0.5, cy: 0.5, cz: 0.5,
+          nx: 1, ny: 0, nz: 0,
+          extentX: 4, extentZ: 4, polygonVertices: 0,
+        ),
+        ScanPlaneInfo(
+          type: 'VERTICAL',
+          cx: 1.5, cy: 0.5, cz: 0.5,
+          nx: -1, ny: 0, nz: 0,
+          extentX: 4, extentZ: 4, polygonVertices: 0,
+        ),
+      ],
+      diagnosticsJson: '{"sessionStats": {"durationMs": 65000, '
+          '"trackingMs": 10000, "depthMs": 2000}}',
+    );
+    await pumpHost(tester, theme: lightTheme, scan: scan);
+    await openReportTab(tester);
+
+    // Floor tilt is measured and printed with the degree value.
+    expect(find.text('Floor tilt'), findsOneWidget);
+    expect(find.text('2.0°'), findsOneWidget);
+    // Two opposing walls: one span row (planes at x=-0.5 and x=+1.5).
+    expect(find.text('Wall to wall'), findsOneWidget);
+    expect(find.text('2.00 m ± 0 mm'), findsOneWidget);
+    // Closed loop: the seam offset in context of the walk.
+    expect(find.text('Loop check'), findsOneWidget);
+    expect(
+      find.text('Returned to start: ends were 12 cm apart after 18.4 m '
+          'walked.'),
+      findsOneWidget,
+    );
+    // No counters in the diagnostics → the platform footnote explains why.
+    expect(
+      find.text('Some pipeline counters are only recorded on Android.'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('dark theme: same tab labels and measured Report content',

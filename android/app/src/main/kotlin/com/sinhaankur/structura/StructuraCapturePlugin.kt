@@ -39,6 +39,41 @@ object CaptureState {
 }
 
 /**
+ * The pure decision behind the opt-in Dart `flatWalls` start argument: apply
+ * the experimental flatter-walls integration to a mode's [CaptureSettings].
+ * Room + true → VOXEL_CENTER (straighter walls, slower per frame — a measured
+ * ablation, never a default); every other combination keeps the preset's
+ * integration mode (RAY_BAND today), so the flag is a Room experiment and can
+ * never silently change an Object/Outdoor capture. `null` (argument absent —
+ * older Dart callers) behaves exactly like false. Pure and JVM-tested; the
+ * plugin's `start` calls this on the settings it just built.
+ */
+object FlatWallsSettings {
+  fun apply(mode: String, flatWalls: Boolean?, settings: CaptureSettings): CaptureSettings {
+    if (flatWalls != true || mode != "room") return settings
+    return CaptureSettings(
+        modeLabel = settings.modeLabel,
+        voxelSizeMeters = settings.voxelSizeMeters,
+        minDepthMeters = settings.minDepthMeters,
+        maxDepthMeters = settings.maxDepthMeters,
+        maxWeight = settings.maxWeight,
+        hardVoxelCap = settings.hardVoxelCap,
+        depthStepPixels = settings.depthStepPixels,
+        minConfidence = settings.minConfidence,
+        incidenceEnabled = settings.incidenceEnabled,
+        minIncidenceCos = settings.minIncidenceCos,
+        edgePolicy = settings.edgePolicy,
+        edgeWeight = settings.edgeWeight,
+        edgeThresholdRelative = settings.edgeThresholdRelative,
+        edgeThresholdMinMeters = settings.edgeThresholdMinMeters,
+        missingConfidenceWeight = settings.missingConfidenceWeight,
+        rejectStalePoseDepthPairs = settings.rejectStalePoseDepthPairs,
+        integrationMode = IntegrationMode.VOXEL_CENTER,
+    )
+  }
+}
+
+/**
  * Android capture bridge — ARCore Depth API.
  *
  * Implements the `structura/capture` MethodChannel + `structura/capture/events`
@@ -125,7 +160,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
             (call.argument<Any>("minDepth") as? Number)?.toFloat(),
             (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
             (call.argument<Any>("record") as? Boolean) ?: false,
-            call.argument<String>("recordDir"))
+            call.argument<String>("recordDir"),
+            call.argument<Boolean>("flatWalls"))
         result.success(null)
       }
       "pause" -> {
@@ -167,7 +203,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * Room/Object selection is EXPLICIT before capture starts, and the native
    * values actually applied are logged here (Logcat) and echoed to the HUD
    * (`startInfo` on the events stream). Explicit per-field overrides win;
-   * anything absent falls back to the mode preset.
+   * anything absent falls back to the mode preset. [flatWalls] is the opt-in
+   * experimental flatter-walls request — honoured for Room alone
+   * ([FlatWallsSettings]); a true flag on another mode is logged and ignored.
    */
   private fun start(
     mode: String,
@@ -176,6 +214,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     maxDepth: Float?,
     record: Boolean,
     recordDir: String?,
+    flatWalls: Boolean? = null,
   ) {
     // A fresh start SUPERSEDES any live capture first — a still-open
     // checkpoint session, an in-flight finish/checkpoint and an open
@@ -189,25 +228,34 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // verbatim — when a preset changes more than voxel/depth, live capture
     // must apply exactly what the preset says.
     val preset = CaptureSettings.forMode(mode)
-    val settings = CaptureSettings(
-        modeLabel = preset.modeLabel,
-        voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
-        minDepthMeters = minDepth ?: preset.minDepthMeters,
-        maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
-        maxWeight = preset.maxWeight,
-        hardVoxelCap = preset.hardVoxelCap,
-        depthStepPixels = preset.depthStepPixels,
-        minConfidence = preset.minConfidence,
-        incidenceEnabled = preset.incidenceEnabled,
-        minIncidenceCos = preset.minIncidenceCos,
-        edgePolicy = preset.edgePolicy,
-        edgeWeight = preset.edgeWeight,
-        edgeThresholdRelative = preset.edgeThresholdRelative,
-        edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
-        missingConfidenceWeight = preset.missingConfidenceWeight,
-        rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
-        integrationMode = preset.integrationMode,
-    )
+    val settings = FlatWallsSettings.apply(
+        mode, flatWalls,
+        CaptureSettings(
+            modeLabel = preset.modeLabel,
+            voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
+            minDepthMeters = minDepth ?: preset.minDepthMeters,
+            maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
+            maxWeight = preset.maxWeight,
+            hardVoxelCap = preset.hardVoxelCap,
+            depthStepPixels = preset.depthStepPixels,
+            minConfidence = preset.minConfidence,
+            incidenceEnabled = preset.incidenceEnabled,
+            minIncidenceCos = preset.minIncidenceCos,
+            edgePolicy = preset.edgePolicy,
+            edgeWeight = preset.edgeWeight,
+            edgeThresholdRelative = preset.edgeThresholdRelative,
+            edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
+            missingConfidenceWeight = preset.missingConfidenceWeight,
+            rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
+            integrationMode = preset.integrationMode,
+        ))
+    // The flag is a Room experiment: requested elsewhere it is ignored,
+    // out loud — the HUD can never disagree with what was applied.
+    if (flatWalls == true && mode != "room") {
+      Log.i("StructuraCapture",
+          "flatWalls ignored for mode '$mode' — the experimental flatter-walls " +
+              "integration is honoured for Room only; keeping ${settings.integrationMode}.")
+    }
     // The values ACTUALLY applied — logged verbatim, not what was requested.
     Log.i("StructuraCapture",
         "start applied: ${settings.toJson()} record=$record dir=$recordDir")
@@ -224,6 +272,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
                   "maxDepth" to settings.maxDepthMeters.toDouble(),
                   "record" to record,
                   "recordDir" to (recordDir ?: ""),
+                  "integrationMode" to settings.integrationMode.name,
                   "settingsJson" to settings.toJson(),
               ),
           ))

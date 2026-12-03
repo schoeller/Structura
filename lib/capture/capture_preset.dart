@@ -16,7 +16,11 @@ String captureModeLabel(CaptureMode mode) => switch (mode) {
 /// reaches the native `start` call instead of an implicit default. Plain
 /// immutable data: no capture logic lives here.
 class CapturePreset {
-  const CapturePreset({required this.mode, this.record = false});
+  const CapturePreset({
+    required this.mode,
+    this.record = false,
+    this.flatWalls = false,
+  });
 
   /// Room (wide depth range, coarser voxels), Object (close range, finer) or
   /// Outdoor (large outdoor structures, coarsest voxels, approximate at
@@ -26,16 +30,26 @@ class CapturePreset {
   /// Opt-in deterministic frame recording (STR1) for replay/diagnostics.
   final bool record;
 
+  /// Opt-in experimental flatter-walls integration (Room scans on Android
+  /// only): the native engine integrates with the VOXEL_CENTER strategy
+  /// instead of the default RAY_BAND — straighter walls, slower per frame.
+  /// Default OFF, so default captures are unchanged.
+  final bool flatWalls;
+
   /// Honest, capability-free label for the preset itself.
   String get label => captureModeLabel(mode);
 
   @override
   bool operator ==(Object other) =>
-      other is CapturePreset && other.mode == mode && other.record == record;
+      other is CapturePreset &&
+      other.mode == mode &&
+      other.record == record &&
+      other.flatWalls == flatWalls;
 
   @override
-  int get hashCode => Object.hash(mode, record);
+  int get hashCode => Object.hash(mode, record, flatWalls);
 
   @override
-  String toString() => 'CapturePreset($label, record: $record)';
+  String toString() => 'CapturePreset($label, record: $record)'
+      '${flatWalls ? ', flatWalls: true' : ''}';
 }

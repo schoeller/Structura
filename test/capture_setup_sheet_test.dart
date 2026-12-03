@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:structura/capture/capture_channel.dart';
@@ -68,6 +70,11 @@ void main() {
       querySupport: () async => support(CaptureQuality.depthFromMotion),
     );
 
+    // The Android-only flatter-walls switch (visible under the default test
+    // platform) pushes Start Scan below the default 800×600 fold — the same
+    // scroll discipline the large-text layout tests use.
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Start Scan'));
     await tester.pumpAndSettle();
 
@@ -104,6 +111,8 @@ void main() {
 
     await tester.tap(find.text('Record frames'));
     await tester.pump();
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Start Scan'));
     await tester.pumpAndSettle();
 
@@ -368,9 +377,162 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(host.result, const CapturePreset(mode: CaptureMode.outdoor));
   });
+
+  // ── experimental flatter-walls switch: Room + Android only ────────────────
+
+  testWidgets(
+      'the flatter-walls switch exists only for Room on Android, and leaves '
+      'with the mode', (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      // Room is the default: the switch is there, with its honest caveat.
+      expect(find.text(captureFlatWallsTitle), findsOneWidget);
+      expect(find.text(captureFlatWallsSubtitle), findsOneWidget);
+
+      // Object: gone.
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureFlatWallsTitle), findsNothing);
+
+      // Outdoor: still gone.
+      await tester.tap(find.text('Outdoor'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureFlatWallsTitle), findsNothing);
+
+      // Back to Room: it returns (fresh — see the reset test below).
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureFlatWallsTitle), findsOneWidget);
+    });
+  });
+
+  testWidgets('the flatter-walls switch does not exist on iOS', (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.lidar),
+      );
+
+      expect(find.text(captureFlatWallsTitle), findsNothing);
+      expect(find.text(captureFlatWallsSubtitle), findsNothing);
+    });
+  });
+
+  testWidgets('toggling the flatter-walls switch flips preset.flatWalls',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      final flatTile = find.ancestor(
+        of: find.text(captureFlatWallsTitle),
+        matching: find.byType(SwitchListTile),
+      );
+      expect(tester.widget<SwitchListTile>(flatTile).value, isFalse);
+
+      await tester.tap(find.text(captureFlatWallsTitle));
+      await tester.pump();
+      expect(tester.widget<SwitchListTile>(flatTile).value, isTrue);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(
+        host.result,
+        const CapturePreset(
+          mode: CaptureMode.room,
+          flatWalls: true,
+        ),
+      );
+      expect(host.result?.flatWalls, isTrue);
+    });
+  });
+
+  testWidgets('switching to Object resets an opted-in flatter-walls flag',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      // Opt in while Room is selected…
+      await tester.tap(find.text(captureFlatWallsTitle));
+      await tester.pump();
+
+      // …leave Room and come back: the opt-in is gone, not silently carried.
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+
+      final flatTile = find.ancestor(
+        of: find.text(captureFlatWallsTitle),
+        matching: find.byType(SwitchListTile),
+      );
+      expect(tester.widget<SwitchListTile>(flatTile).value, isFalse);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(host.result?.flatWalls, isFalse);
+    });
+  });
+
+  testWidgets(
+      'the sheet with the flatter-walls switch visible lays out at '
+      '360 dp / 1.6× text scale', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+        textScale: 1.6,
+      );
+
+      expect(find.text(captureFlatWallsTitle), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(host.result, const CapturePreset(mode: CaptureMode.room));
+    });
+  });
 }
 
 /// Holds the sheet's popped result across pumps.
 class _SheetHost {
   CapturePreset? result;
+}
+
+/// Runs [body] with the debug target platform pinned to [platform], ALWAYS
+/// restoring the override before the body ends: the test binding checks its
+/// "foundation debug variable changed by the test" invariant when the test
+/// body returns — before `addTearDown` teardowns run — so the reset has to
+/// happen here.
+Future<void> withTargetPlatform(
+  TargetPlatform platform,
+  Future<void> Function() body,
+) async {
+  debugDefaultTargetPlatformOverride = platform;
+  try {
+    await body();
+  } finally {
+    debugDefaultTargetPlatformOverride = null;
+  }
 }
