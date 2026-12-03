@@ -20,6 +20,7 @@ class CapturePreset {
     required this.mode,
     this.record = false,
     this.flatWalls = false,
+    this.liveVectorize = false,
   });
 
   /// Room (wide depth range, coarser voxels), Object (close range, finer) or
@@ -36,6 +37,13 @@ class CapturePreset {
   /// Default OFF, so default captures are unchanged.
   final bool flatWalls;
 
+  /// Opt-in experimental live object fitting (Room scans on Android only,
+  /// Phase 2): the native side streams decimated point snapshots ~1 Hz and
+  /// the Dart side refits plane objects live, so the HUD can judge whether
+  /// more scanning is needed. iOS has no live point stream yet — deferred
+  /// (DECISIONS.md D5). Default OFF, so default captures are unchanged.
+  final bool liveVectorize;
+
   /// Honest, capability-free label for the preset itself.
   String get label => captureModeLabel(mode);
 
@@ -44,12 +52,14 @@ class CapturePreset {
       other is CapturePreset &&
       other.mode == mode &&
       other.record == record &&
-      other.flatWalls == flatWalls;
+      other.flatWalls == flatWalls &&
+      other.liveVectorize == liveVectorize;
 
   @override
-  int get hashCode => Object.hash(mode, record, flatWalls);
+  int get hashCode => Object.hash(mode, record, flatWalls, liveVectorize);
 
   @override
   String toString() => 'CapturePreset($label, record: $record)'
-      '${flatWalls ? ', flatWalls: true' : ''}';
+      '${flatWalls ? ', flatWalls: true' : ''}'
+      '${liveVectorize ? ', liveVectorize: true' : ''}';
 }

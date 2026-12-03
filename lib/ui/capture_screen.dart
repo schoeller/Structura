@@ -18,6 +18,10 @@ import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
+import '../vectorize/coverage_verdict.dart';
+import '../vectorize/live_fit.dart';
+import '../vectorize/live_fit_isolate.dart';
+import '../vectorize/plane_objects.dart' show PrimitiveObject, VectorClass;
 import 'review_screen.dart';
 import 'theme.dart';
 
@@ -361,6 +365,26 @@ String formatCaptureElapsed(Duration elapsed) {
 /// `1.2k`).
 String _fmt(int n) => n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
 
+/// "N planes fitted live: G ground, W walls, U other" — the provisional
+/// objects summary for the Details panel (live fitting on only). G/W count
+/// ground and wall classes; everything else (unclassified planes, road
+/// tags) counts as other.
+String liveObjectsSummary(List<PrimitiveObject> objects) {
+  var ground = 0, walls = 0, other = 0;
+  for (final o in objects) {
+    switch (o.cls) {
+      case VectorClass.ground:
+        ground++;
+      case VectorClass.wall || VectorClass.sheetPile:
+        walls++;
+      case VectorClass.road || VectorClass.unclassifiedPlane:
+        other++;
+    }
+  }
+  return '${objects.length} planes fitted live: '
+      '$ground ground, $walls walls, $other other';
+}
+
 /// Live capture. Shows the native AR camera + depth-mesh overlay behind a
 /// fixed-dark HUD: a status chip (icon + text), the primary metric (vertices
 /// + elapsed), one guidance line, and Pause/Finish controls.
@@ -369,13 +393,27 @@ String _fmt(int n) => n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
 /// is the HUD over it plus the session controls. An optional [preset] (from
 /// the setup sheet) skips the inline Room/Object chooser and starts capture
 /// with it directly; without a preset the chooser is shown, as before.
+///
+/// With `preset.liveVectorize` (Room + Android only), live snapshots refit
+/// plane objects ~1 Hz and the coverage verdict's reason becomes the single
+/// guidance line — see lib/vectorize/live_fit.dart. [liveFitRunner] is the
+/// injectable worker (defaults to the background-isolate [runLiveFit]; tests
+/// pass a synchronous stand-in).
 class CaptureScreen extends StatefulWidget {
-  const CaptureScreen({super.key, this.preset});
+  const CaptureScreen({
+    super.key,
+    this.preset,
+    this.liveFitRunner = runLiveFit,
+  });
 
   /// Chosen BEFORE this screen opened (the setup sheet). Non-null: capture
   /// starts with it right after the camera permission. Null: the inline
   /// chooser runs first.
   final CapturePreset? preset;
+
+  /// The live-fit worker (Phase 2). Default: a background isolate via
+  /// `compute`; widget tests inject a synchronous runner.
+  final LiveFitRunner liveFitRunner;
 
   @override
   State<CaptureScreen> createState() => _CaptureScreenState();
@@ -427,6 +465,46 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// one-line grid warning via [voxelGridWarning].
   double? _voxelFill;
   bool _voxelCapReached = false;
+
+  // ── live object fitting (Phase 2; only when the preset opted in) ──────────
+
+  /// The opt-in experimental live object fitting, decided on the setup sheet
+  /// (Room + Android only). The inline chooser (no preset) never sets it —
+  /// default OFF there.
+  bool _liveVectorize = false;
+
+  /// Stale-snapshot gate: the native side repeats `liveSeq` on ordinary
+  /// progress events; only a GREATER sequence may re-fit.
+  final LiveSeqGate _liveSeqGate = LiveSeqGate();
+
+  /// The newest snapshot waiting for a fit. Never more than ONE is kept: if
+  /// a fit is in flight when the next snapshot arrives, it replaces this and
+  /// runs when the current fit lands (drop, don't queue).
+  LiveFitInput? _pendingLiveFit;
+
+  /// True while a live fit is in flight on the worker.
+  bool _liveFitBusy = false;
+
+  /// The latest fit's PROVISIONAL objects (immutable list). Discarded at
+  /// finish — the post-capture Phase 1 fit is authoritative.
+  List<PrimitiveObject> _liveObjects = const [];
+
+  /// The verdict computed from [_liveObjects] + the current coverage; null
+  /// until the first fit landed (the chip guidance leads before that).
+  CoverageVerdict? _liveVerdict;
+
+  /// True once a live fit has completed at least once this session — the
+  /// point where the verdict (and its guidance line) takes over from the
+  /// chip guidance.
+  bool _liveFitLanded = false;
+
+  /// The first elapsed second at which the verdict said "enough" — recorded
+  /// into the scan's process metrics so the report can state how long the
+  /// scan took. Null until (and forever if never) reached.
+  int? _liveEnoughSeconds;
+
+  /// The elapsed second at which the last live fit landed (Details panel).
+  int? _lastLiveFitSeconds;
 
   /// The directory this session's opt-in frame recording is written to
   /// (`<docs>/recordings/<ts>/`, chosen in [_startCapture]) — needed at
@@ -565,6 +643,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       _mode = preset.mode;
       _record = preset.record;
       _flatWalls = preset.flatWalls;
+      _liveVectorize = preset.liveVectorize;
       await _startCapture();
     } else {
       _dispatch(CaptureAction.choose);
@@ -592,6 +671,16 @@ class _CaptureScreenState extends State<CaptureScreen>
     _cameraYawDeg = 0;
     _voxelFill = null;
     _voxelCapReached = false;
+    // A retry is a FRESH scan generation: the live fit's objects, verdict
+    // and enough-moment belong to the dead session and must never leak.
+    _liveSeqGate.reset();
+    _pendingLiveFit = null;
+    _liveFitBusy = false;
+    _liveObjects = const [];
+    _liveVerdict = null;
+    _liveFitLanded = false;
+    _liveEnoughSeconds = null;
+    _lastLiveFitSeconds = null;
     _guidanceStabilizer.reset();
     _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
@@ -632,6 +721,10 @@ class _CaptureScreenState extends State<CaptureScreen>
         // Decided on the setup sheet (Room + Android only); false for every
         // other path — the native side honours it for Room alone.
         flatWalls: _flatWalls,
+        // Same opt-in, sent ONLY when on so flag-off captures keep the exact
+        // wire format (the native side adds the live* keys to progress
+        // events when it sees the flag).
+        liveVectorize: _liveVectorize ? true : null,
       );
     } catch (e) {
       if (!mounted) return;
@@ -731,17 +824,23 @@ class _CaptureScreenState extends State<CaptureScreen>
             '${timing.isEmpty ? '' : '\n${timing.join(' · ')} ms'}';
       }
 
+      // Live object fitting: queue the newest snapshot when the flag is on
+      // (stale ones — a repeated liveSeq — are dropped by the gate).
+      if (_liveVectorize && e.liveSeq != null) _queueLiveFit(e);
+
+      // The verdict refreshes with every event once a fit has landed (the
+      // observed-direction sectors shift faster than the fits do).
+      if (_liveVectorize && _liveVerdict != null) {
+        _liveVerdict = _computeVerdict();
+      }
+
       // Guidance hysteresis: recompute AFTER this event's coverage values
       // landed; [GuidanceStabilizer] only switches the displayed sentence
-      // when the same candidate repeats — no per-event flicker.
-      _stableGuidance = _guidanceStabilizer.update(
-        coverageGuidance(
-          sectors: _sectors,
-          cameraYawDeg: _cameraYawDeg,
-          floorCoverage: _floorCoverage,
-          ceilingCoverage: _ceilingCoverage,
-        ),
-      );
+      // when the same candidate repeats — no per-event flicker. With live
+      // fitting on, the verdict's reason IS the candidate (priority: voxel
+      // warning > verdict > coverage guidance — the warning wins where the
+      // line is shown, see _BottomHud).
+      _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
     });
     // Loop closure is a one-shot, worth saying out loud: the seam offset is
     // MEASURED and recorded with the scan metadata. Automatic de-drift is
@@ -758,6 +857,95 @@ class _CaptureScreenState extends State<CaptureScreen>
         ),
       );
     }
+  }
+
+  // ── live object fitting (Phase 2) ──────────────────────────────────────────
+
+  /// Queue one live snapshot: the newest input wins, and at most ONE fit is
+  /// ever pending — a snapshot arriving while a fit runs replaces the pending
+  /// one and runs when it lands (drop, never queue).
+  void _queueLiveFit(CaptureEvent e) {
+    final seq = e.liveSeq;
+    final points = e.livePoints;
+    if (seq == null || points == null) return;
+    if (!_liveSeqGate.accepts(e)) return; // stale snapshot — drop
+    _pendingLiveFit = LiveFitInput(
+      seq: seq,
+      positions: points,
+      planes: e.livePlanes ?? const [],
+      previousObjects: _liveObjects, // warm start from the previous fit
+    );
+    unawaited(_pumpLiveFit());
+  }
+
+  /// Run the pending fit if none is in flight; afterwards run a newer
+  /// pending snapshot if one arrived meanwhile. A thrown fit never breaks
+  /// the session — the next snapshot simply retries.
+  Future<void> _pumpLiveFit() async {
+    if (_liveFitBusy) return; // the pending snapshot runs when this one lands
+    final input = _pendingLiveFit;
+    if (input == null) return;
+    _pendingLiveFit = null;
+    _liveFitBusy = true;
+    try {
+      final objects = await widget.liveFitRunner(
+        input,
+        // The preset's real resolution — the same numbers the setup sheet
+        // states; the distance band derives from it.
+        voxelSizeMeters: liveFitVoxelSizeFor(_mode.asScanPreset),
+      );
+      if (mounted && _phase == CapturePhase.recording) {
+        setState(() {
+          _liveObjects = objects;
+          _liveFitLanded = true;
+          _lastLiveFitSeconds = _elapsedSeconds;
+          _liveVerdict = _computeVerdict();
+          // The scan's FIRST "enough" moment is the one worth reporting.
+          final v = _liveVerdict;
+          if (v != null && v.isEnough && _liveEnoughSeconds == null) {
+            _liveEnoughSeconds = _elapsedSeconds;
+          }
+          _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
+        });
+      }
+    } catch (_) {
+      // Never crash the session on a fit failure; the next snapshot retries.
+    } finally {
+      _liveFitBusy = false;
+    }
+    if (!mounted) return;
+    if (_pendingLiveFit != null) {
+      await _pumpLiveFit(); // exactly one successor: the newest input
+    }
+  }
+
+  /// The verdict from the live objects + the current coverage. Null while
+  /// the flag is off (or no fit has landed yet — the chip guidance leads).
+  CoverageVerdict? _computeVerdict() {
+    if (!_liveVectorize || !_liveFitLanded) return null;
+    return verdict(
+      objects: _liveObjects,
+      sectorCoverage: _sectors,
+      cameraYawDeg: _cameraYawDeg,
+      floorCoverage: _floorCoverage,
+      ceilingCoverage: _ceilingCoverage,
+      preset: _mode.asScanPreset,
+    );
+  }
+
+  /// The single guidance candidate for this moment: the live verdict's
+  /// reason when live fitting is on (after its first fit), else the
+  /// sector-based coverage guidance. The voxel-grid warning outranks both
+  /// where the line is shown (_BottomHud).
+  String? _guidanceCandidate() {
+    final v = _liveVerdict;
+    if (_liveVectorize && v != null) return v.reason;
+    return coverageGuidance(
+      sectors: _sectors,
+      cameraYawDeg: _cameraYawDeg,
+      floorCoverage: _floorCoverage,
+      ceilingCoverage: _ceilingCoverage,
+    );
   }
 
   /// Rebuild once per second so the elapsed label ticks while recording. A
@@ -933,6 +1121,12 @@ class _CaptureScreenState extends State<CaptureScreen>
         // The preset the processing was tuned for — the metrics are only
         // interpretable next to the parameters that produced them.
         if (scan.preset != null) 'preset': scan.preset!.name,
+        // Live fitting (Phase 2): the flag and the scan's FIRST "enough"
+        // moment, so the report can state how long the scan took to reach
+        // it (or that it never did). Absent when the flag was off.
+        if (_liveVectorize) 'liveVectorize': true,
+        if (_liveEnoughSeconds != null)
+          'liveFitEnoughSeconds': _liveEnoughSeconds,
       });
     }
     if (!_channel.simulate) {
@@ -1044,6 +1238,11 @@ class _CaptureScreenState extends State<CaptureScreen>
           // The finishing indicator must not show the last checkpoint's
           // completed stage while the finalizing finish runs.
           _processStage = null;
+          // The session is closing for good: the provisional live objects
+          // are discarded — the post-capture fit (Phase 1) is authoritative.
+          _liveObjects = const [];
+          _liveVerdict = null;
+          _pendingLiveFit = null;
         });
         try {
           await _channel.finish();
@@ -1095,6 +1294,14 @@ class _CaptureScreenState extends State<CaptureScreen>
       _unsavedRawMeshBlob = null;
       _unsavedRawCloudBlob = null;
       _saveBusy = false;
+      // Live fitting RESUMES on the continued session: the warm-start
+      // objects, verdict and enough-moment all survive (the scan is one
+      // session), but the sequence gate resets — a continued checkpoint may
+      // restart the native liveSeq — and no half-queued snapshot survives
+      // the pause.
+      _liveSeqGate.reset();
+      _pendingLiveFit = null;
+      _liveFitBusy = false;
     });
     _sub = _channel.events().listen(_onEvent);
     _startElapsedTicker();
@@ -1503,6 +1710,14 @@ class _CaptureScreenState extends State<CaptureScreen>
                         rawStatus: _status,
                         counters: _counters,
                         loopDrift: _loopDrift,
+                        // Live fitting (Phase 2): the provisional objects
+                        // summary and the last fit's moment.
+                        liveObjects: _liveVectorize && _liveObjects.isNotEmpty
+                            ? liveObjectsSummary(_liveObjects)
+                            : null,
+                        liveFitAt: _lastLiveFitSeconds != null
+                            ? 'at ${formatCaptureElapsed(Duration(seconds: _lastLiveFitSeconds!))} elapsed'
+                            : null,
                       ),
                     ),
                   ),
@@ -1919,6 +2134,8 @@ class _DetailsPanel extends StatelessWidget {
     this.rawStatus,
     this.counters,
     this.loopDrift,
+    this.liveObjects,
+    this.liveFitAt,
   });
 
   final CaptureMode mode;
@@ -1942,6 +2159,15 @@ class _DetailsPanel extends StatelessWidget {
 
   /// Loop-closure seam offset (metres) once the walk returned to start.
   final double? loopDrift;
+
+  /// Live fitting (Phase 2): the provisional objects summary ("N planes
+  /// fitted live: G ground, W walls, U other"). Null when the flag is off
+  /// or nothing has been fitted yet.
+  final String? liveObjects;
+
+  /// The moment of the last live fit ("at 0:42 elapsed"). Null before the
+  /// first fit.
+  final String? liveFitAt;
 
   @override
   Widget build(BuildContext context) {
@@ -1970,6 +2196,13 @@ class _DetailsPanel extends StatelessWidget {
             if (rawStatus != null)
               _detailLine('Native', rawStatus!, color: _hudAmber),
             if (counters != null) _detailLine('Counters', counters!),
+            if (liveObjects != null)
+              _detailLine(
+                'Provisional objects',
+                liveObjects!,
+                color: _hudBlue,
+              ),
+            if (liveFitAt != null) _detailLine('Live fit', liveFitAt!),
             if (loopDrift != null)
               _detailLine(
                 'Loop closed',

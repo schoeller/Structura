@@ -41,6 +41,8 @@ class CaptureReport {
     this.loopPathMeters,
     this.calibration,
     this.depthAvailability,
+    this.liveFitActive = false,
+    this.liveFitEnoughSeconds,
     this.recommendations = const <String>[],
   });
 
@@ -140,6 +142,16 @@ class CaptureReport {
   /// Null when either side was not reported.
   final double? depthAvailability;
 
+  /// True when the scan was captured with the experimental live object
+  /// fitting on (Phase 2 `liveVectorize`, read from processMetricsJson).
+  /// False for flag-off scans and every scan captured before the feature.
+  final bool liveFitActive;
+
+  /// The scan's FIRST elapsed second at which the live fit judged the scan
+  /// complete ("enough"), when it ever did. Null while absent — including
+  /// "live fitting was on but never judged the scan complete".
+  final int? liveFitEnoughSeconds;
+
   /// Actionable advice derived from the measured facts — never invented
   /// scores. Exactly one of: at least one triggered recommendation, or the
   /// single honest all-clear line [noProblemsMessage] /
@@ -166,6 +178,11 @@ class CaptureReport {
   /// The scale line when no reference calibration was measured.
   static const String scaleNotCheckedMessage =
       'Scale not checked — measure a known length in the viewer to verify.';
+
+  /// The Accuracy note when a live-fit scan never reached "enough" — the
+  /// honest counterpart of [liveFitSummary]'s reached case.
+  static const String liveFitNeverCompleteMessage =
+      'Live fit never judged the scan complete.';
 
   /// Footnote for the Frames section when the diagnostics carry no pipeline
   /// counters (iOS records session stats but not the per-frame counters).
@@ -213,6 +230,17 @@ class CaptureReport {
   String get geoSummary => geoAccuracyMeters == null
       ? 'No geotag'
       : 'GPS · ±${_fmtAccuracy(geoAccuracyMeters!)} m';
+
+  /// The live-fit (Phase 2) note for the Accuracy section: "Live fit judged
+  /// the scan complete after m:ss." when the scan reached "enough", or the
+  /// honest "never" line when it did not. Null when the scan was not
+  /// captured with live fitting (flag off, old scans) — no row is shown.
+  String? get liveFitSummary {
+    if (!liveFitActive) return null;
+    final s = liveFitEnoughSeconds;
+    if (s == null) return liveFitNeverCompleteMessage;
+    return 'Live fit judged the scan complete after ${formatClock(s * 1000)}.';
+  }
 
   static String _fmtAccuracy(double m) => m >= 10
       ? m.toStringAsFixed(0)
@@ -276,6 +304,7 @@ class CaptureReport {
         trackingMs != null && trackingMs > 0 && depthMs != null && depthMs > 0
             ? depthMs / trackingMs
             : null;
+    final metrics = _decodeMetrics(scan.processMetricsJson);
     return CaptureReport(
       quality: scan.quality,
       simulated: scan.id.startsWith('sim-'),
@@ -302,6 +331,8 @@ class CaptureReport {
       loopPathMeters: loopClosed ? loop.pathMeters : null,
       calibration: scan.calibration,
       depthAvailability: depthUsable,
+      liveFitActive: metrics['liveVectorize'] == true,
+      liveFitEnoughSeconds: _int(metrics['liveFitEnoughSeconds']),
       recommendations: recommendationsFor(
         session: base.session,
         frames: base.frames,
@@ -330,6 +361,20 @@ class CaptureReport {
 
   static Map<String, dynamic>? _map(Object? v) =>
       v is Map ? Map<String, dynamic>.from(v) : null;
+
+  /// Decode the Dart-side process metrics JSON (the keys [ScanProcessor]
+  /// and the capture screen write) tolerantly — corrupt or absent reads as
+  /// an empty map, never throws.
+  static Map<String, dynamic> _decodeMetrics(String? raw) {
+    if (raw == null) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {
+      // Corrupt metrics degrade to absent.
+    }
+    return const {};
+  }
 
   static int? _int(Object? v) => v is num ? v.toInt() : null;
 

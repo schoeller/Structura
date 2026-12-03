@@ -327,3 +327,66 @@ Scan.primitives  (in memory)  ──save──►  primitives.json  (versioned s
 - Every threshold is a named constant documented "unvalidated until
   device-tested" and logged in DECISIONS.md (D1, D2, D4 + the full
   PlaneFitOptions table).
+
+## Vectorize Phase 2 — live fit
+
+The second vectorize phase: objects are fitted DURING the scan so the user
+can judge while scanning whether more scanning is needed. Android-first
+(iOS has no live point stream yet — deferred, DECISIONS.md D5); default OFF
+via `CapturePreset.liveVectorize` (the setup-sheet switch "Live object
+fitting (experimental)", Room + Android only). Flag OFF (and iOS, and every
+event without the `live*` keys) is byte-identical to before.
+
+```
+native capture (Android, liveVectorize: true in `start`)
+        │  progress events ~1 Hz carry: liveSeq (monotonic),
+        │  livePointCount + livePoints (float32 XYZ triples),
+        │  livePlaneCount + livePlanes ({nx,ny,nz,cx,cy,cz})
+        ▼
+CaptureEvent (lib/capture/capture_channel.dart)   LiveSeqGate drops any
+        │        event whose liveSeq is not greater than the last accepted
+        ▼
+lib/vectorize/live_fit.dart   fitLivePlanes(LiveFitInput)   — PURE DART,
+        │        no Flutter imports; positions-only MeshData (no
+        │        indices/normals); seeds: previous objects' planes FIRST
+        │        (warm start: centre = normal·d), then ARCore live planes
+        │        not already represented (±15° / ±0.30 m), capped at 8;
+        │        malformed input → empty list, never throws
+        │  lib/vectorize/live_fit_isolate.dart — the `compute` wrapper
+        │        (the ONLY Flutter-importing file of the pair); the caller
+        │        keeps at most ONE queued snapshot (drop, never queue)
+        ▼
+provisional objects (sourcePass: live)  ──discarded at finish──
+        │        (the post-capture Phase 1 fit is authoritative)
+        ├─► lib/vectorize/coverage_verdict.dart   verdict(objects, sectors,
+        │   yaw, floor/ceiling coverage, preset) → keepScanning | enough +
+        │   ONE sentence; rules per DECISIONS.md D5 (extent ≥ 0.6 AND
+        │   confidence ≥ 0.4 ⇒ wall captured; floor + ceiling + ≥3 walls +
+        │   every sector ≥ 0.3 ⇒ enough; directions named left/right/
+        │   ahead/behind from the centroid bearing vs cameraYawDeg)
+        ├─► HUD (lib/ui/capture_screen.dart): the verdict's reason IS the
+        │   single guidance line while recording (priority: voxel-grid
+        │   warning > verdict > coverage guidance, through the same
+        │   GuidanceStabilizer hysteresis); Details lists the provisional
+        │   objects ("N planes fitted live: G ground, W walls, U other")
+        │   and the last fit's moment
+        └─► the FIRST "enough" moment (elapsed seconds) is recorded into
+            processMetricsJson (`liveVectorize`, `liveFitEnoughSeconds`)
+            and surfaces as the report's Accuracy row "Live fit": "Live fit
+            judged the scan complete after m:ss." — or the honest "Live fit
+            never judged the scan complete." (Report tab AND PDF, same
+            CaptureReport value). A continued checkpoint session resumes
+            live fitting; the warm start and the enough-moment survive.
+```
+
+- The live stream REUSES the existing decimated snapshot path; the native
+  side adds the `live*` keys to ordinary progress events when the flag was
+  set at start, so there is no second channel and no second worker.
+- Tests: `test/live_fit_test.dart` (warm start, live seeding, cap,
+  malformed → empty, determinism), `test/coverage_verdict_test.dart` (every
+  rule, the priority order, direction naming, the no-percentage/
+  no-"accuracy" contract), `test/capture_live_vectorize_test.dart` (start
+  wire contract, event decoding incl. malformed `livePoints`, stale-seq
+  gate), plus the capture-screen HUD tests (flag on → verdict line + Details;
+  flag off → nothing) and the setup-sheet switch tests (Room + Android
+  only).

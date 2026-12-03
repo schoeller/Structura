@@ -514,6 +514,10 @@ class _ReviewScreenState extends State<ReviewScreen>
               for (final v in r.vectorRows) _Row(v.label, v.value),
               if (r.vectorSummary != null)
                 _Row('Vector objects', r.vectorSummary!),
+              // Live fit (Phase 2): when the scan was captured with live
+              // object fitting, state when it first judged the scan
+              // complete — or honestly that it never did.
+              if (r.liveFitSummary != null) _Row('Live fit', r.liveFitSummary!),
             ],
           ),
           _Section(

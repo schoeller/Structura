@@ -133,8 +133,20 @@ class ArDepthRenderer(
         uploadData = data
         uploadCount = count
       }
+      // LIVE VECTORIZE (flag ON only): a snapshot was just produced on the
+      // fusion worker — ask the GL thread (the only thread allowed to touch
+      // the ARCore session) to refresh the plugin's tracked-planes snapshot
+      // at the same cadence. Volatile flag, no allocation, never queues.
+      if (plugin.liveVectorize) livePlanesRefreshPending = true
     }
   }
+
+  /**
+   * Set by the fusion worker's snapshot callback (above), consumed and
+   * cleared ON THE GL THREAD in [drawFrame]: one planes refresh per snapshot
+   * cadence — never per rendered frame.
+   */
+  @Volatile private var livePlanesRefreshPending = false
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
     // Depth test stays OFF for the camera background (a fullscreen quad has
@@ -249,6 +261,14 @@ class ArDepthRenderer(
     drawCameraBackground(frame)
     if (frameIndex % 2 == 0) copyDepth(frame)
     drawPointInset()
+    // LIVE VECTORIZE: refresh the tracked-planes snapshot AFTER the frame's
+    // work, still on this GL thread — the fusion worker reads the plugin's
+    // volatile field when it builds its next live event (at most one snapshot
+    // cadence stale, far inside the accepted 1–2 s overlay lag).
+    if (livePlanesRefreshPending) {
+      livePlanesRefreshPending = false
+      if (plugin.liveVectorize) publishLivePlanes(session)
+    }
     frameIndex++
   }
 
@@ -640,6 +660,41 @@ class ArDepthRenderer(
     GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, count * 24, buf)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     ptCount = count
+  }
+
+  // ── LIVE VECTORIZE planes (GL thread only) ────────────────────────────────
+
+  /**
+   * Collect the currently TRACKING ARCore planes into pure [LivePlane]
+   * snapshots and publish them to the plugin. Runs ON THE GL THREAD — the
+   * only thread allowed to touch the session — once per snapshot cadence
+   * (requested by the fusion worker's snapshot callback), never per frame.
+   * The worker later reads the plugin's volatile list through
+   * [ScanFusion.livePlanesProvider]; ARCore is never called from the worker.
+   * Subsumed planes (fully contained in another) are skipped, matching
+   * [StructuraCapturePlugin.collectPlanesJson] — they are duplicates for
+   * fitting. The small per-event allocation (≤16 tiny maps) is the wholesale
+   * immutable replacement the channel contract asks for.
+   */
+  private fun publishLivePlanes(session: Session) {
+    try {
+      val planes = ArrayList<LivePlane>()
+      for (p in session.getAllTrackables(Plane::class.java)) {
+        if (p.trackingState != TrackingState.TRACKING) continue
+        if (p.subsumedBy != null) continue
+        val c = p.centerPose.translation
+        // Plane normal = pose Y axis (same convention as collectPlanesJson).
+        val n = p.centerPose.rotateVector(floatArrayOf(0f, 1f, 0f))
+        planes.add(LivePlane(
+            nx = n[0].toDouble(), ny = n[1].toDouble(), nz = n[2].toDouble(),
+            cx = c[0].toDouble(), cy = c[1].toDouble(), cz = c[2].toDouble(),
+            sortKey = System.identityHashCode(p)))
+      }
+      plugin.publishLivePlanes(planes)
+    } catch (t: Throwable) {
+      // Never kill the GL thread; the next cadence refreshes again.
+      FusionLog.w(TAG, "live planes collection failed: ${t.message}")
+    }
   }
 
   // ── depth: acquire → immutable packet → fusion ───────────────────────────

@@ -93,6 +93,17 @@ const String captureFlatWallsSubtitle =
     'Uses a slower scan-engine method that gives straighter walls. May drop '
     'frames on slower phones.';
 
+/// The opt-in experimental live object fitting switch (Phase 2), shown ONLY
+/// while Room is selected on Android (same rule as the flatter-walls switch
+/// — iOS has no live point stream yet, DECISIONS.md D5). ON makes the native
+/// side stream decimated point snapshots ~1 Hz and Dart refit plane objects
+/// live, so the HUD can judge whether more scanning is needed while the scan
+/// runs. Default OFF; default captures are byte-identical to before.
+const String captureLiveVectorizeTitle = 'Live object fitting (experimental)';
+const String captureLiveVectorizeSubtitle =
+    'Fits planes while you scan and tells you what is still missing. Uses '
+    'extra processing.';
+
 /// The honest capability line from the SAME source as the home screen's device
 /// card: what `querySupport()` measured, never a dressed-up claim.
 String captureCapabilityLabel(CaptureQuality quality) => switch (quality) {
@@ -143,6 +154,7 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   CaptureMode _mode = CaptureMode.room;
   bool _record = false;
   bool _flatWalls = false;
+  bool _liveVectorize = false;
   bool _detailsOpen = false;
   bool _geotag = false;
 
@@ -280,10 +292,14 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                           selected: _mode == mode,
                           onSelected: (_) => setState(() {
                             _mode = mode;
-                            // The flatter-walls switch is Room-only: leaving
-                            // Room resets it, so a stale opt-in can never ride
-                            // into an Object/Outdoor scan.
-                            if (mode != CaptureMode.room) _flatWalls = false;
+                            // The flatter-walls and live-fitting switches
+                            // are Room-only: leaving Room resets both, so a
+                            // stale opt-in can never ride into an
+                            // Object/Outdoor scan.
+                            if (mode != CaptureMode.room) {
+                              _flatWalls = false;
+                              _liveVectorize = false;
+                            }
                           }),
                           avatar: Icon(
                             switch (mode) {
@@ -487,6 +503,24 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                       style: TextStyle(color: cs.onSurfaceVariant),
                     ),
                   ),
+
+                // e3. Opt-in experimental live object fitting (Phase 2) —
+                // ONLY while Room is selected on Android, same rule as the
+                // flatter-walls switch: the native live point stream exists
+                // on Android alone, and the judgement targets room scans.
+                // Default OFF; leaving Room resets it (see the chips above).
+                if (_mode == CaptureMode.room && _flatWallsAvailable)
+                  SwitchListTile(
+                    value: _liveVectorize,
+                    onChanged: (v) => setState(() => _liveVectorize = v),
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.view_in_ar_outlined),
+                    title: const Text(captureLiveVectorizeTitle),
+                    subtitle: Text(
+                      captureLiveVectorizeSubtitle,
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                  ),
                 const SizedBox(height: Insets.m),
 
                 // f. Start — pops the preset; close/dismiss pops null.
@@ -496,6 +530,7 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                       mode: _mode,
                       record: _record,
                       flatWalls: _flatWalls,
+                      liveVectorize: _liveVectorize,
                     ),
                   ),
                   icon: const Icon(Icons.view_in_ar_outlined),
