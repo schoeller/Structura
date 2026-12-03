@@ -131,6 +131,48 @@ internal object StartSettings {
 }
 
 /**
+ * Pure holder for the `setLiveSurfacePreview` switch — the whole-camera-view
+ * surface preview ([ArDepthRenderer.drawWorldPoints]). Default TRUE: the
+ * feature is on unless the user switches it off. [resetForNewStart] is what
+ * the plugin's `start` runs (a new capture never inherits a stale flag; the
+ * Dart side re-sends the persisted choice right after start returns, so the
+ * default shows only for the instants in between). @Volatile: written on the
+ * platform thread, read by the GL thread every frame. JVM-tested
+ * ([LiveSurfacePreviewTest]) — the plugin itself needs an Activity.
+ */
+internal class LiveSurfacePreviewFlag {
+  @Volatile private var value = true
+
+  /** The GL thread's per-frame read: draw the world-point pass? */
+  val enabled: Boolean get() = value
+
+  /** The `setLiveSurfacePreview` channel method's write side. */
+  fun set(enabled: Boolean) {
+    value = enabled
+  }
+
+  /** A new start re-arms the default: ON unless Dart re-sends otherwise. */
+  fun resetForNewStart() {
+    value = true
+  }
+
+  companion object {
+    /** Channel method name — the Dart side must spell it identically. */
+    const val METHOD = "setLiveSurfacePreview"
+
+    /** The boolean argument key of [METHOD]. */
+    const val ARG_ENABLED = "enabled"
+
+    /**
+     * Strict parse of the method's single argument: anything but a Boolean
+     * is null — the plugin answers `invalid-argument` and leaves the flag
+     * unchanged (a malformed toggle must not flip the preview).
+     */
+    fun parseArgument(raw: Any?): Boolean? = raw as? Boolean
+  }
+}
+
+/**
  * The pure builder behind the plugin's throttled progress event — extracted
  * verbatim from [StructuraCapturePlugin.onProgress] so the LIVE VECTORIZE
  * additions and their flag-OFF behaviour are JVM-testable: with
@@ -230,9 +272,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * LIVE VECTORIZE (flag ON only) — invoked on the fusion worker every
    * [ScanFusion.liveSnapshotFrames] integrated frames with the decimated
    * snapshot and the latest planes. Hops to the main thread and sends ONE
-   * progress event — the SAME map [onProgress] builds, plus the five live
-   * keys. Fire-and-forget at the snapshot cadence: nothing is queued and
-   * nothing is dropped here; Dart skips stale `liveSeq` values.
+   * progress event — the SAME map [onProgress] builds, plus the live keys:
+   * the tracked-feature snapshot ([featurePoints]) and the camera pose from
+   * the GL-thread scene snapshot ride along. Fire-and-forget at the snapshot
+   * cadence: nothing is queued and nothing is dropped here; Dart skips stale
+   * `liveSeq` values.
    */
   private val liveSnapshotSink: ScanFusion.LiveSnapshotListener =
       object : ScanFusion.LiveSnapshotListener {
@@ -243,9 +287,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
         planes: List<Map<String, Double>>,
     ) {
       mainHandler.post {
+        // The GL-thread immutable snapshots are read wholesale here: the
+        // feature points (float32 XYZ triples) and the camera pose carried
+        // beside the planes they were published with.
+        val features = featurePoints
+        val featureCount = features.size / 3
+        val scene = liveScene
         emitProgress(
             lastCoverage, fusion.avgIntegrateMs, fusion.maxIntegrateMs,
-            LiveVectorizeCodec.liveExtras(liveSeq, points, pointCount, planes))
+            LiveVectorizeCodec.liveExtras(
+                liveSeq, points, pointCount, planes,
+                featureCount = featureCount,
+                featureBytes = FeaturePointCloud.xyzFloat32Bytes(features),
+                cameraPosition = scene.cameraPosition?.toList(),
+                cameraForward = scene.cameraForward?.toList()))
       }
     }
   }
@@ -270,20 +325,40 @@ class StructuraCapturePlugin(private val activity: Activity) :
     private set
 
   /**
-   * The currently TRACKING ARCore planes as pure [LivePlane] snapshots,
-   * published by the GL thread (which alone may touch the session) once per
-   * snapshot cadence and read by the fusion worker through
-   * [ScanFusion.livePlanesProvider]. Replaced WHOLESALE with a freshly built
-   * read-only list — never mutated in place — so a volatile read always sees
-   * one coherent list. Cleared by [start] so a new scan never inherits the
-   * previous session's planes.
+   * The GL-thread's latest LIVE scene snapshot: the currently TRACKING ARCore
+   * planes and the camera pose at the SAME instant, collected on the GL
+   * thread (which alone may touch the session) once per snapshot cadence and
+   * read by the fusion worker (planes, via [ScanFusion.livePlanesProvider])
+   * and the main thread (camera, when it builds a live event). Replaced
+   * WHOLESALE — never mutated in place — so a volatile read always sees one
+   * coherent snapshot. Cleared by [start] so a new scan never inherits the
+   * previous session's planes or camera.
    */
-  @Volatile var livePlanes: List<LivePlane> = emptyList()
+  @Volatile var liveScene: LiveSceneSnapshot = LiveSceneSnapshot(emptyList())
     private set
 
-  /** GL thread (only): publish a fresh planes snapshot, wholesale. */
-  fun publishLivePlanes(planes: List<LivePlane>) {
-    livePlanes = planes.toList()
+  /** The planes of the latest [liveScene] — the worker-facing projection. */
+  val livePlanes: List<LivePlane> get() = liveScene.planes
+
+  /** GL thread (only): publish a fresh live scene snapshot, wholesale. */
+  fun publishLiveScene(snapshot: LiveSceneSnapshot) {
+    liveScene = snapshot
+  }
+
+  /**
+   * The latest ROBUST tracked-feature-point snapshot (the ARCore point-cloud
+   * parity of ARKit's rawFeaturePoints): float32 XYZ world-space triples,
+   * robust mean per tracked id (≥5 samples, 2σ outlier rejection, ≤100 FIFO
+   * samples per id, ≤8192 exported points — see [FeaturePointCloud]).
+   * Published WHOLESALE by the GL thread; count = size / 3. Cleared by
+   * [start] and by the renderer's session open/close.
+   */
+  @Volatile var featurePoints: FloatArray = FloatArray(0)
+    private set
+
+  /** GL thread (only): publish a fresh feature-point snapshot, wholesale. */
+  fun publishFeaturePoints(xyz: FloatArray) {
+    featurePoints = xyz
   }
 
   // ── LIVE VECTORIZE overlay (Phase 3 GOAL A) ──────────────────────────────
@@ -299,6 +374,18 @@ class StructuraCapturePlugin(private val activity: Activity) :
    */
   @Volatile var liveOverlay: LiveOverlayObjects? = null
     private set
+
+  // ── world-point preview (whole camera view; default ON) ──────────────────
+
+  /**
+   * The world-point preview flag (`setLiveSurfacePreview`): default TRUE,
+   * reset by every `start`, written by the Details-panel switch through the
+   * channel. The GL thread reads it each frame before the overlay pass.
+   */
+  private val liveSurfacePreviewFlag = LiveSurfacePreviewFlag()
+
+  /** The GL thread's per-frame read: draw the whole-view point pass? */
+  val liveSurfacePreview: Boolean get() = liveSurfacePreviewFlag.enabled
 
   /**
    * `setLiveOverlay` — the Phase 3 channel contract: Dart hands the renderer
@@ -334,6 +421,27 @@ class StructuraCapturePlugin(private val activity: Activity) :
    */
   fun clearLiveOverlay() {
     liveOverlay = null
+  }
+
+  /**
+   * `setLiveSurfacePreview` — the Details-panel switch for the whole-camera-
+   * view surface preview: draw the scanned snapshot as room-anchored points
+   * over the camera image ([ArDepthRenderer.drawWorldPoints]). Strict and
+   * typed like `setLiveOverlay`: a non-boolean argument answers
+   * `invalid-argument` and leaves the flag UNCHANGED. The write is visible to
+   * the GL thread's next frame (volatile) — no session churn, no events.
+   */
+  private fun setLiveSurfacePreview(call: MethodCall, result: MethodChannel.Result) {
+    val enabled = LiveSurfacePreviewFlag.parseArgument(
+        call.argument<Any>(LiveSurfacePreviewFlag.ARG_ENABLED))
+    if (enabled == null) {
+      result.error("invalid-argument",
+          "${LiveSurfacePreviewFlag.METHOD} needs a boolean " +
+              "'${LiveSurfacePreviewFlag.ARG_ENABLED}'.", null)
+      return
+    }
+    liveSurfacePreviewFlag.set(enabled)
+    result.success(null)
   }
 
   // ── session state machine — session touched only on the GL thread ────────
@@ -435,6 +543,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "checkpoint" -> checkpoint(result)
       "cancel" -> cancel(result)
       "setLiveOverlay" -> setLiveOverlay(call, result)
+      "setLiveSurfacePreview" -> setLiveSurfacePreview(call, result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
       "replayRecording" -> replayRecording(
@@ -483,10 +592,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // fusion/renderer) behaves differently — no live keys are ever sent.
     this.liveVectorize = liveVectorize
     fusion.liveVectorize = liveVectorize
-    livePlanes = emptyList()
+    liveScene = LiveSceneSnapshot(emptyList())
     // A new scan starts with a clean overlay: no provisional objects of the
     // previous session may survive into the new camera view.
     liveOverlay = null
+    // …nor stale tracked-feature points (the GL thread's accumulator is reset
+    // when it opens the session; clear the published snapshot here too so no
+    // event of the new scan can carry the old scan's points).
+    featurePoints = FloatArray(0)
+    // …and the world-point preview re-arms at its default ON: the Dart side
+    // re-sends the user's persisted choice right after this start returns.
+    liveSurfacePreviewFlag.resetForNewStart()
     if (liveVectorize) {
       Log.i("StructuraCapture",
           "liveVectorize enabled — live plane fit snapshots every " +
@@ -1050,6 +1166,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
       private set
     @Volatile var diagnosticsJson: String? = null
       private set
+    @Volatile var featurePointCount: Int = 0
+      private set
+    @Volatile var featurePointsBlob: ByteArray? = null
+      private set
     @Volatile var recordingPath: String? = null
     @Volatile private var settled = false
     val isSettled: Boolean get() = settled
@@ -1057,12 +1177,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
     var onFail: ((String, String) -> Unit)? = null
     var onFirstSettle: (() -> Unit)? = null
 
+    /**
+     * [featurePointCount]/[featurePoints] carry the robust tracked-feature
+     * snapshot the GL thread captured when it consumed the request (float32
+     * LE XYZ bytes; the ARCore point-cloud parity of ARKit's rawFeaturePoints).
+     * When there are none, both keys are ABSENT from the result map.
+     */
     fun complete(
       mesh: ByteArray,
       cloud: ByteArray,
       planes: String?,
       loop: String?,
       diagnostics: String? = null,
+      featurePointCount: Int = 0,
+      featurePoints: ByteArray? = null,
     ) {
       if (!beginSettle()) return
       meshBlob = mesh
@@ -1070,6 +1198,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
       planesJson = planes
       loopJson = loop
       diagnosticsJson = diagnostics
+      this.featurePointCount = featurePointCount
+      featurePointsBlob = featurePoints
       val out = linkedMapOf<String, Any>(
           "id" to UUID.randomUUID().toString(),
           "quality" to "depthFromMotion",
@@ -1081,6 +1211,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
       loopJson?.let { out["loop"] = it }
       diagnosticsJson?.let { out["diagnostics"] = it }
       recordingPath?.let { out["recordingPath"] = it }
+      if (featurePoints != null && featurePointCount > 0) {
+        out["featurePointCount"] = featurePointCount
+        out["featurePoints"] = featurePoints
+      }
       onComplete?.invoke(out)
       latch.countDown()
     }

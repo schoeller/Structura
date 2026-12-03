@@ -433,9 +433,9 @@ void main() {
     });
   });
 
-  // ── (d) tilted 30° plane → unclassified ───────────────────────────────────
+  // ── (d) tilted 30° plane → wall via the height-band rule ─────────────────
 
-  group('scene d — tilted plane is unclassified', () {
+  group('scene d — tilted plane classes', () {
     const c30 = math.pi / 6;
     final r = fitPlanes(
       _tiltedScene(),
@@ -449,11 +449,17 @@ void main() {
       scanId: 'd',
     );
 
-    test('exactly one plane, classed unclassifiedPlane', () {
+    test('exactly one plane, classed wall', () {
       expect(r.objects, hasLength(1));
-      expect(r.objects.single.cls, VectorClass.unclassifiedPlane);
+      // DELIBERATE expectation change (was `unclassifiedPlane`): the
+      // height-band rule classes a MIDDLE-band plane within
+      // PlaneFitOptions.wallMaxBandTiltDeg (40°) of vertical as a
+      // drift-bent wall — this plane's centroid sits at half the mesh's
+      // height (mid-band) and it tilts 30° from vertical. Still never
+      // ground, ceiling or road.
+      expect(r.objects.single.cls, VectorClass.wall);
       expect(_classesOf(r), everyElement(isNot(VectorClass.ground)));
-      expect(_classesOf(r), everyElement(isNot(VectorClass.wall)));
+      expect(_classesOf(r), everyElement(isNot(VectorClass.ceiling)));
       expect(_classesOf(r), everyElement(isNot(VectorClass.road)));
     });
   });
@@ -580,8 +586,10 @@ void main() {
       expect(o.distanceBandMinMeters, 0.02);
       expect(o.voxelSizeMeters, 0.03);
       expect(o.minRegionPoints, 50);
-      expect(o.groundMaxTiltDeg, 15.0);
+      expect(o.groundMaxTiltDeg, 25.0);
+      expect(o.ceilingMaxTiltDeg, 25.0);
       expect(o.wallMaxTiltDeg, 15.0);
+      expect(o.wallMaxDriftTiltDeg, 25.0);
       expect(o.sheetPileMinAspectRatio, 3.0);
       expect(o.sheetPileMinAreaM2, 1.0);
       expect(o.rippleMinAmplitudeMeters, 0.015);

@@ -1,5 +1,6 @@
 package com.sinhaankur.structura
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -56,5 +57,39 @@ class FinishRequestTest {
         repeat(4) { request.fail("cancelled", "test cancellation") }
         assertEquals(1, cleanup.get())
         assertFalse("cleanup must not hold the request monitor", monitorHeld.get())
+    }
+
+    @Test
+    fun featurePointsRideFinishAndCheckpointResultsOnlyWhenPresent() {
+        // No features captured → the keys are ABSENT (never null-valued).
+        val empty = StructuraCapturePlugin.FinishRequest()
+        var emptyResult: Map<String, Any>? = null
+        empty.onComplete = { emptyResult = it }
+        empty.complete(ByteArray(0), ByteArray(0), null, null)
+        assertFalse(emptyResult!!.containsKey("featurePointCount"))
+        assertFalse(emptyResult!!.containsKey("featurePoints"))
+
+        // A captured snapshot rides as Int count + float32 LE XYZ bytes.
+        val withFeatures = StructuraCapturePlugin.FinishRequest()
+        var result: Map<String, Any>? = null
+        withFeatures.onComplete = { result = it }
+        val bytes = FeaturePointCloud.xyzFloat32Bytes(
+            floatArrayOf(1f, 2f, 3f, -4f, -5f, -6f))
+        withFeatures.complete(
+            ByteArray(0), ByteArray(0), null, null,
+            featurePointCount = 2, featurePoints = bytes)
+        assertEquals(2, result!!["featurePointCount"])
+        assertTrue(result!!["featurePoints"] is ByteArray)
+        assertArrayEquals(bytes, result!!["featurePoints"] as ByteArray)
+
+        // Checkpoints use the same request path — same contract.
+        val checkpoint = StructuraCapturePlugin.FinishRequest(isCheckpoint = true)
+        var checkpointResult: Map<String, Any>? = null
+        checkpoint.onComplete = { checkpointResult = it }
+        checkpoint.complete(
+            ByteArray(0), ByteArray(0), null, null,
+            featurePointCount = 1, featurePoints = FeaturePointCloud.xyzFloat32Bytes(
+                floatArrayOf(0f, 0f, 0f)))
+        assertEquals(1, checkpointResult!!["featurePointCount"])
     }
 }

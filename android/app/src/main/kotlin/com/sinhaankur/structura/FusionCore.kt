@@ -833,6 +833,12 @@ class FusionCounters {
      *  interval) while [CaptureSettings.rejectStalePoseDepthPairs] is on. */
     val stalePairSkipped = AtomicLong()
 
+    /** Distinct ARCore point-cloud feature ids tracked at least once this
+     *  session (the rawFeaturePoints parity counter): the GL renderer's
+     *  [FeaturePointCloud] accumulator reports every NEWLY tracked id and the
+     *  renderer adds it here. Shipped in the diagnostics JSON counters. */
+    val featurePointsTracked = AtomicLong()
+
     val queueLatencyAvgMs = AtomicLong(0) // submit → process start, EMA ×100
     val queueLatencyMaxMs = AtomicLong(0)
 
@@ -870,6 +876,7 @@ class FusionCounters {
         "recordMsAvg" to recordMsAvg.get(),
         "depthIntervalMsAvg" to depthIntervalMsAvg.get(),
         "depthIntervalMsMax" to depthIntervalMsMax.get(),
+        "featurePointsTracked" to featurePointsTracked.get(),
     )
 
     fun reset() {
@@ -879,6 +886,7 @@ class FusionCounters {
         queueLatencyAvgMs.set(0); queueLatencyMaxMs.set(0)
         acquireMsAvg.set(0); copyMsAvg.set(0); recordMsAvg.set(0)
         depthIntervalMsAvg.set(0); depthIntervalMsMax.set(0)
+        featurePointsTracked.set(0)
     }
 }
 
@@ -1760,6 +1768,242 @@ data class LivePlane(
 )
 
 /**
+ * One immutable GL-thread snapshot of the LIVE session's scene: the currently
+ * tracked planes AND the camera pose at the SAME instant, published wholesale
+ * together so an aim-to-fit preview can never mix a plane set with a camera
+ * from a different frame. The camera fields are null only before the first
+ * tracked frame has been published.
+ */
+class LiveSceneSnapshot(
+    val planes: List<LivePlane>,
+    /** Camera world-space position, metres (x, y, z). */
+    val cameraPosition: DoubleArray? = null,
+    /** Camera forward direction — the −Z axis of the camera pose (x, y, z). */
+    val cameraForward: DoubleArray? = null,
+)
+
+/**
+ * FeaturePointCloud — the ARCore equivalent of ARKit's rawFeaturePoints
+ * accumulator. Pure Kotlin (no Android, no ARCore): the caller feeds the
+ * per-frame point-cloud ids and world-space XYZ positions, this class keeps
+ * the per-id history and produces the robust export.
+ *
+ * Accumulation rule (mirrors the reference rawFeaturePoints approach):
+ *  - per id, up to [maxSamplesPerPoint] XYZ samples are kept FIFO (the oldest
+ *    sample is dropped when full);
+ *  - a track with fewer than [minSamplesForExport] samples is NEVER exported;
+ *  - the representative position is a ROBUST MEAN: pass 1 computes the plain
+ *    mean and the population standard deviation σ of the per-sample Euclidean
+ *    distances from that mean; samples farther than 2σ are discarded (σ == 0
+ *    means every distance is identical — no sample is an outlier relative to
+ *    the others — and a gate that would reject EVERY sample is ignored);
+ *    pass 2 recomputes the mean ONCE over the kept samples;
+ *  - the snapshot is float32 XYZ of every exported track, capped at
+ *    [exportCap] points; when more qualify, the tracks with the MOST samples
+ *    win (ties break on the id, ascending) — a deterministic total order, so
+ *    an identical accumulation history yields a byte-identical snapshot.
+ *
+ * NOT thread-safe by design: the renderer's GL thread alone feeds it, reads
+ * snapshots, and resets it with the session (ARCore point clouds may only be
+ * touched on the acquiring thread anyway). Fully JVM-tested.
+ */
+class FeaturePointCloud(
+    /** FIFO samples kept per feature id. */
+    val maxSamplesPerPoint: Int = DEFAULT_MAX_SAMPLES_PER_POINT,
+    /** Tracks with fewer accumulated samples are not exported. */
+    val minSamplesForExport: Int = DEFAULT_MIN_SAMPLES_FOR_EXPORT,
+    /** Snapshot cap in points; the most-sampled tracks win beyond it. */
+    val exportCap: Int = DEFAULT_EXPORT_CAP,
+) {
+    init {
+        require(maxSamplesPerPoint > 0) { "maxSamplesPerPoint must be positive" }
+        require(minSamplesForExport > 0) { "minSamplesForExport must be positive" }
+        require(exportCap > 0) { "exportCap must be positive" }
+    }
+
+    /** One id's sample history: flat XYZ triples, grown on demand (a track
+     *  that lived for a few frames never pays the full-capacity cost). */
+    private class Track(val id: Int) {
+        var samples = FloatArray(INITIAL_SAMPLE_FLOATS)
+        var count = 0
+
+        fun add(x: Float, y: Float, z: Float, cap: Int) {
+            if (count >= cap) {
+                // FIFO: drop the OLDEST triple, then append at the end.
+                System.arraycopy(samples, 3, samples, 0, (count - 1) * 3)
+                count--
+            }
+            if ((count + 1) * 3 > samples.size) {
+                samples = samples.copyOf(minOf(cap * 3, samples.size * 2))
+            }
+            samples[count * 3] = x
+            samples[count * 3 + 1] = y
+            samples[count * 3 + 2] = z
+            count++
+        }
+
+        companion object {
+            /** Growable start: 15 samples of headroom per new track. */
+            const val INITIAL_SAMPLE_FLOATS = 45
+        }
+    }
+
+    private val tracks = HashMap<Int, Track>()
+
+    /** Distinct ids that have been tracked at least once (monotonic until reset). */
+    var distinctIdsTracked: Long = 0
+        private set
+
+    /**
+     * Feed one ARCore point-cloud frame: [ids][i] is the persistent per-point
+     * identifier of the XYZ triple at [points][3i..3i+2] (confidence columns,
+     * if present, belong AFTER each triple and are simply not read here —
+     * pass exactly the XYZ or the full interleaved buffer's first triples).
+     * [count] points are read from the head of both arrays, so the caller may
+     * pass larger scratch buffers without copying. Non-finite samples are
+     * skipped (a NaN would poison a track's mean forever). Returns how many
+     * ids were NEWLY tracked — the caller feeds the same number into the
+     * session's `featurePointsTracked` counter.
+     */
+    fun add(ids: IntArray, points: FloatArray, count: Int = ids.size): Int {
+        require(count >= 0 && ids.size >= count) { "count exceeds the ids array" }
+        require(points.size % 3 == 0 && points.size >= count * 3) {
+            "feature points must be XYZ triples covering every id " +
+                "(${points.size} floats vs $count ids)"
+        }
+        var newIds = 0
+        for (i in 0 until count) {
+            val x = points[i * 3]
+            val y = points[i * 3 + 1]
+            val z = points[i * 3 + 2]
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+            val id = ids[i]
+            val track = tracks[id]
+            if (track == null) {
+                tracks[id] = Track(id).apply { add(x, y, z, maxSamplesPerPoint) }
+                newIds++
+            } else {
+                track.add(x, y, z, maxSamplesPerPoint)
+            }
+        }
+        if (newIds > 0) distinctIdsTracked += newIds
+        return newIds
+    }
+
+    /** Samples accumulated so far for one id (0 when unknown). */
+    fun sampleCount(id: Int): Int = tracks[id]?.count ?: 0
+
+    /** Distinct tracked ids held right now. */
+    fun trackedIdCount(): Int = tracks.size
+
+    /** Forget every track (new session). */
+    fun reset() {
+        tracks.clear()
+        distinctIdsTracked = 0
+    }
+
+    /**
+     * One immutable export snapshot: float32 XYZ of every robust feature
+     * point (robust mean per track, ≥ [minSamplesForExport] samples), capped
+     * at [exportCap] points with the most-sampled tracks winning. Empty array
+     * when nothing qualifies.
+     */
+    fun snapshot(): FloatArray {
+        if (tracks.isEmpty()) return FloatArray(0)
+        val candidates = ArrayList<Exported>(tracks.size)
+        for ((id, track) in tracks) {
+            if (track.count < minSamplesForExport) continue
+            val mean = robustMean(track) ?: continue
+            candidates.add(Exported(id, track.count, mean[0], mean[1], mean[2]))
+        }
+        if (candidates.isEmpty()) return FloatArray(0)
+        // Deterministic total order: most samples first, id ascending.
+        candidates.sortWith(compareByDescending<Exported> { it.samples }.thenBy { it.id })
+        val kept = if (candidates.size > exportCap) candidates.subList(0, exportCap) else candidates
+        val xyz = FloatArray(kept.size * 3)
+        for ((i, e) in kept.withIndex()) {
+            xyz[i * 3] = e.x
+            xyz[i * 3 + 1] = e.y
+            xyz[i * 3 + 2] = e.z
+        }
+        return xyz
+    }
+
+    private class Exported(
+        val id: Int,
+        val samples: Int,
+        val x: Float,
+        val y: Float,
+        val z: Float,
+    )
+
+    /**
+     * The two-pass robust mean of one track (see the class contract): pass 1
+     * computes the plain mean and σ of the sample distances; pass 2 discards
+     * samples farther than 2σ and recomputes the mean ONCE over the rest.
+     */
+    private fun robustMean(track: Track): FloatArray? {
+        val n = track.count
+        if (n <= 0) return null
+        var sx = 0f; var sy = 0f; var sz = 0f
+        for (i in 0 until n) {
+            sx += track.samples[i * 3]
+            sy += track.samples[i * 3 + 1]
+            sz += track.samples[i * 3 + 2]
+        }
+        val mx = sx / n; val my = sy / n; val mz = sz / n
+        val dists = FloatArray(n)
+        var sum = 0f; var sumSq = 0f
+        for (i in 0 until n) {
+            val dx = track.samples[i * 3] - mx
+            val dy = track.samples[i * 3 + 1] - my
+            val dz = track.samples[i * 3 + 2] - mz
+            val d = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            dists[i] = d
+            sum += d; sumSq += d * d
+        }
+        val meanD = sum / n
+        val sigma = kotlin.math.sqrt((sumSq / n - meanD * meanD).coerceAtLeast(0f))
+        var kx = 0f; var ky = 0f; var kz = 0f; var k = 0
+        if (sigma > 0f) {
+            val gate = 2f * sigma
+            for (i in 0 until n) {
+                if (dists[i] <= gate) {
+                    kx += track.samples[i * 3]
+                    ky += track.samples[i * 3 + 1]
+                    kz += track.samples[i * 3 + 2]
+                    k++
+                }
+            }
+        }
+        if (k == 0) {
+            // σ == 0 (all distances identical — no relative outlier) or the
+            // gate rejected every sample: keep all of them.
+            kx = sx; ky = sy; kz = sz; k = n
+        }
+        return floatArrayOf(kx / k, ky / k, kz / k)
+    }
+
+    companion object {
+        const val DEFAULT_MAX_SAMPLES_PER_POINT = 100
+        const val DEFAULT_MIN_SAMPLES_FOR_EXPORT = 5
+        const val DEFAULT_EXPORT_CAP = 8192
+
+        /**
+         * Wire encoding of an XYZ float array: float32 LITTLE-ENDIAN bytes —
+         * the payload of the `liveFeaturePoints`/`featurePoints` keys.
+         */
+        fun xyzFloat32Bytes(points: FloatArray): ByteArray {
+            val out = ByteArray(points.size * 4)
+            ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                .asFloatBuffer().put(points)
+            return out
+        }
+    }
+}
+
+
+/**
  * The pure helpers behind the `liveVectorize` channel contract (Phase 2):
  * decimation of the EXISTING inset snapshot to the live point budget as
  * float32 little-endian XYZ bytes, deterministic ordering/capping of the
@@ -1842,24 +2086,44 @@ object LiveVectorizeCodec {
      * The live keys added to the progress event map (flag ON only):
      * liveSeq Int, livePointCount Int, livePoints ByteArray (float32 LE XYZ,
      * pointCount × 12 bytes), livePlaneCount Int, livePlanes
-     * List<Map<String, Double>>.
+     * List<Map<String, Double>>, liveFeatureCount Int, liveFeaturePoints
+     * ByteArray (float32 LE XYZ, featureCount × 12 bytes) — plus, when a
+     * camera pose was published at snapshot time, cameraPosition and
+     * cameraForward (List<Double> x,y,z; the camera's world position and its
+     * −Z forward direction, for an aim-to-fit preview).
      */
     fun liveExtras(
         liveSeq: Int,
         points: ByteArray,
         pointCount: Int,
         planes: List<Map<String, Double>>,
-    ): Map<String, Any> = linkedMapOf(
-        "liveSeq" to liveSeq,
-        "livePointCount" to pointCount,
-        "livePoints" to points,
-        "livePlaneCount" to planes.size,
-        "livePlanes" to planes,
-    )
+        featureCount: Int = 0,
+        featureBytes: ByteArray = ByteArray(0),
+        cameraPosition: List<Double>? = null,
+        cameraForward: List<Double>? = null,
+    ): Map<String, Any> {
+        val map = linkedMapOf<String, Any>(
+            "liveSeq" to liveSeq,
+            "livePointCount" to pointCount,
+            "livePoints" to points,
+            "livePlaneCount" to planes.size,
+            "livePlanes" to planes,
+            "liveFeatureCount" to featureCount,
+            "liveFeaturePoints" to featureBytes,
+        )
+        if (cameraPosition != null) map["cameraPosition"] = cameraPosition
+        if (cameraForward != null) map["cameraForward"] = cameraForward
+        return map
+    }
 
-    /** The five live keys, for tests and flag-OFF assertions. */
+    /** The seven live keys every flag-ON event carries, for tests and
+     *  flag-OFF assertions. */
     val liveKeys: Set<String> = setOf(
-        "liveSeq", "livePointCount", "livePoints", "livePlaneCount", "livePlanes")
+        "liveSeq", "livePointCount", "livePoints", "livePlaneCount", "livePlanes",
+        "liveFeatureCount", "liveFeaturePoints")
+
+    /** The camera keys carried only when a pose was published with the snapshot. */
+    val liveCameraKeys: Set<String> = setOf("cameraPosition", "cameraForward")
 }
 
 // ── LIVE VECTORIZE overlay (Phase 3): the provisional-object drawing pass ────

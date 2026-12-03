@@ -132,24 +132,34 @@ class RecordingPayloadTest {
         val file = File.createTempFile("structura-failed-writer", ".str1")
         val partial = File(file.parent, file.name + ".partial")
         var failWrites = false
+        val ticks = java.util.concurrent.atomic.AtomicLong()
         try {
-            val writer = RecordingWriter(file.absolutePath, streamFactory = { target ->
-                val delegate = FileOutputStream(target)
-                object : OutputStream() {
-                    override fun write(b: Int) {
-                        if (failWrites) throw IOException("injected append failure")
-                        delegate.write(b)
-                    }
+            // Appends land in a buffered stream, so a raw write failure no
+            // longer surfaces mid-frame — it surfaces at the next durable
+            // flush. A 1 ms interval with a ticking clock forces a flush on
+            // EVERY append, restoring the original "append throws" contract.
+            val writer = RecordingWriter(
+                file.absolutePath,
+                streamFactory = { target ->
+                    val delegate = FileOutputStream(target)
+                    object : OutputStream() {
+                        override fun write(b: Int) {
+                            if (failWrites) throw IOException("injected append failure")
+                            delegate.write(b)
+                        }
 
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (failWrites) throw IOException("injected append failure")
-                        delegate.write(b, off, len)
-                    }
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            if (failWrites) throw IOException("injected append failure")
+                            delegate.write(b, off, len)
+                        }
 
-                    override fun flush() = delegate.flush()
-                    override fun close() = delegate.close()
-                }
-            })
+                        override fun flush() = delegate.flush()
+                        override fun close() = delegate.close()
+                    }
+                },
+                syncIntervalMs = 1L,
+                clockMs = { ticks.incrementAndGet() },
+            )
             writer.writeSettings(CaptureSettings())
             failWrites = true // header/settings succeed; only the append fails
             assertThrows(IOException::class.java) { writer.append(fullPacket(CaptureSettings())) }
@@ -158,6 +168,49 @@ class RecordingPayloadTest {
             assertTrue("the incomplete stream remains as salvage", partial.exists())
             assertTrue(writer.stats.appendFailures.get() > 0)
             assertFalse(writer.stats.complete)
+        } finally {
+            file.delete()
+            partial.delete()
+            File(file.parent, file.name + ".meta.json").delete()
+        }
+    }
+
+    @Test
+    fun streamFailureSurfacingAtCloseStillLeavesOnlySalvage() {
+        // The quiet variant of the failure path: with the DEFAULT interval a
+        // fast test never flushes mid-recording, so the injected write failure
+        // surfaces at close() instead — the durable-before-rename sync. The
+        // contract is unchanged where it matters: no final recording, salvage
+        // retained, stats honestly incomplete.
+        val file = File.createTempFile("structura-late-failure", ".str1")
+        val partial = File(file.parent, file.name + ".partial")
+        var failWrites = false
+        try {
+            val writer = RecordingWriter(file.absolutePath, streamFactory = { target ->
+                val delegate = FileOutputStream(target)
+                object : OutputStream() {
+                    override fun write(b: Int) {
+                        if (failWrites) throw IOException("injected failure")
+                        delegate.write(b)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (failWrites) throw IOException("injected failure")
+                        delegate.write(b, off, len)
+                    }
+
+                    override fun flush() = delegate.flush()
+                    override fun close() = delegate.close()
+                }
+            })
+            writer.writeSettings(CaptureSettings())
+            failWrites = true
+            writer.append(fullPacket(CaptureSettings())) // buffered, no error yet
+            assertThrows(RecordingException::class.java) { writer.close() }
+            assertFalse(file.exists())
+            assertTrue(partial.exists())
+            assertFalse(writer.stats.complete)
+            assertTrue(writer.stats.closeFailures.get() > 0)
         } finally {
             file.delete()
             partial.delete()

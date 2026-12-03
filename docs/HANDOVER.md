@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Release: **v0.12.0** (corridor fixes measured on a real recording).
+Date: 2026-12-02 · Release: **v0.13.0** (scan quality batch measured on three real recordings).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -116,6 +116,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.10.0 | Vectorize Phase 2 (Android, Room scans; flag `liveVectorize`, default OFF): planes are fitted about once a second during the scan from a bounded point snapshot; the scan screen shows a verdict on whether more scanning is needed and why; the report notes when the live fit first judged the scan complete. iOS has no live point stream yet (deferred). Not yet device-validated |
 | v0.11.0 | Vectorize Phase 3 (Android): provisional planes drawn as translucent shapes in the camera view; drift handling (dim and refit on tracking loss and on loop closure; correction at finish). Fixes from a full code review: recordings no longer lost at scan start, LAS point layout, damaged scans open without crashing, scan overwrite after a failed checkpoint, camera left on after Done, and others listed in 'Known issues from the code review'. Not yet device-validated |
 | v0.12.0 | Corridor fixes, measured on a real 20 m corridor recording: Room confidence cutoff 64 (was 128); plane fitter searches unassigned points, merges coplanar neighbours, hides noise objects, two-voxel band; live fit works from the first second when no planes are detected; soft confidence weighting available for replay, not a default. Real corridor points added as a test fixture. Decisions in DECISIONS.md (D6-D9) |
+| v0.13.0 | Scan quality batch, measured on three real recordings: recording syncs every 5 s instead of every frame; tracked feature points; ceiling class and height-band classing; merging of thick surfaces with a thickness cap; aim-to-fit preview; stabilising phase before capture; 3D view drawn on the graphics processor (full surfaces up to 400k triangles); scanned surface drawn across the camera view with a remembered switch. Not yet validated on a phone |
 
 ## 6. Open work (priority order)
 

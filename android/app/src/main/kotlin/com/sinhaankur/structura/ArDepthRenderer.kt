@@ -67,6 +67,33 @@ internal object AcquisitionPlaneIO {
 }
 
 /**
+ * Pure style constants of the world-point preview pass — JVM-testable (the GL
+ * pass itself is not: no GL on the test JVM). The pass draws the uploaded
+ * xyzrgb snapshot (the SAME [ArDepthRenderer.ptVbo] upload the inset shows)
+ * as GL_POINTS with the ARCore view/projection, so the scanned surface grows
+ * across the WHOLE camera view, fixed in the room, instead of only in the
+ * bottom-left inset.
+ */
+internal object WorldPointPreview {
+  /**
+   * gl_PointSize in density-independent pixels, scaled by the display density
+   * at draw time ([pointSize]) — 3 dp stays readable over the camera image
+   * without turning a 300k-point snapshot into a solid smear.
+   */
+  const val POINT_SIZE_DP = 3f
+
+  /**
+   * Fragment alpha of the preview points (blend SRC_ALPHA / ONE_MINUS_SRC_
+   * ALPHA): visible over the camera image, translucent enough to keep seeing
+   * the room through the scan.
+   */
+  const val POINT_ALPHA = 0.55f
+
+  /** The actual gl_PointSize for a display [density] (physical pixels). */
+  fun pointSize(density: Float): Float = POINT_SIZE_DP * density
+}
+
+/**
  * ArDepthRenderer — the GL loop behind the capture screen's platform view.
  *
  * Owns ALL ARCore session calls (ARCore requires a single thread): the renderer
@@ -142,6 +169,23 @@ class ArDepthRenderer(
   private val ovProj = FloatArray(16)
   private val ovMvp = FloatArray(16)
 
+  // ── world-point preview program (whole camera view, room-anchored) ───────
+  // Draws the SAME uploaded snapshot VBO the inset reads (ptVbo), with the
+  // ARCore camera's view/projection instead of the inset's orbit camera, so
+  // the scanned surface materializes across the WHOLE camera view. A
+  // dedicated program: the inset's program/buffers are never disturbed.
+  private var wpProgram = 0
+  private var wpPosition = 0
+  private var wpColor = 0
+  private var wpMvpLoc = 0
+  private var wpSizeLoc = 0
+  private var wpAlphaLoc = 0
+  /** Display density, cached per GL context: gl_PointSize is physical px. */
+  private var wpDensity = 1f
+  private val wpView = FloatArray(16)
+  private val wpProj = FloatArray(16)
+  private val wpMvp = FloatArray(16)
+
   // Snapshot hand-off: the fusion worker publishes, this thread uploads.
   private val uploadLock = Any()
   private var uploadData: FloatArray? = null
@@ -192,6 +236,15 @@ class ArDepthRenderer(
     ovVboCapacityFloats = 0
     ovTriVerts = 0
     ovUploaded = null
+
+    wpProgram = buildProgram(WP_VERTEX, WP_FRAGMENT)
+    wpPosition = GLES20.glGetAttribLocation(wpProgram, "aPosition")
+    wpColor = GLES20.glGetAttribLocation(wpProgram, "aColor")
+    wpMvpLoc = GLES20.glGetUniformLocation(wpProgram, "uMVP")
+    wpSizeLoc = GLES20.glGetUniformLocation(wpProgram, "uSize")
+    wpAlphaLoc = GLES20.glGetUniformLocation(wpProgram, "uAlpha")
+    // Density once per context (a Resources read is not a per-frame cost).
+    wpDensity = activity.resources.displayMetrics.density.coerceAtLeast(1f)
 
     val cam = IntArray(1)
     GLES20.glGenTextures(1, cam, 0)
@@ -293,21 +346,132 @@ class ArDepthRenderer(
     }
 
     drawCameraBackground(frame)
+    // WORLD-POINT PREVIEW: the scanned surface as it grows across the WHOLE
+    // camera view — the same snapshot upload the inset shows, drawn with the
+    // ARCore MVP (fixed in the room) OVER the camera image and UNDER the
+    // provisional-object overlay. Flag off → the pass never runs at all.
+    if (tracking) drawWorldPoints(frame.camera)
     // LIVE VECTORIZE (Phase 3): the provisional-object overlay — drawn OVER
     // the camera image, UNDER the inset, ONLY while tracking (the view matrix
     // is meaningless otherwise, and drawing then would smear stale shapes).
     if (tracking) drawLiveOverlay(frame.camera)
+    // Tracked raw feature points (ARCore point cloud — the rawFeaturePoints
+    // parity): acquired once per rendered frame while TRACKING and fed into
+    // the GL-thread accumulator. The snapshot is published at the snapshot
+    // cadence below; finish/checkpoint read the accumulator directly.
+    if (tracking) updateFeatureCloud(frame)
     if (frameIndex % 2 == 0) copyDepth(frame)
     drawPointInset()
     // LIVE VECTORIZE: refresh the tracked-planes snapshot AFTER the frame's
     // work, still on this GL thread — the fusion worker reads the plugin's
     // volatile field when it builds its next live event (at most one snapshot
-    // cadence stale, far inside the accepted 1–2 s overlay lag).
+    // cadence stale, far inside the accepted 1–2 s overlay lag). The robust
+    // tracked-feature snapshot rides the same cadence (flag ON only — the
+    // finish/checkpoint path reads the accumulator directly instead).
     if (livePlanesRefreshPending) {
       livePlanesRefreshPending = false
-      if (plugin.liveVectorize) publishLivePlanes(session)
+      if (plugin.liveVectorize) {
+        publishLivePlanes(session, frame.camera)
+        publishFeaturePoints()
+      }
     }
     frameIndex++
+  }
+
+  // ── tracked feature points (ARCore point cloud, GL thread only) ──────────
+
+  /**
+   * Per-id accumulator for ARCore's tracked raw feature points (the
+   * ARKit-rawFeaturePoints parity). GL-thread confined — ARCore point clouds
+   * may only be touched on the acquiring thread. Reset with the session.
+   */
+  private var featureCloud = FeaturePointCloud()
+
+  /**
+   * GL-thread scratch for stripping the confidence column off the point
+   * cloud's interleaved xyz+confidence floats, and for copying the ids
+   * IntBuffer. Reused (grows geometrically): they never leave this thread and
+   * are fully consumed by [FeaturePointCloud.add] before the next frame — no
+   * shared buffer hazard.
+   */
+  private var featureScratch = FloatArray(0)
+  private var featureIdScratch = IntArray(0)
+
+  /**
+   * Acquire the frame's point cloud ONCE (tracking frames only), feed the
+   * accumulator, and count every NEWLY tracked id in the session's
+   * `featurePointsTracked` diagnostics counter. The cloud is closed HERE, on
+   * the acquiring GL thread, before this function returns — never on another
+   * thread, never later.
+   */
+  private fun updateFeatureCloud(frame: Frame) {
+    val cloud = try {
+      frame.acquirePointCloud()
+    } catch (_: Exception) {
+      return // NotYetAvailable in the first seconds, or NotTracking
+    }
+    try {
+      // Per-point identifiers that persist across frames (ARCore hands an
+      // IntBuffer; the accumulator's array contract takes the head of the
+      // GL-thread scratch via the explicit count — no per-frame copy).
+      val idBuffer = cloud.ids
+      val buffer = cloud.points // x, y, z, confidence per point
+      val n = minOf(idBuffer.remaining(), buffer.remaining() / 4)
+      if (n <= 0) return
+      if (featureIdScratch.size < n) featureIdScratch = IntArray(n * 2)
+      if (featureScratch.size < n * 3) featureScratch = FloatArray(n * 3 * 2)
+      val idBase = idBuffer.position()
+      val ptBase = buffer.position()
+      for (i in 0 until n) {
+        featureIdScratch[i] = idBuffer.get(idBase + i)
+        featureScratch[i * 3] = buffer.get(ptBase + i * 4)
+        featureScratch[i * 3 + 1] = buffer.get(ptBase + i * 4 + 1)
+        featureScratch[i * 3 + 2] = buffer.get(ptBase + i * 4 + 2)
+      }
+      val added = featureCloud.add(featureIdScratch, featureScratch, n)
+      if (added > 0) {
+        plugin.fusion.counters.featurePointsTracked.addAndGet(added.toLong())
+      }
+    } finally {
+      // Prompt close on the acquiring (GL) thread — the ARCore contract.
+      cloud.close()
+    }
+  }
+
+  /** Publish one immutable robust feature snapshot, wholesale (GL thread). */
+  private fun publishFeaturePoints() {
+    try {
+      plugin.publishFeaturePoints(featureCloud.snapshot())
+    } catch (t: Throwable) {
+      // Never kill the GL thread; the next cadence publishes again.
+      FusionLog.w(TAG, "feature snapshot failed: ${t.message}")
+    }
+  }
+
+  /**
+   * The GL thread's authoritative feature snapshot for finish/checkpoint:
+   * computed on THIS thread (the accumulator's owner) while the session is
+   * still open, and published beside it so the last live state agrees with
+   * the result the worker is about to build.
+   */
+  private fun captureFeatureResult(): Pair<Int, ByteArray?> {
+    return try {
+      val snapshot = featureCloud.snapshot()
+      val count = snapshot.size / 3
+      plugin.publishFeaturePoints(snapshot)
+      if (count > 0) count to FeaturePointCloud.xyzFloat32Bytes(snapshot) else 0 to null
+    } catch (t: Throwable) {
+      FusionLog.w(TAG, "feature capture failed: ${t.message}")
+      0 to null
+    }
+  }
+
+  /** New session: no feature state of the previous one may survive. */
+  private fun resetFeatureCloud() {
+    featureCloud = FeaturePointCloud()
+    featureScratch = FloatArray(0)
+    featureIdScratch = IntArray(0)
+    plugin.publishFeaturePoints(FloatArray(0))
   }
 
   // ── session lifecycle (all on this thread) ───────────────────────────────
@@ -343,6 +507,10 @@ class ArDepthRenderer(
       // closes it below; a checkpoint keeps it alive — either way this live
       // session is the source).
       val planesJson = plugin.glSession?.let { plugin.collectPlanesJson(it) }
+      // The GL-thread authoritative robust feature snapshot, captured on THIS
+      // thread (the accumulator's owner) while the session is open — it is
+      // delivered with the result the worker builds, exactly like the planes.
+      val features = captureFeatureResult()
       // Loop-closure metadata, when the scan closed its own loop (360° pass):
       // the seam offset the de-drift pass can then fuse.
       val loopJson = if (loopTracker.closed) {
@@ -365,7 +533,9 @@ class ArDepthRenderer(
                   StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
                   planesJson,
                   loopJson,
-                  withCameraConfig(diag))
+                  withCameraConfig(diag),
+                  features.first,
+                  features.second)
             }
           }
 
@@ -410,7 +580,9 @@ class ArDepthRenderer(
                 StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
                 planesJson,
                 loopJson,
-                withCameraConfig(diag))
+                withCameraConfig(diag),
+                features.first,
+                features.second)
           }
         }
 
@@ -482,7 +654,8 @@ class ArDepthRenderer(
 
   private fun openSession() {
     // A renderer instance can serve multiple scans: none of the previous
-    // session's freshness, depth, loop-closure, or config-log state may leak.
+    // session's freshness, depth, loop-closure, feature-point, or config-log
+    // state may leak.
     lastRawDepthTs = 0L
     depthSeen = false
     freshDepthSeen = false
@@ -491,6 +664,9 @@ class ArDepthRenderer(
     loopNotified = false
     loggedAppliedConfig = false
     appliedCameraConfigJson = null
+    // Tracked-feature accumulation starts empty with the session (the plugin's
+    // published snapshot is cleared with it).
+    resetFeatureCloud()
     // …nor its provisional-object overlay: a fresh session draws nothing
     // until Dart publishes new objects for THIS scan.
     plugin.clearLiveOverlay()
@@ -572,6 +748,9 @@ class ArDepthRenderer(
     plugin.glSession?.close()
     plugin.glSession = null
     sessionPaused = false
+    // Feature accumulation belongs to the closed session — clear both the
+    // GL-thread accumulator and the plugin's published snapshot.
+    resetFeatureCloud()
     // EVERY close path funnels through here (finish handshake, cancel,
     // dispose): the Continue gate is cleared with the session it belonged to.
     plugin.glAckSessionClosed()
@@ -761,6 +940,64 @@ class ArDepthRenderer(
     ovTriVerts = totalTriVerts
   }
 
+  // ── world-point preview (whole camera view, room-anchored) ───────────────
+
+  /**
+   * Draw the uploaded snapshot points (the SAME [ptVbo] upload the inset
+   * reads) as GL_POINTS with the ARCore camera's view/projection: the surface
+   * stays fixed in the room while the phone moves, across the WHOLE camera
+   * view. Runs ON THE GL THREAD between the camera background and the
+   * provisional-object overlay, ONLY while tracking (the view matrix is
+   * meaningless otherwise) and only when the snapshot has points.
+   *
+   * Blending on, depth test OFF and depth mask OFF — exactly the overlay
+   * pass's discipline: the points paint over the camera image and must never
+   * leave depth values behind for the inset. State hygiene is the overlay
+   * pass's too — every enabled vertex-attrib array is disabled again, the
+   * ARRAY_BUFFER binding returns to 0, blend and depth mask are restored. A
+   * dedicated program and a VAO-free setup keep the inset's program/buffers
+   * untouched (the shared ptVbo is only ever READ here, never rebound to new
+   * storage — the upload still happens solely in [uploadPoints]).
+   */
+  private fun drawWorldPoints(camera: Camera) {
+    // User switch OFF (Details panel) → the pass never runs: the frame is
+    // byte-identical to the pre-feature one.
+    if (!plugin.liveSurfacePreview) return
+    // Nothing to draw until the first snapshot upload (done by drawPointInset).
+    if (ptCount == 0) return
+    // The same calls the overlay pass uses, so the points line up with the
+    // camera image: the session world → camera view, and the camera-image-FOV
+    // projection for the current display geometry (setDisplayGeometry ran at
+    // the top of this frame).
+    camera.getViewMatrix(wpView, 0)
+    camera.getProjectionMatrix(wpProj, 0, OVERLAY_NEAR_CLIP, OVERLAY_FAR_CLIP)
+    Matrix.multiplyMM(wpMvp, 0, wpProj, 0, wpView, 0)
+
+    GLES20.glUseProgram(wpProgram)
+    GLES20.glUniformMatrix4fv(wpMvpLoc, 1, false, wpMvp, 0)
+    GLES20.glUniform1f(wpSizeLoc, WorldPointPreview.pointSize(wpDensity))
+    GLES20.glUniform1f(wpAlphaLoc, WorldPointPreview.POINT_ALPHA)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glDepthMask(false)
+
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
+    GLES20.glVertexAttribPointer(wpPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
+    GLES20.glVertexAttribPointer(wpColor, 3, GLES20.GL_FLOAT, false, 24, 12)
+    GLES20.glEnableVertexAttribArray(wpPosition)
+    GLES20.glEnableVertexAttribArray(wpColor)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
+    GLES20.glDisableVertexAttribArray(wpPosition)
+    GLES20.glDisableVertexAttribArray(wpColor)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+    // Restore the state the neighbouring passes expect (the overlay pass's
+    // hygiene): the background expects no depth test, the inset clears and
+    // depth-tests its own viewport, the overlay toggles blend itself.
+    GLES20.glDepthMask(true)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
   // ── fused-point preview (bottom-left inset) ─────────────────────────────
 
   // Cloud bounds, updated on every snapshot upload (GL thread only).
@@ -868,18 +1105,21 @@ class ArDepthRenderer(
   // ── LIVE VECTORIZE planes (GL thread only) ────────────────────────────────
 
   /**
-   * Collect the currently TRACKING ARCore planes into pure [LivePlane]
-   * snapshots and publish them to the plugin. Runs ON THE GL THREAD — the
-   * only thread allowed to touch the session — once per snapshot cadence
-   * (requested by the fusion worker's snapshot callback), never per frame.
-   * The worker later reads the plugin's volatile list through
+   * Collect the currently TRACKING ARCore planes and the camera pose into one
+   * pure [LiveSceneSnapshot] and publish it to the plugin. Runs ON THE GL
+   * THREAD — the only thread allowed to touch the session — once per snapshot
+   * cadence (requested by the fusion worker's snapshot callback), never per
+   * frame. The worker later reads the plugin's volatile snapshot through
    * [ScanFusion.livePlanesProvider]; ARCore is never called from the worker.
-   * Subsumed planes (fully contained in another) are skipped, matching
+   * The camera position and forward direction (−Z of the camera pose) ride in
+   * the SAME immutable snapshot, taken at the same instant as the planes, so
+   * an aim-to-fit preview can never mix frames. Subsumed planes (fully
+   * contained in another) are skipped, matching
    * [StructuraCapturePlugin.collectPlanesJson] — they are duplicates for
    * fitting. The small per-event allocation (≤16 tiny maps) is the wholesale
    * immutable replacement the channel contract asks for.
    */
-  private fun publishLivePlanes(session: Session) {
+  private fun publishLivePlanes(session: Session, camera: Camera) {
     try {
       val planes = ArrayList<LivePlane>()
       for (p in session.getAllTrackables(Plane::class.java)) {
@@ -893,7 +1133,19 @@ class ArDepthRenderer(
             cx = c[0].toDouble(), cy = c[1].toDouble(), cz = c[2].toDouble(),
             sortKey = System.identityHashCode(p)))
       }
-      plugin.publishLivePlanes(planes)
+      // Camera pose at the SAME instant as the planes: world-space position
+      // and the forward direction (the pose's −Z axis — the way the camera
+      // looks).
+      val pose = try { camera.pose } catch (_: Exception) { null }
+      val position = pose?.translation?.let { t ->
+        doubleArrayOf(t[0].toDouble(), t[1].toDouble(), t[2].toDouble())
+      }
+      val forward = pose?.let {
+        val f = it.rotateVector(floatArrayOf(0f, 0f, -1f))
+        doubleArrayOf(f[0].toDouble(), f[1].toDouble(), f[2].toDouble())
+      }
+      plugin.publishLiveScene(LiveSceneSnapshot(
+          planes, cameraPosition = position, cameraForward = forward))
     } catch (t: Throwable) {
       // Never kill the GL thread; the next cadence refreshes again.
       FusionLog.w(TAG, "live planes collection failed: ${t.message}")
@@ -1317,6 +1569,30 @@ class ArDepthRenderer(
         uniform vec4 uColor;
         void main() {
           gl_FragColor = uColor;
+        }
+    """
+
+    // World-point preview: position + colour per point, point size and alpha
+    // as uniforms fed from the named [WorldPointPreview] constants.
+    private const val WP_VERTEX = """
+        attribute vec3 aPosition;
+        attribute vec3 aColor;
+        uniform mat4 uMVP;
+        uniform float uSize;
+        varying vec3 vColor;
+        void main() {
+          gl_Position = uMVP * vec4(aPosition, 1.0);
+          gl_PointSize = uSize;
+          vColor = aColor;
+        }
+    """
+
+    private const val WP_FRAGMENT = """
+        precision mediump float;
+        uniform float uAlpha;
+        varying vec3 vColor;
+        void main() {
+          gl_FragColor = vec4(vColor, uAlpha);
         }
     """
   }

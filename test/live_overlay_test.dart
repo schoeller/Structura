@@ -29,6 +29,7 @@ void main() {
       VectorClass.wall => Vector3(1, 0, 0),
       VectorClass.sheetPile => Vector3(0, 0, 1),
       VectorClass.unclassifiedPlane => Vector3(0, 0, 1),
+      VectorClass.ceiling => Vector3(0, 1, 0),
     }.normalized();
     return PrimitiveObject(
       id: id ?? 'live-p${cls.name}',

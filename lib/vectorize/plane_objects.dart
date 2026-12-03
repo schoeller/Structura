@@ -17,8 +17,18 @@ import 'package:vector_math/vector_math_64.dart';
 /// Geometry alone never assigns [VectorClass.road] — roads lie at ground
 /// level, so height cannot separate them from ground; road is a user tag at
 /// review time until Phase 4 (brief, Phase 1 step 2, decision D2).
-/// Append-only: later phases add column, pipeline, trench.
-enum VectorClass { ground, road, wall, sheetPile, unclassifiedPlane }
+/// Append-only: later phases add column, pipeline, trench. `ceiling` was
+/// added when a real 6.5 × 7.5 m room scan fitted its ceiling and dropped
+/// it into `unclassifiedPlane` — a room's ceiling is a measured surface,
+/// not an "other".
+enum VectorClass {
+  ground,
+  road,
+  wall,
+  sheetPile,
+  unclassifiedPlane,
+  ceiling,
+}
 
 /// Parametric primitive kind. Phase 4 adds cylinder and profile.
 enum PrimitiveKind { plane }
@@ -149,6 +159,7 @@ class PrimitiveObject {
     required this.bboxExtent,
     this.ripplePeriod,
     this.rippleAmplitude,
+    this.thicknessMeters,
   });
 
   /// Deterministic id: `'$scanId-p$seedIndex'` for plane fits.
@@ -217,6 +228,16 @@ class PrimitiveObject {
   /// signed distances (metres), when the ripple is measurable.
   final double? rippleAmplitude;
 
+  /// Walls and ceilings, and only when the merge united pieces of ONE thick
+  /// surface: the gap between the extreme member planes (metres). Null for
+  /// every single-plane object and for coplanar merges (the pieces' planes
+  /// agree, so there is no thickness to report). A real interior wall's two
+  /// faces sit ~66 mm apart, and pieces of one drift-tilted ceiling differ
+  /// in height by up to ~0.3 m — the distance band alone cannot span either,
+  /// which is why the merge carries this field (see `plane_fit.dart`,
+  /// `maxThickWallGapMeters` / `maxThickCeilingGapMeters`).
+  final double? thicknessMeters;
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'class': cls.name,
@@ -238,12 +259,14 @@ class PrimitiveObject {
         'bboxExtent': _v3(bboxExtent),
         if (ripplePeriod != null) 'ripplePeriod': _finite(ripplePeriod!),
         if (rippleAmplitude != null) 'rippleAmplitude': _finite(rippleAmplitude!),
+        if (thicknessMeters != null)
+          'thicknessMeters': _finite(thicknessMeters!),
       };
 
   /// Tolerant parse: unknown enum names degrade to the neutral member,
   /// missing numbers read as 0, missing booleans as false, missing optional
-  /// ripple values as null. Never throws — old files, newer files (e.g. a
-  /// future `column` class) and corrupt files all load as data.
+  /// ripple/thickness values as null. Never throws — old files, newer files
+  /// (e.g. a future `column` class) and corrupt files all load as data.
   factory PrimitiveObject.fromJson(Object? json) {
     if (json is! Map) return PrimitiveObject._neutral();
     final outline = <Vector3>[];
@@ -294,6 +317,7 @@ class PrimitiveObject {
       bboxExtent: _vector3(json['bboxExtent']),
       ripplePeriod: _numOrNull(json['ripplePeriod']),
       rippleAmplitude: _numOrNull(json['rippleAmplitude']),
+      thicknessMeters: _numOrNull(json['thicknessMeters']),
     );
   }
 
@@ -348,12 +372,85 @@ class PlaneFitOptions {
   static const int defaultMinRegionPoints = 50;
 
   /// A plane is "near-horizontal" (ground candidate) when its tilt from
-  /// vertical is within this of 90°. Unvalidated until device-tested.
-  static const double defaultGroundMaxTiltDeg = 15.0;
+  /// vertical is within this of 90° AND its centroid sits in the lower half
+  /// of the mesh's height range. 25°: a real 3 × 3.1 × 5.4 m room scan,
+  /// captured with the phone pointed at the ceiling, fitted its ceiling as
+  /// patches tilted up to ~20° from horizontal — tracking drift while the
+  /// phone points up — and the previous 15° left nearly all of them
+  /// `unclassifiedPlane`. Unvalidated beyond this recording.
+  static const double defaultGroundMaxTiltDeg = 25.0;
+
+  /// A plane is a ceiling candidate when its tilt from vertical is within
+  /// this of 90° AND its centroid sits in the upper half of the mesh's
+  /// height range (above mid-height). Same evidence as
+  /// [defaultGroundMaxTiltDeg]: the drift-tilted real ceiling reached ~20°
+  /// from horizontal. Unvalidated beyond this recording.
+  static const double defaultCeilingMaxTiltDeg = 25.0;
 
   /// A plane is "near-vertical" (wall candidate) when its tilt from vertical
-  /// is at most this. Unvalidated until device-tested.
+  /// is at most this. Kept at 15° — drift-tilted surfaces beyond this are
+  /// still walls when [defaultWallMaxDriftTiltDeg] accepts them.
+  /// Unvalidated until device-tested.
   static const double defaultWallMaxTiltDeg = 15.0;
+
+  /// A plane tilted up to this from vertical ALSO classes wall when its
+  /// centroid lies between the lower and upper quarters of the mesh's
+  /// height range (so it is neither a floor nor a ceiling candidate).
+  /// 25°: the same ceiling-pointed room scan's drift tilted surfaces off
+  /// the strict 15° wall band without making them floors or ceilings.
+  /// Unvalidated beyond this recording.
+  static const double defaultWallMaxDriftTiltDeg = 25.0;
+
+  // ── height-band classing (applied only after every exact tilt rule
+  //    above failed) ────────────────────────────────────────────────────────
+
+  /// The mesh's y-range share above which a centroid counts as the room's
+  /// TOP band: a plane whose centroid sits at or above
+  /// `maxY − fraction × heightRange` classes ceiling when every exact tilt
+  /// rule passed it by, provided it is within [ceilingMaxBandTiltDeg] of
+  /// horizontal. Evidence: on the real ceiling-pointed room scan
+  /// (test/fixtures/ceiling_scan_points.f32) tracking drift bent the
+  /// largest ceiling fragments 26–36° from horizontal, so tilt-only
+  /// classing left four of them `unclassifiedPlane` — a ceiling is the
+  /// room's TOP surface even where it slopes (sloped ceilings, vaults).
+  /// 0.30 keeps a clear middle band (with [heightBandGroundFraction]'s
+  /// 0.25) where a near-horizontal surface is furniture, not the room.
+  /// Unvalidated beyond this recording.
+  static const double heightBandCeilingFraction = 0.30;
+
+  /// The mesh's y-range share below which a centroid counts as the room's
+  /// BOTTOM band: a plane whose centroid sits at or below
+  /// `minY + fraction × heightRange` classes ground when every exact tilt
+  /// rule passed it by, provided it is within [groundMaxBandTiltDeg] of
+  /// horizontal — a floor is the room's BOTTOM surface even where it
+  /// slopes (ramps). Same recording as [heightBandCeilingFraction].
+  /// Unvalidated beyond this recording.
+  static const double heightBandGroundFraction = 0.25;
+
+  /// Tilt from HORIZONTAL tolerated by the ceiling height-band rule — the
+  /// drift-bent fragments measured 26–36° (see
+  /// [heightBandCeilingFraction]); 45° leaves headroom above that while
+  /// still refusing to call a genuinely steep surface "the room's top".
+  /// Unvalidated beyond this recording.
+  static const double ceilingMaxBandTiltDeg = 45.0;
+
+  /// Tilt from HORIZONTAL tolerated by the ground height-band rule —
+  /// deliberately tighter than the ceiling band's
+  /// [ceilingMaxBandTiltDeg]: floors slope less; a steeper low surface is
+  /// a ramp or pit wall and stays unclassified (the wall band below may
+  /// still take it). Unvalidated beyond this recording.
+  static const double groundMaxBandTiltDeg = 30.0;
+
+  /// Tilt from VERTICAL tolerated by the wall height-band rule: a plane
+  /// whose centroid sits in the MIDDLE band (above the ground band, below
+  /// the ceiling band) classes wall when every exact rule passed it by. A
+  /// mid-band centroid already argues "wall or furniture"; up to 40° of
+  /// vertical drift keeps the wall reading (the same recording's drift
+  /// wall measured ≈22°), while beyond it — and for any near-horizontal
+  /// middle-band surface such as a table top, which fails every band's
+  /// position test — the object stays `unclassifiedPlane`. Unvalidated
+  /// beyond this recording.
+  static const double wallMaxBandTiltDeg = 40.0;
 
   /// Minimum in-plane long/short extent ratio for a sheet-pile candidate.
   /// Unvalidated until device-tested.
@@ -390,7 +487,9 @@ class PlaneFitOptions {
   double voxelSizeMeters = defaultVoxelSizeMeters;
   int minRegionPoints = defaultMinRegionPoints;
   double groundMaxTiltDeg = defaultGroundMaxTiltDeg;
+  double ceilingMaxTiltDeg = defaultCeilingMaxTiltDeg;
   double wallMaxTiltDeg = defaultWallMaxTiltDeg;
+  double wallMaxDriftTiltDeg = defaultWallMaxDriftTiltDeg;
   double sheetPileMinAspectRatio = defaultSheetPileMinAspectRatio;
   double sheetPileMinAreaM2 = defaultSheetPileMinAreaM2;
   double rippleMinAmplitudeMeters = defaultRippleMinAmplitudeMeters;

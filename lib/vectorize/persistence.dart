@@ -228,6 +228,7 @@ String vectorClassLabel(VectorClass cls) => switch (cls) {
       VectorClass.road => 'Road',
       VectorClass.wall => 'Wall',
       VectorClass.sheetPile => 'Sheet pile (candidate)',
+      VectorClass.ceiling => 'Ceiling',
       VectorClass.unclassifiedPlane => 'Unclassified plane',
     };
 
@@ -237,5 +238,6 @@ String vectorClassLayerSuffix(VectorClass cls) => switch (cls) {
       VectorClass.road => 'ROAD',
       VectorClass.wall => 'WALL',
       VectorClass.sheetPile => 'SHEETPILE',
+      VectorClass.ceiling => 'CEILING',
       VectorClass.unclassifiedPlane => 'UNCLASSIFIED',
     };
