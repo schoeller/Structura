@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Release: **v0.10.0** (vectorize Phase 2 — live fit during the scan; not yet device-validated).
+Date: 2026-12-02 · Release: **v0.11.0** (vectorize Phase 3 + review fixes; not yet device-validated).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -114,6 +114,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.8.0 | scan precision: half weight for frames without confidence data, distance-scaled edge threshold, pose/depth time gate, voxel-grid fill warning; Object preset uses every depth pixel; per-preset post-processing; viewer action 'Straighten walls' (Room, with undo); opt-in 'Flatter walls (experimental)' switch (Room, Android; VOXEL_CENTER integration); report 'Accuracy' section (wall flatness, tilt, right angles, wall-to-wall, loop check, scale status, depth usable). Reference fixtures regenerated for the edge-threshold change. Not yet device-validated |
 | v0.9.0 | Vectorize Phase 1 (flag `vectorizePlanes`, default OFF): plane objects fitted to the processed mesh after a scan — ground, wall, sheet-pile candidate, unclassified plane; road is a user tag. Saved as `primitives.json` beside the scan, included in the review bundle, shown in the report, exported to DXF and IFC 4x3. 'Straighten walls' snaps to the fitted planes when objects exist. DXF export fixes (3D polylines, plane rectangles, layer table, units). Decisions and unvalidated thresholds in DECISIONS.md. Not yet device-validated |
 | v0.10.0 | Vectorize Phase 2 (Android, Room scans; flag `liveVectorize`, default OFF): planes are fitted about once a second during the scan from a bounded point snapshot; the scan screen shows a verdict on whether more scanning is needed and why; the report notes when the live fit first judged the scan complete. iOS has no live point stream yet (deferred). Not yet device-validated |
+| v0.11.0 | Vectorize Phase 3 (Android): provisional planes drawn as translucent shapes in the camera view; drift handling (dim and refit on tracking loss and on loop closure; correction at finish). Fixes from a full code review: recordings no longer lost at scan start, LAS point layout, damaged scans open without crashing, scan overwrite after a failed checkpoint, camera left on after Done, and others listed in 'Known issues from the code review'. Not yet device-validated |
 
 ## 6. Open work (priority order)
 
