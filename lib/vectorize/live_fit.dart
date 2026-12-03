@@ -108,6 +108,7 @@ class LiveFitInput {
     required this.positions,
     this.planes = const [],
     this.previousObjects = const [],
+    this.featurePoints,
   });
 
   /// The snapshot's `liveSeq` (monotonic; equal-or-lower snapshots are stale).
@@ -121,6 +122,11 @@ class LiveFitInput {
 
   /// The previous fit's objects — the warm-start seeds.
   final List<PrimitiveObject> previousObjects;
+
+  /// Tracked feature points (xyz) from the same snapshot: sparse, outlier-
+  /// filtered points from the phone's own tracking. They anchor the fit with a
+  /// wider band and double weight but can never form an object alone.
+  final Float32List? featurePoints;
 }
 
 // ── the fit ──────────────────────────────────────────────────────────────────
@@ -176,6 +182,7 @@ List<PrimitiveObject> fitLivePlanes(
       sourcePass: FitSource.live,
       fittedMesh: FittedMesh.processed,
       scanId: liveFitScanId,
+      featurePoints: input.featurePoints,
     );
     return List.unmodifiable(fit.objects);
   } catch (_) {

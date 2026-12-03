@@ -231,22 +231,26 @@ void main() {
       (tester) async {
     await pumpRecording(tester);
 
-    await tester.pump(const Duration(seconds: 2));
-    expect(find.text('0:02'), findsOneWidget);
+    // The stabilising window (1.5 s) runs first: the elapsed clock stays at
+    // 0:00 until tracking has held continuously, then starts from zero.
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(find.text('0:00'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('0:01'), findsOneWidget);
 
     await tester.tap(find.text('Pause'));
     await tester.pump();
     expect(find.text('Resume'), findsOneWidget);
     expect(find.text('Paused'), findsOneWidget); // chip label
     await tester.pump(const Duration(seconds: 3));
-    expect(find.text('0:02'), findsOneWidget); // frozen while paused
+    expect(find.text('0:01'), findsOneWidget); // frozen while paused
 
     await tester.tap(find.text('Resume'));
     await tester.pump();
     expect(find.text('Pause'), findsOneWidget);
     expect(find.text('Recording'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
-    expect(find.text('0:03'), findsOneWidget);
+    expect(find.text('0:02'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
@@ -1198,6 +1202,20 @@ void main() {
     }
     expect(find.text('900 pts'), findsOneWidget);
 
+    // Let the stabilising window run out (the clock's first 1.5 s): the
+    // ordinary recording guidance takes over afterwards. Fake time moves
+    // here, so every LATER event must be delivered through real event-loop
+    // windows again — the same discipline as the wait above.
+    await tester.pump(const Duration(milliseconds: 1600));
+    Future<void> deliver() async {
+      for (var attempt = 0; attempt < 16; attempt++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+    }
+
     // Below 0.8: no warning — the normal recording guidance shows.
     expect(find.textContaining('Scan almost full'), findsNothing);
     expect(find.textContaining('Scan is full'), findsNothing);
@@ -1209,7 +1227,7 @@ void main() {
     // 0.85: the almost-full warning REPLACES the coverage guidance line —
     // one message at a time.
     sink!.success(<Object?, Object?>{'vertexCount': 900, 'voxelFill': 0.85});
-    await tester.pump();
+    await deliver();
     expect(find.textContaining('Scan almost full'), findsOneWidget);
     expect(
       find.text('Move slowly sideways to cover every surface'),
@@ -1223,14 +1241,14 @@ void main() {
       'voxelFill': 1.0,
       'voxelCapReached': true,
     });
-    await tester.pump();
+    await deliver();
     expect(find.textContaining('Scan is full'), findsOneWidget);
     expect(find.textContaining('Scan almost full'), findsNothing);
 
     // A later event WITHOUT the voxel keys (an iOS-style event on the same
     // stream) keeps the last known state — the grid cannot un-fill.
     sink!.success(<Object?, Object?>{'vertexCount': 950});
-    await tester.pump();
+    await deliver();
     expect(find.textContaining('Scan is full'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
@@ -1455,6 +1473,9 @@ void main() {
     expect(fits, 2);
     expect(startArgs.single['liveVectorize'], isTrue);
 
+    // The stabilising window runs out before the verdict line leads the HUD.
+    await tester.pump(const Duration(milliseconds: 1600));
+
     // The verdict IS the guidance line (voxel warning absent). The event
     // reports ceiling coverage 0.5 but no ceiling plane has been fitted, so
     // the verdict says the ceiling has not resolved yet.
@@ -1525,8 +1546,10 @@ void main() {
         reason: 'flag-off captures keep the exact wire format',);
     expect(find.text('No ceiling captured yet — tilt the phone up.'),
         findsNothing,);
-    // The ordinary coverage guidance leads instead (sectors uniform, floor
-    // and ceiling covered → the default chip guidance).
+    // The stabilising window runs out first; the ordinary coverage guidance
+    // leads instead afterwards (sectors uniform, floor and ceiling covered →
+    // the default chip guidance).
+    await tester.pump(const Duration(milliseconds: 1600));
     expect(find.text('Move slowly sideways to cover every surface'),
         findsOneWidget,);
 

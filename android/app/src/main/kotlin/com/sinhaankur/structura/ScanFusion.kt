@@ -157,7 +157,7 @@ class ScanFusion(
     /**
      * Planes snapshot provider: returns the GL thread's latest published list
      * of tracked ARCore planes ([LivePlane], immutable, replaced wholesale —
-     * see [StructuraCapturePlugin.publishLivePlanes]). The worker reads it
+     * see [StructuraCapturePlugin.publishLiveScene]). The worker reads it
      * through this seam so [ScanFusion] stays ARCore-free; ARCore is NEVER
      * touched from the worker thread.
      */

@@ -1,6 +1,7 @@
 package com.sinhaankur.structura
 
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
@@ -92,6 +93,19 @@ object Recording {
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
+
+    /**
+     * Minimum interval (ms) between durable-media syncs while a recording is
+     * OPEN — a real 60 s room scan recorded `fd.sync()` per frame at
+     * ~1.5 s/frame (recordMsAvg 1494 ms), starving the fusion worker. Frames
+     * now land in a buffered stream and reach durable storage at most once per
+     * this interval, plus ALWAYS at [RecordingWriter.close] before the atomic
+     * rename. Crash-safety trade-off (honest contract): if the process is
+     * killed mid-recording, up to the last interval of frames may be lost —
+     * the `.partial` salvage path still recovers every byte that reached the
+     * filesystem, and a CLOSED recording is always fully durable.
+     */
+    const val recordingSyncIntervalMs = 5000L
 }
 
 class RecordingStats(
@@ -117,22 +131,56 @@ fun interface RecordingStreamFactory {
 
 private val defaultRecordingStreamFactory = RecordingStreamFactory { FileOutputStream(it) }
 
+/** Buffered-writer size for recording appends (bytes): a real frame block is
+ *  ~0.1–0.5 MB (depth + confidence + YUV), so 1 MiB holds at least one frame
+ *  and turns a whole frame append into memory copies between syscalls. */
+private const val RECORDING_BUFFER_BYTES = 1 shl 20
+
+/**
+ * Durable-media flush seam: forces everything already WRITTEN to the
+ * recording's stream toward physical storage. Production uses the backing
+ * FileOutputStream's `fd.sync()`; JVM tests inject a counting hook so the
+ * sync POLICY is testable without a real filesystem.
+ */
+fun interface RecordingSync {
+    fun sync()
+}
+
 /**
  * A complete STR2 is an exact record of all packets accepted for fusion. Any
  * append or finalization failure leaves only a `.partial` salvage artifact.
+ *
+ * DURABILITY CONTRACT (deliberately weakened for speed, honestly labelled):
+ * frames are written into a buffered stream and reach durable storage at most
+ * once every [Recording.recordingSyncIntervalMs] — plus ALWAYS at [close],
+ * before the atomic rename, so a successfully CLOSED recording is complete
+ * and durable. If the process is KILLED mid-recording, up to the last sync
+ * interval of frames may be lost from the `.partial` file; the existing
+ * salvage reader recovers whatever reached the filesystem.
  */
 class RecordingWriter(
     finalPath: String,
     private val linkJson: String? = null,
     private val streamFactory: RecordingStreamFactory = defaultRecordingStreamFactory,
+    /** Injectable durable-flush hook; default is the FileOutputStream fd. */
+    private val syncHook: RecordingSync? = null,
+    /** Minimum interval between mid-recording syncs (see the Recording constant). */
+    private val syncIntervalMs: Long = Recording.recordingSyncIntervalMs,
+    /** Millisecond clock for the sync cadence (injectable for tests). */
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : Closeable {
     private val finalFile = File(finalPath)
     private val partialFile = File(finalPath + Recording.PARTIAL_EXTENSION)
+    private val rawOut: OutputStream
+    /** Frames land in a buffer: the per-append cost is a memory copy, not a syscall storm. */
     private val out: OutputStream
     private var frames = 0
     private var bytes = 8L
     private var settingsWritten = false
     private var closed = false
+    /** Clock reading of the last durable sync — initialized at open, so the
+     *  first periodic sync happens ~one interval after recording starts. */
+    private var lastSyncMs = 0L
     val stats = RecordingStats()
 
     init {
@@ -141,7 +189,9 @@ class RecordingWriter(
             throw IOException("cannot replace existing recording: $finalPath")
         }
         if (partialFile.exists()) partialFile.delete()
-        out = streamFactory.open(partialFile)
+        rawOut = streamFactory.open(partialFile)
+        out = BufferedOutputStream(rawOut, RECORDING_BUFFER_BYTES)
+        lastSyncMs = clockMs()
         try {
             val head = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
             head.putInt(Recording.MAGIC)
@@ -154,6 +204,26 @@ class RecordingWriter(
             try { out.close() } catch (_: Throwable) {}
             throw t
         }
+    }
+
+    /** Flush buffered bytes to the OS and force them toward durable storage. */
+    private fun durableSync() {
+        out.flush()
+        try {
+            (syncHook ?: defaultSync)?.sync()
+        } finally {
+            lastSyncMs = clockMs()
+        }
+    }
+
+    /** Lazily resolved: the backing FileOutputStream's fd.sync(), when there is one. */
+    private val defaultSync: RecordingSync? get() =
+        (rawOut as? FileOutputStream)?.fd?.let { fd -> RecordingSync { fd.sync() } }
+
+    /** Mid-recording sync policy: at most one durable flush per interval. */
+    private fun maybeSync() {
+        if (syncIntervalMs <= 0L) return
+        if (clockMs() - lastSyncMs >= syncIntervalMs) durableSync()
     }
 
     fun writeSettings(settings: CaptureSettings) {
@@ -206,6 +276,9 @@ class RecordingWriter(
             bytes += 8 + block.size + 8
             stats.framesWritten.set(frames.toLong())
             stats.bytesWritten.set(bytes)
+            // Speed contract: buffered by default; durable at most once per
+            // recordingSyncIntervalMs (always again at close).
+            maybeSync()
             return crc
         } catch (t: Throwable) {
             stats.appendFailures.incrementAndGet()
@@ -244,9 +317,10 @@ class RecordingWriter(
             foot.putInt(Recording.FOOTER)
             out.write(foot.array())
             bytes += 4
-            out.flush()
             stats.bytesWritten.set(bytes)
-            (out as? FileOutputStream)?.fd?.sync()
+            // ALWAYS durable before the atomic rename: a closed recording must
+            // survive a power loss as a complete file (see the class contract).
+            durableSync()
             out.close()
             try {
                 java.nio.file.Files.move(

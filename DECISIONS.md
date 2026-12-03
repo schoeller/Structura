@@ -272,3 +272,65 @@ and unvalidated beyond it.
 - On the real corridor points (4,795-point slice) the live fit now finds the
   floor and the 11 m wall (499 and 463 points) in under 50 ms on a desktop;
   the opposite wall and the ceiling are not in the data and cannot be found.
+
+## Scan quality batch — measured on three real recordings (this session)
+
+Evidence: three real scans made with a Pixel 7a (depth from motion): a 20 m
+corridor, a 6.5 × 7.5 m room, and a 3 × 3.1 × 5.4 m room scanned with the
+phone pointed at the ceiling. Each was replayed offline and the fitter was run
+on the resulting meshes. Every value below is validated on these recordings
+and unvalidated beyond them.
+
+### D10 — Recording no longer syncs to storage on every frame
+- The frame recording called the storage sync once per frame, which took about
+  1.5 s per frame and left the scan engine roughly a minute behind the camera
+  over a 60 s scan.
+- It now syncs every 5 s and always when the recording closes. If the app is
+  killed during a recording, up to the last five seconds of frames may be
+  lost; a closed recording is complete.
+- The recorded bytes are unchanged. The saving has to be confirmed on a phone.
+
+### D11 — Tracked feature points
+- The phone's tracked points are collected with outlier filtering, in the same
+  way as the reference approach: a point counts after five frames, samples far
+  from the cluster are discarded, the representative position is the mean.
+- They anchor the plane fit with a wider band and double weight, but cannot
+  form an object on their own. They are also used by the aim-to-fit preview.
+
+### D12 — Ceiling class and height-band classing
+- There is now a ceiling class. A ceiling is exported as a roof slab in IFC.
+- The ceiling of the third scan is bent by 26° to 36° in places by tracking
+  drift. Classing therefore uses the room's height range as well as tilt: a
+  surface in the top 30% of the height and within 45° of horizontal is a
+  ceiling; in the bottom 25% and within 30°, a floor; in between and within
+  40° of vertical, a wall. Steeper surfaces and flat surfaces in the middle of
+  the room stay unclassified.
+- A plane in the middle of the room tilted 30° from vertical is therefore now
+  a wall (it was unclassified before).
+
+### D13 — Merging and its cap
+- Overlapping pieces of one thick surface merge into one object that reports
+  its thickness. Pieces of one ceiling that are tilted differently merge too.
+- A chain of merges is capped at 0.50 m of total thickness: without the cap, a
+  corridor scan produced an 84 cm thick "wall".
+
+### D14 — Aim-to-fit preview and stabilising phase
+- While scanning, a plane is fitted to the points near the centre of the
+  screen on every update and drawn immediately, with a line naming it.
+- Capture starts after tracking has been stable for 1.5 s. The elapsed timer
+  starts after that window.
+
+### D15 — Graphics processor
+- The 3D view hands all triangles to the graphics processor in one call.
+  Drawing took 68 ms per frame for 60,000 triangles before and 14 ms after, in
+  the test environment on a desktop. Full surfaces are shown up to 400,000
+  triangles (the limit was 60,000).
+- While scanning, the scanned surface is drawn as points fixed in the room
+  across the whole camera view, on by default and remembered in the settings.
+- Scan-engine maths was not moved to the graphics processor: frame fitting
+  takes under 2 ms of a 33 ms budget, so the measurements do not justify it.
+
+### Results of the fitter on the three recordings
+- Corridor: one long wall with 7,542 points, the floor with 5,982.
+- Room: one ceiling, one floor, seven wall pieces.
+- Ceiling scan: three ceilings (the largest with 1,142 points), five walls.

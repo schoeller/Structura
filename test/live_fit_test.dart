@@ -99,7 +99,7 @@ void main() {
         {
           VectorClass.ground, // floor: near-horizontal, below mid-height
           VectorClass.wall,
-          VectorClass.unclassifiedPlane, // ceiling: horizontal, above mid
+          VectorClass.ceiling, // ceiling: horizontal, above mid
         },
       );
       for (final o in objects) {

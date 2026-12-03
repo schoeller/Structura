@@ -36,6 +36,12 @@ import '../vectorize/plane_objects.dart';
 ///     IfcRelContainedInSpatialStructure.RelatedElements to SET OF
 ///     IfcProduct, so a geometric IfcRoad contained in the storey is
 ///     schema-valid (validated with IfcOpenShell).
+///   • ceiling → IfcSlab, PredefinedType .ROOF. ROOF is a member of
+///     IfcSlabTypeEnum in IFC4X3_ADD2 (validated with IfcOpenShell: the
+///     enum lists APPROACH_SLAB, BASESLAB, FLOOR, LANDING, PAVING, ROOF,
+///     SIDEWALK, TRACKSLAB, WEARING, USERDEFINED, NOTDEFINED, and a
+///     .ROOF. slab opens and round-trips clean) — a scanned ceiling slab
+///     reads in BIM tools as the surface the room hangs under.
 ///   • unclassifiedPlane → IfcBuildingElementProxy, PredefinedType
 ///     .USERDEFINED., ObjectType 'Structura unclassified plane'.
 ///
@@ -169,6 +175,7 @@ Uint8List encodeIfcPlanes(Scan scan) {
     // the safe fallback for any class this export does not know.
     final (keyword, objectType, predefined) = switch (o.cls) {
       VectorClass.ground => ('IFCSLAB', 'Ground', '.FLOOR.'),
+      VectorClass.ceiling => ('IFCSLAB', 'Ceiling', '.ROOF.'),
       VectorClass.wall => ('IFCWALL', 'Wall', '.STANDARD.'),
       VectorClass.sheetPile => (
         'IFCPILE',

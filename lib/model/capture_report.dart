@@ -810,12 +810,14 @@ class VectorObjectRow {
   }
 }
 
-/// The summary line: "N vector objects (planes): G ground, W walls, S
-/// sheet-pile candidates, U unclassified" — road-tagged planes add "R road"
-/// between ground and walls when present. Null for an empty list.
+/// The summary line: "N vector objects (planes): G ground, W walls, C
+/// ceilings, S sheet-pile candidates, U unclassified" — road-tagged planes
+/// add "R road" between ground and walls when present. Null for an empty
+/// list.
 String? vectorSummaryFor(List<PrimitiveObject> objects) {
   if (objects.isEmpty) return null;
-  var ground = 0, road = 0, wall = 0, sheetPile = 0, unclassified = 0;
+  var ground = 0, road = 0, wall = 0, ceiling = 0, sheetPile = 0;
+  var unclassified = 0;
   for (final o in objects) {
     switch (o.cls) {
       case VectorClass.ground:
@@ -824,6 +826,8 @@ String? vectorSummaryFor(List<PrimitiveObject> objects) {
         road++;
       case VectorClass.wall:
         wall++;
+      case VectorClass.ceiling:
+        ceiling++;
       case VectorClass.sheetPile:
         sheetPile++;
       case VectorClass.unclassifiedPlane:
@@ -834,6 +838,7 @@ String? vectorSummaryFor(List<PrimitiveObject> objects) {
     '$ground ground',
     if (road > 0) '$road road',
     '$wall walls',
+    if (ceiling > 0) '$ceiling ceilings',
     '$sheetPile sheet-pile candidates',
     '$unclassified unclassified',
   ];

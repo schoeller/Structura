@@ -325,6 +325,27 @@ class CaptureChannel {
   /// ~1 Hz (one line per fit would be noise, not diagnostics).
   bool _liveOverlayFaultLogged = false;
 
+  /// Toggle the whole-camera-view surface preview: the scanned snapshot drawn
+  /// as room-anchored points over the camera image (native
+  /// `drawWorldPoints`). Sent after every successful [start] (the native side
+  /// re-arms its default ON at start) and whenever the user flips the
+  /// Details-panel switch mid-session.
+  ///
+  /// Never throws into the UI: [MissingPluginException] (iOS, or an older
+  /// Android build without the method) and [PlatformException] are both
+  /// swallowed — a cosmetic preview toggle must never disturb a live capture
+  /// — and it is a no-op in simulate mode (there is no native view).
+  Future<void> setLiveSurfacePreview(bool enabled) async {
+    if (simulate) return;
+    try {
+      await _method.invokeMethod('setLiveSurfacePreview', {'enabled': enabled});
+    } on MissingPluginException {
+      // iOS / old builds: no preview method — silence is the contract.
+    } on PlatformException {
+      // The preview is cosmetic: a failure never disturbs the capture.
+    }
+  }
+
   /// Push one live-overlay frame (Phase 3) to the native capture view: the
   /// provisional objects' outlines, class codes and opacities in the scan
   /// world frame — see lib/vectorize/live_overlay.dart for the exact wire
@@ -568,6 +589,10 @@ class CaptureEvent {
     this.livePoints,
     this.livePlaneCount,
     this.livePlanes,
+    this.cameraPosition,
+    this.cameraForward,
+    this.liveFeatureCount,
+    this.liveFeaturePoints,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -697,6 +722,26 @@ class CaptureEvent {
   /// The ARCore planes seen now (normal + centre), for the live fit's seeds.
   final List<LivePlaneSeed>? livePlanes;
 
+  // ── aim-to-fit preview (null when the build doesn't send them — iOS,
+  //    older Android builds, or liveVectorize off; the HUD then simply never
+  //    aims and behaviour is unchanged) ──────────────────────────────────────
+  /// Camera position at the snapshot (world frame, XYZ metres) — the origin
+  /// of the aim ray for lib/vectorize/live_aim.dart.
+  final List<double>? cameraPosition;
+
+  /// Camera forward direction at the snapshot (world frame, XYZ; normalised
+  /// by the consumer) — the direction of the aim ray.
+  final List<double>? cameraForward;
+
+  /// How many XYZ points [liveFeaturePoints] carries (as the native side
+  /// counted).
+  final int? liveFeatureCount;
+
+  /// Sparse feature positions: a float32 little-endian view of the XYZ
+  /// triples packed in the `liveFeaturePoints` byte array — the aim fit's
+  /// high-trust input.
+  final Float32List? liveFeaturePoints;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     final startInfo = m['startInfo'] as Map<Object?, Object?>?;
@@ -742,6 +787,10 @@ class CaptureEvent {
       livePoints: _livePointsView(m['livePoints']),
       livePlaneCount: (m['livePlaneCount'] as num?)?.toInt(),
       livePlanes: _livePlanesFrom(m['livePlanes']),
+      cameraPosition: _vec3From(m['cameraPosition']),
+      cameraForward: _vec3From(m['cameraForward']),
+      liveFeatureCount: _intOrNull(m['liveFeatureCount']),
+      liveFeaturePoints: _livePointsView(m['liveFeaturePoints']),
     );
   }
 
@@ -790,6 +839,20 @@ class CaptureEvent {
     }
     return out;
   }
+
+  /// Decode an XYZ triple (the aim ray's pose keys) tolerantly: not a list,
+  /// or shorter than three entries → null; non-num entries read as 0 — a
+  /// malformed pose must never throw on the event thread.
+  static List<double>? _vec3From(Object? raw) {
+    if (raw is! List || raw.length < 3) return null;
+    double at(int i) => raw[i] is num ? (raw[i] as num).toDouble() : 0.0;
+    return [at(0), at(1), at(2)];
+  }
+
+  /// Tolerant int read for the aim keys: not a num → null (the pre-existing
+  /// scalar keys cast strictly; these are new and opt-in, so wrong-typed
+  /// values degrade instead of throwing on the event thread).
+  static int? _intOrNull(Object? v) => v is num ? v.toInt() : null;
 }
 
 /// Stale-snapshot gate for the live fit stream: the native side repeats the

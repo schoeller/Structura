@@ -33,23 +33,70 @@ import 'plane_objects.dart';
 ///      grows to its full extent — and never at the cost of a region
 ///      shrinking (a shrink iteration is rejected, see
 ///      [_growRefineLoop]).
-///   4. Regions below [PlaneFitOptions.minRegionPoints] are dropped.
+///   4. Regions below [PlaneFitOptions.minRegionPoints] are dropped
+///      (feature points, when the caller passes any, count double toward
+///      the support but a region still needs minRegionPoints/2 MESH
+///      points).
 ///   5. Merge: coplanar neighbouring regions — axes within
 ///      [_mergeMaxAngleDeg], plane gap below the distance band at the
 ///      midpoint of the two regions' centroids, outlines overlapping or
 ///      touching within one voxel — become ONE object (union outline,
 ///      summed inliers, combined RMS): a corridor floor reported as six
-///      pieces is one floor.
+///      pieces is one floor. Pieces of ONE THICK wall — same axis, gap up
+///      to [maxThickWallGapMeters], in-plane outlines overlapping by
+///      [thickWallMinOverlapFraction] of the smaller bounding rectangle —
+///      merge too, and the merged object reports the extreme member
+///      planes' spread as [PrimitiveObject.thicknessMeters]; a real
+///      interior wall's surface is ~66 mm thick and once came out as four
+///      overlapping wall objects. Pieces of ONE DRIFT-TILTED ceiling —
+///      near-horizontal in the upper half of the height range, axes within
+///      [PlaneFitOptions.ceilingMaxTiltDeg] of each other, gap up to
+///      [maxThickCeilingGapMeters], outlines overlapping — merge the same
+///      way: a real scan's single ceiling came out as patches of differing
+///      tilt and height (drift while the phone points up).
 ///   6. Outline: convex hull of the inliers in the plane basis, simplified
 ///      to at most 16 vertices, written back as scan-frame points.
-///   7. Classing (geometry only): near-horizontal below the scan's
-///      mid-height → ground; near-vertical → wall; near-vertical + elongated
-///      + large enough + a measurable ripple → sheetPile at halved
-///      confidence (below [_sheetPileMinConfidence] it degrades back to
-///      unclassifiedPlane); everything else → unclassifiedPlane. Road is
-///      NEVER assigned by geometry — only via the explicit user tag. Noise
-///      objects — confidence below [_minObjectConfidence] AND fewer than
-///      [_noiseInlierFactor] × minRegionPoints inliers — are dropped.
+///   7. Classing (geometry only), against the mesh's HEIGHT RANGE: within
+///      [PlaneFitOptions.groundMaxTiltDeg] of horizontal below the scan's
+///      mid-height → ground; within [PlaneFitOptions.ceilingMaxTiltDeg] of
+///      horizontal at or above mid-height → ceiling (the normal may point
+///      either way — winding is arbitrary); within
+///      [PlaneFitOptions.wallMaxTiltDeg] of vertical → wall; and, for
+///      drift, within [PlaneFitOptions.wallMaxDriftTiltDeg] of vertical
+///      with the centroid between the lower and upper quarters of the
+///      height range → wall too (a ceiling-pointed scan drifts surfaces
+///      off both bands without making them floors or ceilings). THEN, only
+///      when every exact tilt rule failed, the HEIGHT BANDS finish what
+///      drift started (real ceiling fragments bent 26–36° from
+///      horizontal): centroid in the top
+///      [PlaneFitOptions.heightBandCeilingFraction] of the range and
+///      within [PlaneFitOptions.ceilingMaxBandTiltDeg] of horizontal →
+///      ceiling (a ceiling is the room's TOP surface even where it
+///      slopes); centroid in the bottom
+///      [PlaneFitOptions.heightBandGroundFraction] and within
+///      [PlaneFitOptions.groundMaxBandTiltDeg] of horizontal → ground
+///      (floors slope less — a steeper low surface is a ramp or pit wall
+///      and stays unclassified); centroid in the middle band and within
+///      [PlaneFitOptions.wallMaxBandTiltDeg] of vertical → wall (a
+///      near-horizontal middle-band surface — a table top — fails every
+///      band's position test and stays unclassified). near-vertical +
+///      elongated + large enough + a measurable ripple →
+///      sheetPile at halved confidence (below [_sheetPileMinConfidence] it
+///      degrades back to unclassifiedPlane); everything else →
+///      unclassifiedPlane. Road is NEVER assigned by geometry — only via
+///      the explicit user tag. Noise objects — confidence below
+///      [_minObjectConfidence] AND fewer than [_noiseInlierFactor] ×
+///      minRegionPoints inliers — are dropped.
+///
+/// Feature points ([fitPlanes]' optional [featurePoints]) are sparse,
+/// outlier-filtered ARCore tracked points in the scan frame. HIGH-TRUST:
+/// they grow at 2× the distance band ([_featureBandFactor]), count double
+/// against minRegionPoints ([_featureSupportWeight]) and carry weight 2.0
+/// in the refinement ([_featureRefineWeight]); when no detected plane
+/// seeds the fit, up to 8 further seeds come from a normal histogram over
+/// their local normals ([_seedsFromFeatureNormals]). They steer the fit —
+/// they never replace the mesh: a region must still hold
+/// minRegionPoints/2 mesh points, and nothing about them is persisted.
 ///
 /// Metrics are honest: `rmsMm` is the fit residual, `inlierRatio` counts
 /// inliers against everything the outline's slab could hold, and
@@ -183,10 +230,68 @@ const double _minObjectConfidence = 0.05;
 /// device-tested.
 const double _noiseInlierFactor = 3.0;
 
+// ── feature points (ARCore tracked points as fitting input) ──────────────────
+
+/// The distance-band multiple a FEATURE point grows with: tracked points are
+/// sparse and outlier-filtered, so they are trusted at twice the mesh's
+/// band. Unvalidated until device-tested.
+const double _featureBandFactor = 2.0;
+
+/// A feature point's least-squares weight, vs 1.0 for every mesh vertex.
+/// Unvalidated until device-tested.
+const double _featureRefineWeight = 2.0;
+
+/// A feature point's vote when a region's support is checked against
+/// minRegionPoints. Unvalidated until device-tested.
+const int _featureSupportWeight = 2;
+
+/// A histogram bin over FEATURE points seeds a plane only with at least
+/// this many samples — sparse tracked points cannot clear the mesh
+/// thresholds. Unvalidated until device-tested.
+const int _featureHistogramMinSamples = 8;
+
+/// Most seeds one feature-normal histogram may add. Unvalidated until
+/// device-tested.
+const int _maxFeatureHistogramSeeds = 8;
+
 /// A sheet-pile candidate below this confidence degrades to
 /// unclassifiedPlane — the corrugation gate alone does not make sheet pile.
 /// Unvalidated until device-tested.
 const double _sheetPileMinConfidence = 0.2;
+
+// ── thick-wall merge (one physical wall reported as several slabs) ───────────
+
+/// The plane gap up to which two pieces of ONE THICK wall still merge: a
+/// real interior wall's surface is ~66 mm thick, and a 6.5 × 7.5 m room scan
+/// reported one physical wall as FOUR overlapping wall objects with the same
+/// heading (centres within 0.6 m) because the old rule only joined planes
+/// whose gap was under the distance band (~6 cm). Beyond the band, pieces
+/// merge only when their in-plane outlines overlap (see
+/// [thickWallMinOverlapFraction]); perpendicular neighbours fail the angle
+/// gate as before. Unvalidated until device-tested.
+const double maxThickWallGapMeters = 0.35;
+
+/// The in-plane overlap two thick-wall pieces' outlines need, as a share of
+/// the SMALLER outline's bounding rectangle (computed in the plane basis):
+/// pieces of one wall nearly coincide; adjacent panels end to end merely
+/// touch at an edge (overlap ≈ 0) and stay separate unless they are
+/// coplanar within the distance band as before. Unvalidated until
+/// device-tested.
+const double thickWallMinOverlapFraction = 0.3;
+
+/// The plane gap up to which two pieces of ONE DRIFT-TILTED CEILING still
+/// merge — the ceiling counterpart of [maxThickWallGapMeters]. Evidence: a
+/// real 3 × 3.1 × 5.4 m room scan, captured with the phone pointed at the
+/// ceiling, fitted that one ceiling as several patches with different tilts
+/// and heights within ~0.3 m of each other (tracking drift while the phone
+/// points up); the coplanar rule kept them separate. Two near-horizontal
+/// pieces in the upper half of the height range whose axes differ by up to
+/// [PlaneFitOptions.ceilingMaxTiltDeg], whose in-plane outlines overlap by
+/// [thickWallMinOverlapFraction] of the smaller bounding rectangle and whose
+/// plane gap at the midpoint of their centroids is within this merge into
+/// ONE ceiling that reports the member planes' spread as
+/// [PrimitiveObject.thicknessMeters]. Unvalidated beyond this recording.
+const double maxThickCeilingGapMeters = 0.35;
 
 // ── point-normal estimation (positions-only meshes) ──────────────────────────
 
@@ -216,6 +321,15 @@ const int _pointNormalMinNeighbours = 3;
 /// tagged detected plane is classed road — overriding geometry, since roads
 /// lie at ground level and height cannot separate them. Histogram-seeded
 /// fits are never tagged.
+///
+/// [featurePoints] are sparse, outlier-filtered ARCore tracked points (xyz,
+/// in the same scan frame) — HIGH-TRUST points: they grow with twice the
+/// distance band, count double against minRegionPoints and carry weight 2.0
+/// in the least-squares refinement; when no detected plane seeds the fit,
+/// up to 8 further seeds come from a normal histogram over the feature
+/// points' local normals. They never create an object on their own: a
+/// region must still hold at least minRegionPoints/2 MESH points. Nothing
+/// is persisted — the caller passes them.
 PlaneFitResult fitPlanes(
   MeshData mesh,
   List<ScanPlaneInfo> detectedPlanes, {
@@ -225,6 +339,7 @@ PlaneFitResult fitPlanes(
   FittedMesh fittedMesh = FittedMesh.processed,
   String scanId = '',
   Set<String> roadTagIds = const {},
+  Float32List? featurePoints,
 }) {
   final o = options ?? PlaneFitOptions();
   final pointCount = mesh.vertexCount;
@@ -250,32 +365,94 @@ PlaneFitResult fitPlanes(
     );
   }
 
+  // The mesh's vertical bounds BEFORE feature points join (they are
+  // measurements, not geometry — the ground/ceiling mid-height reads the
+  // mesh alone). "Near-horizontal and below the scan's mid-height →
+  // ground": mid-height is the midpoint of the mesh's vertical bounds (the
+  // brief's wording). A median of vertex heights degenerates to the floor
+  // level whenever one low surface dominates the vertex count. The lower
+  // and upper QUARTERS of the same range bound the drift-wall band: a
+  // plane classed there is neither a floor nor a ceiling candidate.
+  final (boundsMin, boundsMax) = mesh.bounds();
+  final midHeight = (boundsMin.y + boundsMax.y) / 2;
+  final heightRange = boundsMax.y - boundsMin.y;
+  final lowerQuarter = boundsMin.y + heightRange / 4;
+  final upperQuarter = boundsMax.y - heightRange / 4;
+  // The height-band classing boundaries, applied only after every exact
+  // tilt rule has failed: the BOTTOM band is the lowest
+  // [PlaneFitOptions.heightBandGroundFraction] of the range, the TOP band
+  // the highest [PlaneFitOptions.heightBandCeilingFraction], and the
+  // MIDDLE band is what remains. Drift bent the real recording's ceiling
+  // fragments 26–36° from horizontal — past every tilt tolerance — so
+  // position must be allowed to finish the classification tilt alone
+  // cannot: a ceiling is the room's TOP surface even where it slopes, a
+  // floor its BOTTOM surface.
+  final groundBandTopY =
+      boundsMin.y + PlaneFitOptions.heightBandGroundFraction * heightRange;
+  final ceilingBandBottomY =
+      boundsMax.y - PlaneFitOptions.heightBandCeilingFraction * heightRange;
+
+  // Feature points join the working point set as HIGH-TRUST members: they
+  // are appended after the mesh vertices and tagged in [featureMask]. Every
+  // per-vertex array below runs over mesh + feature points; the mesh-only
+  // count stays [pointCount] for the reported point accounting.
+  final features = _validFeaturePoints(featurePoints);
+  final featureMask = features.isEmpty ? null : Uint8List(pointCount + features.length ~/ 3);
+  if (featureMask != null) {
+    for (var f = 0; f < features.length ~/ 3; f++) {
+      featureMask[pointCount + f] = 1;
+    }
+  }
+  final positions = _withFeaturePoints(mesh.positions, pointCount, features);
+  final featureBand = band * _featureBandFactor;
+
   // Vertex normals: the mesh channel when present, else derived from the
   // adjacent triangles — or, on positions-only snapshots (no triangles at
   // all, the live fitter's meshes), estimated from each point's
   // neighbourhood (bounded subset; see [_estimatePointNormals]). Vertices
-  // without a usable normal skip the gate.
-  final positions = mesh.positions;
+  // without a usable normal skip the gate. Feature points carry no normals:
+  // they always skip the normal gate (a tracked point's trust is its
+  // position, not an orientation).
+  final totalPoints = pointCount + features.length ~/ 3;
   final pointOnly = mesh.triangleCount == 0;
   var normals = mesh.normals;
   if (normals.length < pointCount * 3) {
     normals = pointOnly
-        ? _estimatePointNormals(positions, pointCount, band)
+        ? _estimatePointNormals(mesh.positions, pointCount, band)
         : _triangleVertexNormals(mesh);
   }
-  final normalLen = Float64List(pointCount);
+  // Feature points append ZERO normals: every per-vertex array below runs
+  // over mesh + feature points, and a zero length always skips the normal
+  // gate (a tracked point's trust is its position, not an orientation).
+  if (normals.length < totalPoints * 3) {
+    final extended = Float32List(totalPoints * 3);
+    extended.setRange(0, normals.length, normals);
+    normals = extended;
+  }
+  final normalLen = Float64List(totalPoints);
   for (var v = 0; v < pointCount; v++) {
     final x = normals[v * 3], y = normals[v * 3 + 1], z = normals[v * 3 + 2];
     normalLen[v] = math.sqrt(x * x + y * y + z * z);
   }
 
   var seeds = _seedsFromDetected(detectedPlanes);
-  if (seeds.isEmpty) seeds = _seedsFromHistogram(mesh, o);
+  final hasDetectedSeeds = seeds.isNotEmpty;
+  if (!hasDetectedSeeds) seeds = _seedsFromHistogram(mesh, o);
   if (seeds.isEmpty && pointOnly) {
     // Positions-only fallback: seed the dominant planes of the estimated
     // point normals (the triangle histogram above found nothing because
-    // there are no triangles).
+    // there are no triangles). Reads the merged buffer: feature points
+    // carry no estimated normal, so the length gate below skips them.
     seeds = _seedsFromPointSamples(positions, normals, normalLen, band, o);
+  }
+  if (!hasDetectedSeeds && features.isNotEmpty) {
+    // No detected-plane seed: add up to 8 seeds from a normal histogram
+    // over the feature points' local normals, deduped against the seeds so
+    // far — the surfaces a sparse mesh cannot support on its own are
+    // exactly the ones the tracked points see.
+    seeds.addAll(
+      _seedsFromFeatureNormals(features, featureBand, band, o, existing: seeds),
+    );
   }
   if (seeds.isEmpty) {
     return PlaneFitResult(
@@ -288,8 +465,9 @@ PlaneFitResult fitPlanes(
 
   // Points claimed by a SURVIVING region. Residual seeding and the
   // weak-seed retry may only grow into the rest — detected/previous
-  // objects keep priority.
-  final claimed = Uint8List(pointCount);
+  // objects keep priority. Feature points claim like any point; the
+  // reported point accounting stays MESH-only (see the object pass below).
+  final claimed = Uint8List(totalPoints);
   final regions = <_Region>[];
 
   // Round 0: the initial seed fit — 1. assign → 2. refine → 3. re-grow,
@@ -301,19 +479,41 @@ PlaneFitResult fitPlanes(
   // e.g. a corrugated surface whose crests and troughs straddle the
   // distance band): the previous assignment and planes are kept and the
   // loop stops (see [_growRefineLoop]).
-  var owner = _assignOwner(seeds, positions, normals, normalLen, band, o);
-  owner = _growRefineLoop(seeds, owner, positions, normals, normalLen, band, o);
+  var owner = _assignOwner(
+    seeds,
+    positions,
+    normals,
+    normalLen,
+    band,
+    o,
+    featureMask: featureMask,
+    featureBand: featureBand,
+  );
+  owner = _growRefineLoop(
+    seeds,
+    owner,
+    positions,
+    normals,
+    normalLen,
+    band,
+    o,
+    featureMask: featureMask,
+    featureBand: featureBand,
+  );
 
   // Collect final regions; drop the ones below the minimum size — a weak
-  // seed gets wider bands (2×, then 3×) before it is given up on.
+  // seed gets wider bands (2×, then 3×) before it is given up on. A region
+  // with feature points clears minRegionPoints at half the vertex count
+  // (features count double) but must still hold minRegionPoints/2 MESH
+  // points — tracked points steer, mesh geometry proves.
   final regionVerts = List<List<int>>.generate(seeds.length, (_) => <int>[]);
-  for (var v = 0; v < pointCount; v++) {
+  for (var v = 0; v < totalPoints; v++) {
     final s = owner[v];
     if (s >= 0) regionVerts[s].add(v);
   }
   for (var s = 0; s < seeds.length; s++) {
     var verts = regionVerts[s];
-    if (verts.length < o.minRegionPoints) {
+    if (!_regionSupportOk(verts, featureMask, pointCount, o)) {
       final regrown = _growWeakSeed(
         seed: seeds[s],
         positions: positions,
@@ -322,8 +522,13 @@ PlaneFitResult fitPlanes(
         band: band,
         o: o,
         claimed: claimed,
+        featureMask: featureMask,
+        featureBand: featureBand,
+        meshPointCount: pointCount,
       );
-      if (regrown == null || regrown.length < o.minRegionPoints) continue;
+      if (regrown == null || !_regionSupportOk(regrown, featureMask, pointCount, o)) {
+        continue;
+      }
       verts = regrown;
     }
     final r = _buildRegion(
@@ -385,6 +590,8 @@ PlaneFitResult fitPlanes(
       band,
       o,
       blocked: claimed,
+      featureMask: featureMask,
+      featureBand: featureBand,
     );
     residualOwner = _growRefineLoop(
       found,
@@ -395,14 +602,16 @@ PlaneFitResult fitPlanes(
       band,
       o,
       blocked: claimed,
+      featureMask: featureMask,
+      featureBand: featureBand,
     );
     var added = 0;
     for (var k = 0; k < found.length; k++) {
       final verts = <int>[
-        for (var v = 0; v < pointCount; v++)
+        for (var v = 0; v < totalPoints; v++)
           if (residualOwner[v] == k) v,
       ];
-      if (verts.length < o.minRegionPoints) continue;
+      if (!_regionSupportOk(verts, featureMask, pointCount, o)) continue;
       final r = _buildRegion(
         seedIndex: baseIndex + k,
         detectedIndex: -1,
@@ -423,8 +632,14 @@ PlaneFitResult fitPlanes(
   }
 
   // Merge coplanar neighbours: a corridor floor reported as six pieces is
-  // one floor — union outline, summed inliers, combined RMS.
-  _mergeCoplanarRegions(regions, positions, band, o);
+  // one floor — union outline, summed inliers, combined RMS. Pieces of ONE
+  // THICK wall (same heading, overlapping outlines, gap up to
+  // [maxThickWallGapMeters]) merge too, and the merged object reports the
+  // member planes' spread as its thickness — as do pieces of ONE
+  // drift-tilted ceiling (near-horizontal in the upper half, axes within
+  // the ceiling tolerance of each other, gap up to
+  // [maxThickCeilingGapMeters]).
+  _mergeCoplanarRegions(regions, positions, band, o, midHeight);
 
   // extentCovered reference density: inliers per m² of the best-covered
   // plane's bounding rectangle. Relative by design — documented in
@@ -437,19 +652,12 @@ PlaneFitResult fitPlanes(
     }
   }
 
-  // "Near-horizontal and below the scan's mid-height → ground": mid-height
-  // is the midpoint of the mesh's vertical bounds (the brief's wording).
-  // A median of vertex heights degenerates to the floor level whenever one
-  // low surface dominates the vertex count.
-  final (bMin, bMax) = mesh.bounds();
-  final midHeight = (bMin.y + bMax.y) / 2;
-
   final objects = <PrimitiveObject>[];
   for (final r in regions) {
-    // inlierRatio denominator: every vertex inside the outline's bounding
+    // inlierRatio denominator: every point inside the outline's bounding
     // slab (distance band × outline bounding rectangle), claimed or not.
     var slab = 0;
-    for (var v = 0; v < pointCount; v++) {
+    for (var v = 0; v < totalPoints; v++) {
       final px = positions[v * 3];
       final py = positions[v * 3 + 1];
       final pz = positions[v * 3 + 2];
@@ -464,8 +672,12 @@ PlaneFitResult fitPlanes(
       if (w < r.vMin || w > r.vMax) continue;
       slab++;
     }
+    // The reported inlier count stays MESH-only (feature points are
+    // measurements, not geometry — the point accounting subtracts from the
+    // mesh's vertex count).
+    final meshInliers = _meshPointCount(r.verts, pointCount);
     final ratio = slab > 0
-        ? (r.verts.length / slab).clamp(0.0, 1.0).toDouble()
+        ? (meshInliers / slab).clamp(0.0, 1.0).toDouble()
         : 0.0;
     final extent = (peakDensity > 0 && r.rectArea > _minOutlineRectAreaM2)
         ? (r.verts.length / (r.rectArea * peakDensity))
@@ -473,7 +685,24 @@ PlaneFitResult fitPlanes(
             .toDouble()
         : 0.0;
 
-    // Classing — geometry only, road only by explicit user tag.
+    // Classing — geometry only, road only by explicit user tag. Tilt is
+    // measured against the mesh's height range: a near-horizontal plane is
+    // GROUND below the mesh's mid-height and CEILING at or above it (the
+    // normal may point either way — the axis test already accepts both
+    // signs). Ground and ceiling carry their own drift tolerances — the
+    // real ceiling-pointed room scan tilted its ceiling up to ~20° off
+    // horizontal. Beyond those, a plane within [wallMaxTiltDeg] of
+    // vertical is a wall (sheet-pile gate below), and a plane within
+    // [wallMaxDriftTiltDeg] of vertical whose centroid lies between the
+    // lower and upper quarters of the height range — neither a floor nor a
+    // ceiling candidate — is drift-tilted wall. THEN, only when every
+    // exact tilt rule failed, the HEIGHT BANDS finish what drift started
+    // (the real recording's ceiling fragments bent 26–36° from
+    // horizontal): top band → ceiling, bottom band → ground, middle band →
+    // wall within the band tilt tolerances. Anything still unclassed — a
+    // near-horizontal middle-band surface (a table top: it fails every
+    // band's position test) or a plane steeper than every band's tilt
+    // gate — stays unclassified.
     final thetaDeg = _deg(math.asin(r.normal.y.abs().clamp(0.0, 1.0)));
     final isRoad =
         r.detectedIndex >= 0 && roadTagIds.contains('${r.detectedIndex}');
@@ -484,6 +713,9 @@ PlaneFitResult fitPlanes(
     } else if (thetaDeg >= 90.0 - o.groundMaxTiltDeg &&
         r.centroid.y < midHeight) {
       cls = VectorClass.ground;
+    } else if (thetaDeg >= 90.0 - o.ceilingMaxTiltDeg &&
+        r.centroid.y >= midHeight) {
+      cls = VectorClass.ceiling;
     } else if (thetaDeg <= o.wallMaxTiltDeg) {
       final minExtent = math.min(r.uExtent, r.vExtent);
       final maxExtent = math.max(r.uExtent, r.vExtent);
@@ -506,6 +738,42 @@ PlaneFitResult fitPlanes(
               r.polygonArea >= o.sheetPileMinAreaM2 &&
               ripple != null;
       cls = isSheetPile ? VectorClass.sheetPile : VectorClass.wall;
+    } else if (thetaDeg <= o.wallMaxDriftTiltDeg &&
+        r.centroid.y >= lowerQuarter &&
+        r.centroid.y <= upperQuarter) {
+      // Drift-tilted wall: off the strict vertical band, but the centroid
+      // sits between the height range's lower and upper quarters — neither
+      // a floor nor a ceiling candidate can land there. No ripple search:
+      // this is a classing tolerance, not a corrugation measurement.
+      cls = VectorClass.wall;
+    } else if (r.centroid.y >= ceilingBandBottomY &&
+        thetaDeg >= 90.0 - PlaneFitOptions.ceilingMaxBandTiltDeg) {
+      // Height-band ceiling: the exact tilt rules passed this fragment by
+      // (drift bent the real recording's ceiling 26–36° from horizontal),
+      // but the centroid sits in the top band of the mesh's height range
+      // and the plane is still within
+      // [PlaneFitOptions.ceilingMaxBandTiltDeg] of horizontal — a ceiling
+      // is the room's TOP surface even where it slopes (sloped ceilings,
+      // vaults). No ripple search: a classing tolerance, not a
+      // corrugation measurement.
+      cls = VectorClass.ceiling;
+    } else if (r.centroid.y <= groundBandTopY &&
+        thetaDeg >= 90.0 - PlaneFitOptions.groundMaxBandTiltDeg) {
+      // Height-band ground: the mirror rule — the room's BOTTOM surface,
+      // even where it slopes. Deliberately tighter tilt than the ceiling
+      // band: floors slope less, and a steeper low surface is a ramp or
+      // pit wall, which stays unclassified unless the wall band takes it.
+      cls = VectorClass.ground;
+    } else if (r.centroid.y > groundBandTopY &&
+        r.centroid.y < ceilingBandBottomY &&
+        thetaDeg <= PlaneFitOptions.wallMaxBandTiltDeg) {
+      // Height-band wall: a centroid in the MIDDLE band — above the ground
+      // band, below the ceiling band — cannot be a floor or a ceiling (a
+      // near-horizontal surface there, e.g. a table top, fails both bands'
+      // position tests and stays unclassified); within
+      // [PlaneFitOptions.wallMaxBandTiltDeg] of vertical it is a drift-
+      // bent wall.
+      cls = VectorClass.wall;
     }
 
     var confidence =
@@ -524,9 +792,10 @@ PlaneFitResult fitPlanes(
     }
     // Noise suppression: a weakly supported AND small region is dropped —
     // a real wall or floor dwarfs minRegionPoints, a spurious "sheet pile"
-    // (63 points, confidence 0.01) does not survive both gates.
+    // (63 points, confidence 0.01) does not survive both gates. Mesh-only:
+    // tracked points do not rescue a noise object.
     if (confidence < _minObjectConfidence &&
-        r.verts.length < _noiseInlierFactor * o.minRegionPoints) {
+        meshInliers < _noiseInlierFactor * o.minRegionPoints) {
       continue;
     }
 
@@ -546,7 +815,7 @@ PlaneFitResult fitPlanes(
           ],
         ),
         outline: List.of(r.outline),
-        inlierCount: r.verts.length,
+        inlierCount: meshInliers,
         inlierRatio: ratio,
         extentCovered: extent,
         rmsMm: r.rms * 1000.0,
@@ -557,6 +826,9 @@ PlaneFitResult fitPlanes(
         bboxExtent: Vector3(r.uExtent, r.vExtent, r.nExtent),
         ripplePeriod: ripple?.period,
         rippleAmplitude: ripple?.amplitude,
+        thicknessMeters: r.thickMerge && r.thicknessMeters > _minOutlineRectAreaM2
+            ? r.thicknessMeters
+            : null,
       ),
     );
   }
@@ -1062,6 +1334,11 @@ bool _seedDuplicatesRegion(_Seed seed, List<_Region> regions, double band) {
 /// the earliest seed in input order. Deterministic. When [blocked] is given,
 /// its non-zero vertices are skipped (they are claimed by an earlier,
 /// higher-priority region).
+///
+/// Feature points ([featureMask] != null, [featureBand] > 0) grow with the
+/// WIDER [featureBand] — tracked points are sparse and outlier-filtered, so
+/// they are trusted at twice the mesh's band — and always skip the normal
+/// gate (their normals are unknown by construction).
 List<int> _assignOwner(
   List<_Seed> seeds,
   Float32List positions,
@@ -1070,6 +1347,8 @@ List<int> _assignOwner(
   double band,
   PlaneFitOptions o, {
   Uint8List? blocked,
+  Uint8List? featureMask,
+  double featureBand = 0,
 }) {
   final vertexCount = normalLen.length;
   final owner = List<int>.filled(vertexCount, -1);
@@ -1082,14 +1361,17 @@ List<int> _assignOwner(
     final vy = normals[v * 3 + 1];
     final vz = normals[v * 3 + 2];
     final vl = normalLen[v];
-    final testNormal = vl > _normalLengthEpsilon;
+    final isFeature = featureMask != null && featureBand > 0 && featureMask[v] != 0;
+    final vBand = isFeature ? featureBand : band;
+    // Feature points carry no normal — the gate cannot apply to them.
+    final testNormal = !isFeature && vl > _normalLengthEpsilon;
     var best = -1;
     var bestAbs = double.infinity;
     for (var s = 0; s < seeds.length; s++) {
       final n = seeds[s].normal;
       final sd = n.x * px + n.y * py + n.z * pz - seeds[s].d;
       final a = sd.abs();
-      if (a > band) continue;
+      if (a > vBand) continue;
       if (testNormal) {
         // Sign-invariant axis agreement: scan meshes carry no global normal
         // orientation (raw per-face winding flows straight through
@@ -1128,12 +1410,20 @@ List<int> _growRefineLoop(
   double band,
   PlaneFitOptions o, {
   Uint8List? blocked,
+  Uint8List? featureMask,
+  double featureBand = 0,
 }) {
   for (var i = 0; i < _maxGrowRefineIterations; i++) {
     final planeSnapshot = [
       for (final s in seeds) (normal: Vector3.copy(s.normal), d: s.d),
     ];
-    final moved = _refineSeeds(seeds, owner, positions, o);
+    final moved = _refineSeeds(
+      seeds,
+      owner,
+      positions,
+      o,
+      featureMask: featureMask,
+    );
     final regrown = _assignOwner(
       seeds,
       positions,
@@ -1142,6 +1432,8 @@ List<int> _growRefineLoop(
       band,
       o,
       blocked: blocked,
+      featureMask: featureMask,
+      featureBand: featureBand,
     );
     final sizesBefore = _regionSizes(owner, seeds.length);
     final sizesAfter = _regionSizes(regrown, seeds.length);
@@ -1172,8 +1464,9 @@ List<int> _growRefineLoop(
 /// then tighten back through the normal grow/refine loop at the base band.
 /// The widened passes may only claim points no surviving region holds
 /// ([claimed]). Returns the tightened region, or null when no attempt
-/// clears [PlaneFitOptions.minRegionPoints] — the caller then drops the
-/// seed without claiming anything.
+/// clears the region support ([_regionSupportOk] — feature points count
+/// double but the region must still hold mesh points) — the caller then
+/// drops the seed without claiming anything.
 List<int>? _growWeakSeed({
   required _Seed seed,
   required Float32List positions,
@@ -1182,6 +1475,9 @@ List<int>? _growWeakSeed({
   required double band,
   required PlaneFitOptions o,
   required Uint8List claimed,
+  Uint8List? featureMask,
+  double featureBand = 0,
+  int meshPointCount = 0,
 }) {
   var verts = <int>[];
   for (final factor in _weakBandRetryFactors) {
@@ -1194,6 +1490,8 @@ List<int>? _growWeakSeed({
       wideBand,
       o,
       blocked: claimed,
+      featureMask: featureMask,
+      featureBand: featureBand,
     );
     wide = _growRefineLoop(
       [seed],
@@ -1204,14 +1502,16 @@ List<int>? _growWeakSeed({
       wideBand,
       o,
       blocked: claimed,
+      featureMask: featureMask,
+      featureBand: featureBand,
     );
     verts = [
       for (var v = 0; v < wide.length; v++)
         if (wide[v] >= 0) v,
     ];
-    if (verts.length >= o.minRegionPoints) break;
+    if (_regionSupportOk(verts, featureMask, meshPointCount, o)) break;
   }
-  if (verts.length < o.minRegionPoints) return null;
+  if (!_regionSupportOk(verts, featureMask, meshPointCount, o)) return null;
 
   // Tighten: the wide band may have swept up points the base band rejects.
   var tight = _assignOwner(
@@ -1222,6 +1522,8 @@ List<int>? _growWeakSeed({
     band,
     o,
     blocked: claimed,
+    featureMask: featureMask,
+    featureBand: featureBand,
   );
   tight = _growRefineLoop(
     [seed],
@@ -1232,12 +1534,14 @@ List<int>? _growWeakSeed({
     band,
     o,
     blocked: claimed,
+    featureMask: featureMask,
+    featureBand: featureBand,
   );
   final tightened = [
     for (var v = 0; v < tight.length; v++)
       if (tight[v] >= 0) v,
   ];
-  if (tightened.length < o.minRegionPoints) return null;
+  if (!_regionSupportOk(tightened, featureMask, meshPointCount, o)) return null;
   return tightened;
 }
 
@@ -1245,13 +1549,15 @@ List<int>? _growWeakSeed({
 /// refined normal keeps the seed's orientation. Returns whether any seed's
 /// plane actually changed (the same region refits to the same plane, so a
 /// second pass over a stable region reports false) — callers re-grow against
-/// the refined planes afterwards.
+/// the refined planes afterwards. Feature points ([featureMask]) carry
+/// weight [_featureRefineWeight]; every mesh vertex stays at 1.
 bool _refineSeeds(
   List<_Seed> seeds,
   List<int> owner,
   Float32List positions,
-  PlaneFitOptions o,
-) {
+  PlaneFitOptions o, {
+  Uint8List? featureMask,
+}) {
   final vertexCount = owner.length;
   final regions = List<List<int>>.generate(seeds.length, (_) => <int>[]);
   for (var v = 0; v < vertexCount; v++) {
@@ -1262,7 +1568,15 @@ bool _refineSeeds(
   for (var s = 0; s < seeds.length; s++) {
     final verts = regions[s];
     if (verts.length < 3) continue;
-    final (:normal, :centroid) = weightedPlaneFit(positions, verts);
+    Float32List? weights;
+    if (featureMask != null) {
+      weights = Float32List(vertexCount);
+      for (var v = 0; v < vertexCount; v++) {
+        weights[v] = featureMask[v] != 0 ? _featureRefineWeight : 1.0;
+      }
+    }
+    final (:normal, :centroid) =
+        weightedPlaneFit(positions, verts, weights: weights);
     if (normal.length2 <= 0) continue; // degenerate: keep the seed plane
     final seed = seeds[s];
     final aligned = normal.dot(seed.normal) >= 0
@@ -1323,6 +1637,9 @@ class _Region {
     required this.polygonArea,
     required this.nExtent,
     required this.rms,
+    this.offsetLo = 0,
+    this.offsetHi = 0,
+    this.thickMerge = false,
   });
 
   final int seedIndex;
@@ -1340,6 +1657,22 @@ class _Region {
   final double nExtent;
   final double rms;
 
+  /// Extreme MEMBER-plane offsets along [normal], relative to [d]: 0, 0 for
+  /// a single-plane region; after a thick-wall merge the extreme planes of
+  /// BOTH members, re-projected onto the merged plane's normal. A single
+  /// merged object reporting [PrimitiveObject.thicknessMeters] reads its
+  /// thickness from this span.
+  final double offsetLo;
+  final double offsetHi;
+
+  /// True when this region was united with a member through the THICK-WALL
+  /// rule (directly, or a later merge inherited it) — the gate for
+  /// reporting [PrimitiveObject.thicknessMeters], so a coplanar merge's
+  /// tilt spread is never reported as a wall's thickness.
+  final bool thickMerge;
+
+  double get thicknessMeters => offsetHi - offsetLo;
+
   double get uExtent => uMax - uMin;
   double get vExtent => vMax - vMin;
 }
@@ -1347,6 +1680,8 @@ class _Region {
 /// Inlier centroid, plane basis, convex-hull outline (simplified to at most
 /// 16 vertices), extents, polygon area and RMS residual for one region.
 /// Returns null only when the region is too small to measure.
+/// [offsetLo]/[offsetHi] carry a merge's extreme member-plane offsets (see
+/// [_Region]); fresh regions start with none.
 _Region? _buildRegion({
   required int seedIndex,
   required int detectedIndex,
@@ -1355,6 +1690,9 @@ _Region? _buildRegion({
   required Vector3 normal,
   required double d,
   required double band,
+  double offsetLo = 0,
+  double offsetHi = 0,
+  bool thickMerge = false,
 }) {
   final count = verts.length;
   if (count < 3) return null;
@@ -1446,6 +1784,9 @@ _Region? _buildRegion({
     polygonArea: _loopArea(loop, us, vs),
     nExtent: sMax - sMin,
     rms: math.sqrt(sumSq / count),
+    offsetLo: offsetLo,
+    offsetHi: offsetHi,
+    thickMerge: thickMerge,
   );
 }
 
@@ -1557,29 +1898,53 @@ double _pointSegmentDistance(
 // ── merging coplanar neighbours ──────────────────────────────────────────────
 
 /// Merge coplanar neighbouring regions in place until none mergeable is
-/// left: two regions merge when their plane axes agree within
-/// [_mergeMaxAngleDeg] (absolute dot), the plane gap at the midpoint of
-/// their centroids is below the distance band, and their outlines'
-/// bounding boxes overlap or touch within one voxel. The merged region
-/// refits its plane over the union ([weightedPlaneFit]), so it carries the
-/// union outline (recomputed hull), the summed inliers and the combined
-/// RMS. The survivor keeps a detected plane's identity — its user road tag
-/// rides along — otherwise the larger region's. Deterministic: lowest-index
-/// pairs merge first.
+/// left. Two regions merge when
+///
+///   • their plane axes agree within [_mergeMaxAngleDeg] (absolute dot), and
+///   • either their plane gap at the midpoint of their centroids is below
+///     the distance band AND their outlines overlap or touch within one
+///     voxel (the coplanar rule — a corridor floor reported as six pieces
+///     is one floor), or the gap reaches the thick-surface gate AND their
+///     in-plane outlines overlap by [thickWallMinOverlapFraction] of the
+///     smaller outline's bounding rectangle (the thick rule — pieces of ONE
+///     physical surface whose planes sit further apart than the band,
+///     nearly the same footprint).
+///
+/// The thick gate's numbers depend on what the pair is: two WALLS use
+/// [maxThickWallGapMeters] on the strict [_mergeMaxAngleDeg] axis gate; two
+/// pieces of one DRIFT-TILTED CEILING — both near-horizontal within
+/// [PlaneFitOptions.ceilingMaxTiltDeg] and both in the upper half of the
+/// height range (above [midHeight]) — use [maxThickCeilingGapMeters] and
+/// accept axes up to the ceiling tolerance apart (drift tilts pieces of one
+/// ceiling differently). Perpendicular neighbours never pass any angle gate.
+///
+/// The merged region refits its plane over the union ([weightedPlaneFit] —
+/// the MID-PLANE of a thick surface, whose RMS is measured against it), so
+/// it carries the union outline (recomputed hull), the summed inliers and
+/// the member planes' spread as its thickness ([_Region.offsetLo]/
+/// [offsetHi]) — reported on the object only when a THICK merge happened
+/// (the plane spread of a coplanar merge is tilt, not wall thickness). The
+/// survivor keeps a detected plane's identity — its user road tag rides
+/// along — otherwise the larger region's. Deterministic: lowest-index pairs
+/// merge first.
 void _mergeCoplanarRegions(
   List<_Region> regions,
   Float32List positions,
   double band,
   PlaneFitOptions o,
+  double midHeight,
 ) {
   if (regions.length < 2) return;
   final cosMerge = math.cos(_mergeMaxAngleDeg * math.pi / 180.0);
+  final cosCeiling = math.cos(o.ceilingMaxTiltDeg * math.pi / 180.0);
   var mergedAny = true;
   while (mergedAny) {
     mergedAny = false;
     for (var i = 0; i < regions.length && !mergedAny; i++) {
       for (var j = i + 1; j < regions.length; j++) {
-        if (!_mergeable(regions[i], regions[j], cosMerge, band, o)) continue;
+        final thick =
+            _mergeRule(regions[i], regions[j], cosMerge, cosCeiling, band, o, midHeight);
+        if (thick == null) continue;
         final a = regions[i];
         final b = regions[j];
         final _Region keep;
@@ -1604,6 +1969,27 @@ void _mergeCoplanarRegions(
               : fit.normal;
           d = normal.dot(fit.centroid);
         }
+        // Re-project BOTH members' extreme planes onto the merged normal:
+        // the thickness is the spread of the extreme member planes, not of
+        // the inliers (noise would inflate it).
+        var lo = 0.0, hi = 0.0;
+        void include(_Region m) {
+          final dot = m.normal.dot(normal);
+          if (dot.abs() < 1e-9) return; // unreachable: the angle gate held
+          final scale = 1.0 / dot;
+          var l = (m.d + (dot > 0 ? m.offsetLo : m.offsetHi)) * scale - d;
+          var h = (m.d + (dot > 0 ? m.offsetHi : m.offsetLo)) * scale - d;
+          if (l > h) {
+            final t = l;
+            l = h;
+            h = t;
+          }
+          if (l < lo) lo = l;
+          if (h > hi) hi = h;
+        }
+
+        include(a);
+        include(b);
         final merged = _buildRegion(
           seedIndex: keep.seedIndex,
           detectedIndex: keep.detectedIndex,
@@ -1612,6 +1998,9 @@ void _mergeCoplanarRegions(
           normal: normal,
           d: d,
           band: band,
+          offsetLo: lo,
+          offsetHi: hi,
+          thickMerge: thick || a.thickMerge || b.thickMerge,
         );
         if (merged == null) continue;
         regions[i] = merged;
@@ -1623,18 +2012,35 @@ void _mergeCoplanarRegions(
   }
 }
 
-/// The coplanar-merge gate: axes within [cosMerge], plane gap below one
-/// [band] where the pieces actually are, outlines overlapping or touching
-/// within one voxel.
-bool _mergeable(
+/// The merge gate. Returns null when the pair must stay separate, false
+/// when the COPLANAR rule matched (gap below one [band] where the pieces
+/// actually are, outlines overlapping or touching within one voxel), true
+/// when the THICK rule matched (gap up to the pair's thick-surface gate —
+/// [maxThickWallGapMeters] for walls on the strict axis gate, and for two
+/// drift-tilted ceiling candidates [maxThickCeilingGapMeters] with the axes
+/// allowed [cosCeiling]-wide apart — in-plane outlines overlapping by
+/// [thickWallMinOverlapFraction] of the smaller bounding rectangle).
+/// Perpendicular neighbours never pass the angle gate.
+bool? _mergeRule(
   _Region a,
   _Region b,
   double cosMerge,
+  double cosCeiling,
   double band,
   PlaneFitOptions o,
+  double midHeight,
 ) {
+  // Drift-tilted ceiling pair: both pieces near-horizontal within the
+  // ceiling tolerance AND both in the upper half of the height range —
+  // pieces of one ceiling, tilted differently by drift.
+  final ceilingPair = _isCeilingCandidate(a, cosCeiling, midHeight) &&
+      _isCeilingCandidate(b, cosCeiling, midHeight);
   final dot = a.normal.dot(b.normal);
-  if (dot.abs() < cosMerge) return false;
+  // A WIDER angle gate is a SMALLER cosine floor: ceiling pieces may differ
+  // by up to the ceiling tolerance (25° default) where walls must stay
+  // within [_mergeMaxAngleDeg]. Never stricter than the base rule.
+  final cosGate = ceilingPair ? math.min(cosMerge, cosCeiling) : cosMerge;
+  if (dot.abs() < cosGate) return null;
   // The gap between the two planes, measured at the midpoint of their
   // centroids. For parallel pieces this IS the raw offset difference; for
   // slightly tilted pieces of one surface it reads the local gap instead
@@ -1645,8 +2051,75 @@ bool _mergeable(
   final mz = (a.centroid.z + b.centroid.z) / 2;
   final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d)
       .abs();
-  if (gap >= band) return false;
-  return _outlinesTouch(a, b, o.voxelSizeMeters);
+  if (gap < band) {
+    return _outlinesTouch(a, b, o.voxelSizeMeters) ? false : null;
+  }
+  // Thick surface: one physical wall's two faces (or a scan that saw both
+  // faces and each rebar plane) sit further apart than the distance band,
+  // and drift-tilted ceiling pieces differ in height by up to ~0.3 m.
+  // They merge only when the pieces cover the SAME patch — their in-plane
+  // outlines overlap — so end-to-end panels (touching at an edge, overlap
+  // ≈ 0) stay separate unless they are coplanar within the band.
+  if (gap >= (ceilingPair ? maxThickCeilingGapMeters : maxThickWallGapMeters)) {
+    return null;
+  }
+  if (_inPlaneOverlapFraction(a, b) < thickWallMinOverlapFraction) {
+    return null;
+  }
+  // Chain cap: each pair may lie within the thick-surface gap, but a chain of
+  // merges can stack up to far more (a real 20 m corridor produced an 84 cm
+  // "wall" out of successive 0.3 m merges). Refuse a merge whose resulting
+  // spread exceeds the cap.
+  final bOffset = a.normal.x * b.centroid.x +
+      a.normal.y * b.centroid.y +
+      a.normal.z * b.centroid.z -
+      a.d;
+  final spread = math.max(a.offsetHi, bOffset) - math.min(a.offsetLo, bOffset);
+  if (spread > maxMergedThicknessMeters) return null;
+  return true;
+}
+
+/// Largest spread a merged surface may have, measured along the merged
+/// normal. Evidence: a real corridor scan chained overlapping pieces into an
+/// 84 cm thick "wall". Unvalidated beyond that recording.
+const double maxMergedThicknessMeters = 0.50;
+
+/// Whether [r] is a ceiling candidate under the merge-time geometry rule:
+/// near-horizontal within [cosCeiling] of the horizontal axis (the cosine
+/// of [PlaneFitOptions.ceilingMaxTiltDeg]) and its centroid in the upper
+/// half of the mesh's height range. Pre-classing, so the drift-tilted
+/// ceiling merge can recognise its pairs.
+bool _isCeilingCandidate(_Region r, double cosCeiling, double midHeight) {
+  final axisDot = r.normal.y.abs();
+  return axisDot >= cosCeiling && r.centroid.y >= midHeight;
+}
+
+/// The overlap of the two regions' outline bounding rectangles in [a]'s
+/// plane basis, as a share of the SMALLER rectangle — the thick-wall
+/// overlap test. Both regions are near-parallel here (the angle gate held),
+/// so one basis measures both.
+double _inPlaneOverlapFraction(_Region a, _Region b) {
+  var buMin = double.infinity, buMax = -double.infinity;
+  var bvMin = double.infinity, bvMax = -double.infinity;
+  for (final p in b.outline) {
+    final dx = p.x - a.centroid.x;
+    final dy = p.y - a.centroid.y;
+    final dz = p.z - a.centroid.z;
+    final u = dx * a.t1.x + dy * a.t1.y + dz * a.t1.z;
+    final w = dx * a.t2.x + dy * a.t2.y + dz * a.t2.z;
+    if (u < buMin) buMin = u;
+    if (u > buMax) buMax = u;
+    if (w < bvMin) bvMin = w;
+    if (w > bvMax) bvMax = w;
+  }
+  final overlapU = math.min(a.uMax, buMax) - math.max(a.uMin, buMin);
+  final overlapV = math.min(a.vMax, bvMax) - math.max(a.vMin, bvMin);
+  if (overlapU <= 0 || overlapV <= 0) return 0.0;
+  final areaA = (a.uMax - a.uMin) * (a.vMax - a.vMin);
+  final areaB = (buMax - buMin) * (bvMax - bvMin);
+  final smaller = math.min(areaA, areaB);
+  if (smaller <= _minOutlineRectAreaM2) return 0.0;
+  return (overlapU * overlapV) / smaller;
 }
 
 /// Axis-aligned overlap test with one-voxel tolerance: two regions'
@@ -1679,6 +2152,150 @@ bool _outlinesTouch(_Region a, _Region b, double voxel) {
       bMinY <= aMaxY + voxel &&
       aMinZ <= bMaxZ + voxel &&
       bMinZ <= aMaxZ + voxel;
+}
+
+// ── feature-point helpers ────────────────────────────────────────────────────
+
+/// Sanitised feature points: finite xyz triples only; a truncated tail and
+/// any non-finite coordinate drop the point. Empty when [raw] is null.
+/// Deterministic, input order preserved.
+Float32List _validFeaturePoints(Float32List? raw) {
+  if (raw == null || raw.isEmpty) return Float32List(0);
+  final out = <double>[];
+  final n = raw.length ~/ 3;
+  for (var i = 0; i < n; i++) {
+    final x = raw[i * 3], y = raw[i * 3 + 1], z = raw[i * 3 + 2];
+    if (x.isFinite && y.isFinite && z.isFinite) {
+      out
+        ..add(x)
+        ..add(y)
+        ..add(z);
+    }
+  }
+  return Float32List.fromList(out);
+}
+
+/// The working positions buffer: the mesh's vertices first, then the
+/// feature points (indices ≥ [meshPointCount] are features). Without
+/// features the mesh's own buffer is reused — no copy, byte-identical
+/// behaviour.
+Float32List _withFeaturePoints(
+  Float32List meshPositions,
+  int meshPointCount,
+  Float32List features,
+) {
+  if (features.isEmpty) return meshPositions;
+  final out = Float32List(meshPointCount * 3 + features.length);
+  out.setRange(0, meshPointCount * 3, meshPositions);
+  out.setRange(meshPointCount * 3, out.length, features);
+  return out;
+}
+
+/// Whether a region's support clears [PlaneFitOptions.minRegionPoints]:
+/// vertex count as before, except feature points ([featureMask]) count
+/// double — AND a region must hold at least minRegionPoints/2 MESH points
+/// so tracked points can never conjure an object out of thin air.
+bool _regionSupportOk(
+  List<int> verts,
+  Uint8List? featureMask,
+  int meshPointCount,
+  PlaneFitOptions o,
+) {
+  if (featureMask == null) return verts.length >= o.minRegionPoints;
+  var support = 0;
+  var mesh = 0;
+  for (final v in verts) {
+    if (v < meshPointCount) {
+      mesh++;
+      support++;
+    } else {
+      support += _featureSupportWeight;
+    }
+  }
+  return support >= o.minRegionPoints && mesh >= o.minRegionPoints ~/ 2;
+}
+
+/// Mesh vertices among [verts] (indices below [meshPointCount]) — the
+/// reported inlier count stays geometry-only even when feature points
+/// joined the region.
+int _meshPointCount(List<int> verts, int meshPointCount) {
+  var n = 0;
+  for (final v in verts) {
+    if (v < meshPointCount) n++;
+  }
+  return n;
+}
+
+/// Up to [_maxFeatureHistogramSeeds] seeds from a normal histogram over the
+/// FEATURE points' local normals: the tracked points' own neighbourhoods
+/// are planified with the same [_estimatePointNormals] estimator the
+/// positions-only mesh path uses (at the wider [cellSize], so the sparse
+/// points' 3 × 3 × 3 blocks still populate), then binned by the same
+/// dominant-normal histogram with a sparse-sample support floor. Seeds that
+/// duplicate one of [existing] — axis within the separation angle AND plane
+/// offset within one [band] gap — are skipped, and the ADDED count is
+/// capped, so feature seeds can neither displace the mesh's own nor flood
+/// the fit.
+List<_Seed> _seedsFromFeatureNormals(
+  Float32List features,
+  double cellSize,
+  double band,
+  PlaneFitOptions o, {
+  required List<_Seed> existing,
+}) {
+  final count = features.length ~/ 3;
+  if (count < _pointNormalMinNeighbours) return const [];
+  final normals = _estimatePointNormals(features, count, cellSize);
+  final samples = _NormalSamples();
+  for (var v = 0; v < count; v++) {
+    final nx = normals[v * 3];
+    final ny = normals[v * 3 + 1];
+    final nz = normals[v * 3 + 2];
+    if (nx * nx + ny * ny + nz * nz <=
+        _normalLengthEpsilon * _normalLengthEpsilon) {
+      continue;
+    }
+    samples.add(
+      features[v * 3],
+      features[v * 3 + 1],
+      features[v * 3 + 2],
+      nx,
+      ny,
+      nz,
+    );
+  }
+  if (samples.count == 0) return const [];
+  final minCount = math.max(
+    _featureHistogramMinSamples,
+    (_histogramMinSupportFraction * samples.count).ceil(),
+  );
+  final found = _seedsFromSamples(
+    samples,
+    minCount,
+    cellSize,
+    o,
+    // The same planification the positions-only mesh path needs: a sparse
+    // tracked point's normal tilt correlates with its in-plane position.
+    sampleOffsets: _planifySampleOffsets(samples, o),
+  );
+  final cosSep = math.cos(_histogramMinSeparationRad);
+  final gap = _histogramOffsetGapBands * band;
+  final kept = <_Seed>[];
+  for (final seed in found) {
+    if (kept.length >= _maxFeatureHistogramSeeds) break;
+    var duplicate = false;
+    for (final k in [...existing, ...kept]) {
+      final dot = k.normal.x * seed.normal.x +
+          k.normal.y * seed.normal.y +
+          k.normal.z * seed.normal.z;
+      if (dot >= cosSep && (k.d - seed.d).abs() <= gap) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) kept.add(seed);
+  }
+  return kept;
 }
 
 // ── ripple measurement (sheet-pile gate) ─────────────────────────────────────

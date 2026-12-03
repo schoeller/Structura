@@ -165,6 +165,7 @@ class MeshExporters {
         'STRUCTURAVECTOR_ROAD' => 8, // grey
         'STRUCTURAVECTOR_WALL' => 1, // red
         'STRUCTURAVECTOR_SHEETPILE' => 5, // blue
+        'STRUCTURAVECTOR_CEILING' => 2, // yellow
         _ => 6, // magenta: UNCLASSIFIED + anything future
       };
 
@@ -254,8 +255,8 @@ class MeshExporters {
   /// The fitted vector objects as closed POLYLINE outlines (R12 ASCII):
   /// one closed 3D POLYLINE per object (flag 70 = 9, vertex flag 32), vertices
   /// in world coordinates on layer `STRUCTURAVECTOR_<CLASS>`
-  /// (GROUND/ROAD/WALL/SHEETPILE/UNCLASSIFIED). The HEADER + TABLES prologue
-  /// defines every layer used. Deterministic, object order.
+  /// (GROUND/ROAD/WALL/SHEETPILE/CEILING/UNCLASSIFIED). The HEADER + TABLES
+  /// prologue defines every layer used. Deterministic, object order.
   static String encodeDxfVectorObjects(List<PrimitiveObject> objects) {
     final b = StringBuffer();
     final layers = <String>[];

@@ -23,6 +23,9 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ **v0.12.0** — corridor fixes measured on a real recording (Room cutoff
   64, fitter searches unassigned points and merges surfaces, live fit from
   the first second).
+- ✅ **v0.13.0** — scan quality batch: faster recording, tracked feature
+  points, ceiling class, thick-surface merging, aim-to-fit preview,
+  stabilising phase, graphics-processor rendering.
 - ✅ **v0.8.0** — scan precision fixes, per-preset processing, 'Straighten walls'
   (with undo), opt-in 'Flatter walls' switch, report Accuracy section.
   Open: seam correction from loop drift, larger voxel grid, range-limit

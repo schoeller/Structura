@@ -216,7 +216,7 @@ void main() {
         {
           VectorClass.ground,
           VectorClass.wall,
-          VectorClass.unclassifiedPlane, // the ceiling
+          VectorClass.ceiling,
         },
       );
       expect(
@@ -227,6 +227,11 @@ void main() {
         r.objects.where((o) => o.cls == VectorClass.wall),
         hasLength(2),
         reason: 'residual seeding searched what the floor seed never did',
+      );
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ceiling),
+        hasLength(1),
+        reason: 'the ceiling is classed, not left unclassified',
       );
     });
 
@@ -267,7 +272,7 @@ void main() {
       _expectOutlineNear(walls[0].outline, min: [0, 0, 0], max: [5, 2.5, 0]);
       _expectOutlineNear(walls[1].outline, min: [0, 0, 3], max: [5, 2.5, 3]);
       final ceiling = r.objects
-          .firstWhere((o) => o.cls == VectorClass.unclassifiedPlane);
+          .firstWhere((o) => o.cls == VectorClass.ceiling);
       expect(
         ceiling.frame.centroid.y,
         greaterThan(1.25),

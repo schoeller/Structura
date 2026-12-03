@@ -9,15 +9,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Pure JVM tests for the LIVE VECTORIZE channel contract (Phase 2):
+ * Pure JVM tests for the LIVE VECTORIZE channel contract (Phase 2 + the
+ * scan-quality feature/camera additions):
  *
  *  - the decimation helper (stride k = ceil(count / budget); ≤ budget points
  *    out; every k-th point; deterministic);
- *  - the live event-map extras for a synthetic snapshot (all five keys
- *    present, byte length == count × 12, float order xyz, little-endian);
+ *  - the live event-map extras for a synthetic snapshot (all seven keys
+ *    present, byte length == count × 12, float order xyz, little-endian; the
+ *    camera keys appear only when a pose was published);
  *  - the flag-OFF gate: the progress event map built with [liveExtras] null
  *    contains NONE of the live keys (and the flag-ON map contains all of
- *    them);
+ *    them, plus the camera keys when carried);
  *  - the [ScanFusion]-level gate: with `liveVectorize == false` the live
  *    listener never fires while the pre-existing inset snapshot path is
  *    unchanged; with it true, one live event per [ScanFusion.liveSnapshotFrames]
@@ -108,7 +110,7 @@ class LiveVectorizeTest {
     // ── event-map extras for a synthetic snapshot ────────────────────────────
 
     @Test
-    fun liveExtras_syntheticSnapshot_allFiveKeys_byteLength12PerPoint_floatOrderXyz() {
+    fun liveExtras_syntheticSnapshot_allSevenKeys_byteLength12PerPoint_floatOrderXyz() {
         val count = 5
         val data = FloatArray(count * 6)
         for (i in 0 until count) {
@@ -122,9 +124,13 @@ class LiveVectorizeTest {
         val points = LiveVectorizeCodec.decimateToXyzBytes(data, count)
         val planes = LiveVectorizeCodec.planeMaps(listOf(
             LivePlane(0.0, 1.0, 0.0, 1.0, 2.0, 3.0, sortKey = 1)))
-        val extras = LiveVectorizeCodec.liveExtras(7, points, count, planes)
+        val features = FeaturePointCloud.xyzFloat32Bytes(
+            floatArrayOf(0.5f, 1.5f, -2.5f, 3f, 4f, 5f))
+        val extras = LiveVectorizeCodec.liveExtras(
+            7, points, count, planes,
+            featureCount = 2, featureBytes = features)
 
-        // All five contract keys, exact types.
+        // All seven contract keys, exact types.
         assertEquals(LiveVectorizeCodec.liveKeys, extras.keys)
         assertEquals(7, extras["liveSeq"])
         assertEquals(count, extras["livePointCount"])
@@ -134,6 +140,12 @@ class LiveVectorizeTest {
         assertEquals("livePlaneCount is the plane list size", 1, extras["livePlaneCount"])
         assertTrue(extras["livePlanes"] is List<*>)
         assertEquals(planes, extras["livePlanes"])
+        assertEquals("liveFeatureCount is the robust feature count", 2, extras["liveFeatureCount"])
+        assertTrue(extras["liveFeaturePoints"] is ByteArray)
+        assertEquals("feature bytes are count × 12", 24,
+            (extras["liveFeaturePoints"] as ByteArray).size)
+        // No camera pose published → the camera keys are absent.
+        assertEquals(0, (extras.keys intersect LiveVectorizeCodec.liveCameraKeys).size)
 
         // Float order is xyz per point, little-endian.
         val bb = ByteBuffer.wrap(points).order(ByteOrder.LITTLE_ENDIAN)
@@ -145,6 +157,28 @@ class LiveVectorizeTest {
         assertEquals(2.0f, bb.float, 0f)        // x of point 2
         assertEquals(2.5f, bb.float, 0f)        // y
         assertEquals(-2.25f, bb.float, 0f)      // z
+    }
+
+    @Test
+    fun liveExtras_cameraPoseRidesOnlyWhenPublished() {
+        val base = { position: List<Double>?, forward: List<Double>? ->
+            LiveVectorizeCodec.liveExtras(
+                1, ByteArray(12), 1, emptyList(),
+                cameraPosition = position, cameraForward = forward)
+        }
+        val withPose = base(listOf(1.0, 2.0, 3.0), listOf(0.0, 0.0, -1.0))
+        assertEquals(
+            LiveVectorizeCodec.liveKeys + LiveVectorizeCodec.liveCameraKeys,
+            withPose.keys)
+        assertEquals(listOf(1.0, 2.0, 3.0), withPose["cameraPosition"])
+        assertEquals(listOf(0.0, 0.0, -1.0), withPose["cameraForward"])
+        assertTrue(withPose["cameraPosition"] is List<*>)
+        assertTrue((withPose["cameraPosition"] as List<*>).all { it is Double })
+        assertTrue((withPose["cameraForward"] as List<*>).all { it is Double })
+
+        val withoutPose = base(null, null)
+        assertEquals("no pose published → no camera keys",
+            LiveVectorizeCodec.liveKeys, withoutPose.keys)
     }
 
     // ── flag OFF: no live keys ever ──────────────────────────────────────────
@@ -159,7 +193,7 @@ class LiveVectorizeTest {
             spatial = SpatialCoverage(FloatArray(8), 0f, 0f),
             cameraYawDeg = 90.0,
             liveExtras = null)
-        for (key in LiveVectorizeCodec.liveKeys) {
+        for (key in LiveVectorizeCodec.liveKeys + LiveVectorizeCodec.liveCameraKeys) {
             assertFalse("flag OFF must never add '$key'", map.containsKey(key))
         }
         // …and the historical event is intact.
@@ -169,7 +203,9 @@ class LiveVectorizeTest {
         assertEquals(1.5, map["frameMsAvg"])
         assertEquals(listOf("coverage", "frameCount", "vertexCount"), map.keys.take(3))
 
-        // Flag ON: the same builder carries exactly the five live keys extra.
+        // Flag ON: the same builder carries exactly the live keys extra — the
+        // seven always-present keys plus the camera pair when a pose rides
+        // along (the scan-quality tracked-feature/camera additions).
         val live = ProgressEventBuilder.build(
             coverage = 0.5, frameCount = 3, vertexCount = 1234,
             frameMsAvg = 1.5f, frameMsMax = 4.5f,
@@ -177,9 +213,19 @@ class LiveVectorizeTest {
             voxelFill = 0.25, voxelCapReached = false,
             spatial = SpatialCoverage(FloatArray(8), 0f, 0f),
             cameraYawDeg = 90.0,
-            liveExtras = LiveVectorizeCodec.liveExtras(1, ByteArray(36), 3, emptyList()))
-        assertEquals(LiveVectorizeCodec.liveKeys, live.keys - map.keys)
-        for (key in LiveVectorizeCodec.liveKeys) assertTrue(live.containsKey(key))
+            liveExtras = LiveVectorizeCodec.liveExtras(
+                1, ByteArray(36), 3, emptyList(),
+                featureCount = 2, featureBytes = ByteArray(24),
+                cameraPosition = listOf(0.0, 1.0, 2.0),
+                cameraForward = listOf(0.0, 0.0, -1.0)))
+        assertEquals(
+            LiveVectorizeCodec.liveKeys + LiveVectorizeCodec.liveCameraKeys,
+            live.keys - map.keys)
+        for (key in LiveVectorizeCodec.liveKeys + LiveVectorizeCodec.liveCameraKeys) {
+            assertTrue("flag ON must carry '$key'", live.containsKey(key))
+        }
+        assertEquals("liveFeatureCount type is Int", 2, live["liveFeatureCount"])
+        assertTrue(live["liveFeaturePoints"] is ByteArray)
     }
 
     // ── ScanFusion level: the flag gates the live stream, cadence is the

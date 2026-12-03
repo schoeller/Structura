@@ -696,6 +696,33 @@ class ScanStore {
     await f.writeAsString(json.encode(j), flush: true);
   }
 
+  /// Whether the camera-view surface preview (the scanned snapshot drawn as
+  /// room-anchored points over the camera image) is on. Default TRUE — the
+  /// feature is on unless the user switched it off, so a missing/corrupt
+  /// settings file must never turn it off.
+  static Future<bool> liveSurfacePreviewEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return true;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['liveSurfacePreview'] != false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> setLiveSurfacePreviewEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['liveSurfacePreview'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
   // ── helpers ──────────────────────────────────────────────────────────────
 
   /// The persisted capture preset: the explicit `preset` key when it names a

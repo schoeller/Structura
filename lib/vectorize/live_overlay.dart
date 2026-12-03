@@ -53,6 +53,12 @@ const double kLiveOverlayLoopSeamDriftMeters = 0.10;
 /// least a triangle).
 const int kLiveOverlayMinOutlineVertices = 3;
 
+/// The aim-to-fit preview's opacity: FIXED (confidence-independent — a
+/// preview that only appears once it is confident would not be "instant")
+/// and stronger than most live-fit confidences, so a recognised surface pops
+/// the moment the user points at it. Unvalidated until device-tested.
+const double kLiveOverlayAimAlpha = 0.9;
+
 // ── payload ──────────────────────────────────────────────────────────────────
 
 /// The packed overlay frame for the native renderer: one payload per sent
@@ -119,6 +125,13 @@ typedef LiveOverlaySender = Future<void> Function(LiveOverlayPayload payload);
 /// (`LiveOverlayCodec.OVERLAY_ALPHA`, FusionCore.kt): this payload carries
 /// the raw per-object opacity so the factors cannot compound.
 ///
+/// [aimObject] — the aim-to-fit preview (lib/vectorize/live_aim.dart) — is
+/// appended LAST (drawn on top of the fitted objects) at the fixed
+/// [kLiveOverlayAimAlpha], never dimmed: it is refreshed from the newest
+/// snapshot at every accepted live event, so a stale aim never lingers. The
+/// aim never replaces the fitted objects; it is a preview. Null (nothing
+/// aimed at, or a build without the camera-pose keys) draws nothing extra.
+///
 /// Skipped, deterministically and silently: non-provisional objects (the
 /// overlay draws the LIVE picture only), objects with fewer than
 /// [kLiveOverlayMinOutlineVertices] outline vertices, and any outline with a
@@ -126,38 +139,42 @@ typedef LiveOverlaySender = Future<void> Function(LiveOverlayPayload payload);
 LiveOverlayPayload buildLiveOverlay(
   Iterable<PrimitiveObject> objects, {
   Set<String> staleIds = const {},
+  PrimitiveObject? aimObject,
 }) {
   final points = <double>[];
   final counts = <int>[];
   final classCodes = <int>[];
   final alphas = <double>[];
+
+  // Shared drawability gate: a closed outline of finite scan-frame points,
+  // or nothing. Never throws.
+  void draw(PrimitiveObject o, double alpha) {
+    final outline = o.outline;
+    if (outline.length < kLiveOverlayMinOutlineVertices) return;
+    for (final p in outline) {
+      if (!p.x.isFinite || !p.y.isFinite || !p.z.isFinite) return;
+    }
+    for (final p in outline) {
+      points.addAll([p.x, p.y, p.z]);
+    }
+    counts.add(outline.length);
+    classCodes.add(_classCode(o.cls));
+    alphas.add(alpha.clamp(0.0, 1.0).toDouble());
+  }
+
   for (final o in objects) {
     if (!o.provisional) continue;
-    final outline = o.outline;
-    if (outline.length < kLiveOverlayMinOutlineVertices) continue;
-    var drawable = true;
-    for (final p in outline) {
-      if (!p.x.isFinite || !p.y.isFinite || !p.z.isFinite) {
-        drawable = false;
-        break;
-      }
-    }
-    if (!drawable) continue;
-
     var confidence = o.confidence;
     if (!confidence.isFinite) confidence = 0.0;
     var alpha = confidence.clamp(0.0, 1.0).toDouble();
     if (staleIds.contains(o.id)) {
       alpha = (alpha * kLiveOverlayStaleAlphaFactor).clamp(0.0, 1.0);
     }
-
-    for (final p in outline) {
-      points.addAll([p.x, p.y, p.z]);
-    }
-    counts.add(outline.length);
-    classCodes.add(_classCode(o.cls));
-    alphas.add(alpha);
+    draw(o, alpha);
   }
+  final aim = aimObject;
+  if (aim != null && aim.provisional) draw(aim, kLiveOverlayAimAlpha);
+
   return LiveOverlayPayload(
     points: Float32List.fromList(points),
     counts: Int32List.fromList(counts),
@@ -168,14 +185,16 @@ LiveOverlayPayload buildLiveOverlay(
 
 /// Class code per the native contract. Explicit (not the enum index) so the
 /// wire values are pinned: 0 ground, 1 road, 2 wall, 3 sheetPile,
-/// 4 unclassifiedPlane. Exhaustive on purpose — a new [VectorClass] member
-/// must extend this mapping AND the native side together.
+/// 4 unclassifiedPlane, 5 ceiling. Exhaustive on purpose — a new
+/// [VectorClass] member must extend this mapping AND the native side
+/// together.
 int _classCode(VectorClass cls) => switch (cls) {
       VectorClass.ground => 0,
       VectorClass.road => 1,
       VectorClass.wall => 2,
       VectorClass.sheetPile => 3,
       VectorClass.unclassifiedPlane => 4,
+      VectorClass.ceiling => 5,
     };
 
 // ── region-change staleness ──────────────────────────────────────────────────

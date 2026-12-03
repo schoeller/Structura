@@ -9,6 +9,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
@@ -19,6 +20,7 @@ import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import '../vectorize/coverage_verdict.dart';
+import '../vectorize/live_aim.dart';
 import '../vectorize/live_fit.dart';
 import '../vectorize/live_fit_isolate.dart';
 import '../vectorize/live_overlay.dart';
@@ -46,6 +48,23 @@ const String _voxelAlmostFullWarning =
     'Finish soon or scan a smaller area.';
 const String _voxelFullWarning =
     'Scan is full — new geometry is no longer being added. Finish the scan.';
+
+/// The stabilising-phase guidance: shown from capture start until the
+/// stabilising window ([kStabilisationDuration] of continuously tracked
+/// recording) completes. Frames keep integrating throughout — this is
+/// guidance + timer only, never native behaviour.
+const String kStabilisingGuidance =
+    'Move the phone slowly sideways until tracking is stable';
+
+/// How long the typed capture state must have been `recording` —
+/// continuously — before the elapsed clock and the recorded time start.
+/// Tracking loss during the window restarts it. See
+/// [_CaptureScreenState._stabilising].
+const Duration kStabilisationDuration = Duration(milliseconds: 1500);
+
+/// The aim-to-fit prompt: the aim line shown while the live preview has
+/// nothing to recognise (no surface in the aim cylinder, or too few points).
+const String _aimPromptLine = 'Point at a surface to recognise it';
 
 /// The warning line for the current grid state: [_voxelFullWarning] once the
 /// cap was hit, [_voxelAlmostFullWarning] from 80% fill, null below the
@@ -378,7 +397,11 @@ String liveObjectsSummary(List<PrimitiveObject> objects) {
         ground++;
       case VectorClass.wall || VectorClass.sheetPile:
         walls++;
-      case VectorClass.road || VectorClass.unclassifiedPlane:
+      // A ceiling is a measured surface of its own — counted here with the
+      // "other" planes, as in the report's vector summary.
+      case VectorClass.ceiling ||
+          VectorClass.road ||
+          VectorClass.unclassifiedPlane:
         other++;
     }
   }
@@ -421,6 +444,14 @@ Future<void> _defaultLiveOverlaySender(LiveOverlayPayload payload) =>
 /// tracking loss and loop-seam offsets dim the objects and force a clean
 /// re-fit (no warm start), and at finish the post-capture plane fit runs so
 /// the final objects are authoritative.
+///
+/// The aim-to-fit preview (lib/vectorize/live_aim.dart) rides the same live
+/// stream: every accepted snapshot aims one plane at whatever the camera is
+/// pointing at and draws it instantly at a fixed strong alpha — a preview,
+/// never a replacement for the fitted objects. Capture itself opens with a
+/// stabilising phase: [kStabilisationDuration] of continuously tracked
+/// recording guides ("Move the phone slowly sideways…") before the elapsed
+/// clock starts; frames integrate throughout.
 class CaptureScreen extends StatefulWidget {
   const CaptureScreen({
     super.key,
@@ -457,6 +488,28 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// label displays and is driven by the same timer that repaints it.
   int _elapsedSeconds = 0;
   Timer? _elapsedTicker;
+
+  // ── stabilising phase (guidance + timer only; frames keep integrating) ────
+  /// True from capture start until tracking has held continuously for
+  /// [kStabilisationDuration]: the HUD shows [kStabilisingGuidance] and the
+  /// elapsed clock stays at 0:00. A tracking-lost typed state restarts the
+  /// window; pause suspends it (resume restarts it fresh).
+  bool _stabilising = false;
+
+  /// The one-shot window timer behind [_stabilising]; restarted on tracking
+  /// loss, cancelled on pause/finish/cancel/dispose.
+  Timer? _stabiliseTimer;
+
+  /// Seconds since capture START, ticked by the same one-second ticker while
+  /// the phase is recording — INCLUDING the stabilising window, where the
+  /// recorded elapsed clock has not started yet. The stabilised moment
+  /// (below) can only be named against this clock.
+  int _sinceStartSeconds = 0;
+
+  /// The session second at which the stabilising window completed — recorded
+  /// into the scan's process metrics (`stabilisedSeconds`). Null until (and
+  /// forever if the scan finished within) the window.
+  int? _stabilisedSeconds;
 
   int _vertexCount = 0;
 
@@ -500,6 +553,13 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// default OFF there.
   bool _liveVectorize = false;
 
+  /// The camera-view surface preview (the scanned snapshot drawn as
+  /// room-anchored points across the whole camera view): the user's persisted
+  /// choice, loaded in [_prepare], applied after every successful start and
+  /// toggled live from the Details panel. Default ON — the feature is on
+  /// unless the user switched it off.
+  bool _liveSurfacePreview = true;
+
   /// Stale-snapshot gate: the native side repeats `liveSeq` on ordinary
   /// progress events; only a GREATER sequence may re-fit.
   final LiveSeqGate _liveSeqGate = LiveSeqGate();
@@ -532,6 +592,24 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// The elapsed second at which the last live fit landed (Details panel).
   int? _lastLiveFitSeconds;
+
+  // ── aim-to-fit preview (live_aim.dart; needs the live snapshot stream) ────
+
+  /// True once an accepted snapshot carried a camera pose + points — the aim
+  /// feature is live on this build. The aim HUD line (prompt or result) only
+  /// exists after this: an older native build must never be shown a prompt
+  /// it cannot answer.
+  bool _aimSeen = false;
+
+  /// The current aim preview (null: nothing recognised under the crosshair).
+  /// Never part of the fitted objects — a preview drawn at a fixed strong
+  /// alpha and discarded with the session.
+  PrimitiveObject? _aimObject;
+
+  /// The last aim attempt's selected point count and wall time (Details:
+  /// "Aim fit: N points, X ms"). 0 when the attempt selected nothing usable.
+  int _aimFitPoints = 0;
+  double _aimFitMs = 0;
 
   // ── live overlay + drift handling (Phase 3; only when the flag opted in) ──
 
@@ -696,6 +774,12 @@ class _CaptureScreenState extends State<CaptureScreen>
       Navigator.of(context).pop();
       return;
     }
+    // The persisted camera-view surface preview: read BEFORE anything can
+    // start, so the follow-up send after `start` carries the user's real
+    // choice from the very first session on this screen. The getter never
+    // throws (missing/corrupt settings read as the default ON).
+    _liveSurfacePreview = await ScanStore.liveSurfacePreviewEnabled();
+    if (!mounted) return;
     final preset = widget.preset;
     if (preset != null) {
       // An explicit preset skips the inline chooser entirely: Room/Object and
@@ -798,6 +882,16 @@ class _CaptureScreenState extends State<CaptureScreen>
     _liveTrackingLost = false;
     _liveUpdatedIds = const {};
     _seamGuidance = null;
+    // Same for the aim preview and the stabilising window: the dead
+    // session's aim object and clock state must never leak into this one.
+    _aimSeen = false;
+    _aimObject = null;
+    _aimFitPoints = 0;
+    _aimFitMs = 0;
+    _stabilising = false;
+    _stabiliseTimer?.cancel();
+    _sinceStartSeconds = 0;
+    _stabilisedSeconds = null;
     _guidanceStabilizer.reset();
     _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
@@ -852,6 +946,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       });
       return;
     }
+    // The camera-view surface preview: the native start re-armed its default
+    // ON — re-apply the user's persisted choice right after start succeeded.
+    // Failures are swallowed inside the channel method (cosmetic toggle).
+    await _channel.setLiveSurfacePreview(_liveSurfacePreview);
     // (Geotag fix is already in _scanGeo — see above, before start.)
     // A retry starts a fresh generation on the SAME screen: the previous
     // subscription (if any) must be cancelled BEFORE re-subscribing, or it
@@ -865,7 +963,55 @@ class _CaptureScreenState extends State<CaptureScreen>
       _phase = capturePhaseTransition(_phase, CaptureAction.started);
       _elapsedSeconds = 0;
     });
+    // The stabilising window opens with the recording phase: until it
+    // completes, the HUD guides instead of counting (see
+    // [kStabilisationDuration]) — the elapsed clock starts afterwards.
+    _beginStabilisation();
     _startElapsedTicker();
+  }
+
+  /// Open the stabilising window at capture start: the elapsed clock and the
+  /// recorded time wait for [kStabilisationDuration] of continuously tracked
+  /// recording. Frames keep integrating throughout — guidance + timer only,
+  /// never native behaviour.
+  void _beginStabilisation() {
+    _stabilising = true;
+    _restartStabiliseWindow();
+  }
+
+  /// (Re)arm the one-shot window timer. Called at capture start and again on
+  /// every tracking loss while the window is still open — the typed capture
+  /// state must hold `recording` CONTINUOUSLY for the window to complete.
+  void _restartStabiliseWindow() {
+    _stabiliseTimer?.cancel();
+    _stabiliseTimer = Timer(kStabilisationDuration, () {
+      if (!mounted || !_stabilising || _phase != CapturePhase.recording) {
+        return;
+      }
+      setState(() {
+        _stabilising = false;
+        // The stabilised moment is measured from capture START — the
+        // recorded elapsed clock only starts here, so the session clock is
+        // the one that can name it (process metrics `stabilisedSeconds`).
+        _stabilisedSeconds = _sinceStartSeconds;
+      });
+    });
+  }
+
+  /// Flip the camera-view surface preview (the Details-panel switch): persist
+  /// the choice for future sessions AND apply it to the live native view
+  /// immediately — the GL thread's next frame honours the new flag. A failed
+  /// settings write must never disturb the live capture; the in-session flag
+  /// below is applied regardless.
+  Future<void> _setLiveSurfacePreview(bool on) async {
+    setState(() => _liveSurfacePreview = on);
+    try {
+      await ScanStore.setLiveSurfacePreviewEnabled(on);
+    } catch (_) {
+      // Keep capture running; the persisted choice just stays stale.
+    }
+    if (!mounted) return;
+    await _channel.setLiveSurfacePreview(on);
   }
 
   /// Position + heading for the geotag, only when the user opted in. Any
@@ -946,6 +1092,16 @@ class _CaptureScreenState extends State<CaptureScreen>
       // (stale ones — a repeated liveSeq — are dropped by the gate).
       if (_liveVectorize && e.liveSeq != null) _queueLiveFit(e);
 
+      // Stabilising window: tracking loss restarts it — the typed state must
+      // hold `recording` continuously for the clock to start.
+      if (_stabilising) {
+        final kind = captureStatusKindFromState(e.state);
+        if (kind == CaptureStatusKind.trackingLost ||
+            kind == CaptureStatusKind.limitedTracking) {
+          _restartStabiliseWindow();
+        }
+      }
+
       // Drift handling (Phase 3): typed tracking state marks all live
       // objects stale while tracking is lost; a loop closure beyond the
       // seam threshold does the same and shows the one-shot seam line.
@@ -987,12 +1143,15 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// Queue one live snapshot: the newest input wins, and at most ONE fit is
   /// ever pending — a snapshot arriving while a fit runs replaces the pending
-  /// one and runs when it lands (drop, never queue).
+  /// one and runs when it lands (drop, never queue). Every ACCEPTED snapshot
+  /// also feeds the aim-to-fit preview first (see [_updateAim]).
   void _queueLiveFit(CaptureEvent e) {
     final seq = e.liveSeq;
     final points = e.livePoints;
-    if (seq == null || points == null) return;
+    if (seq == null) return;
     if (!_liveSeqGate.accepts(e)) return; // stale snapshot — drop
+    _updateAim(e);
+    if (points == null) return;
     _pendingLiveFit = LiveFitInput(
       seq: seq,
       positions: points,
@@ -1001,8 +1160,66 @@ class _CaptureScreenState extends State<CaptureScreen>
       // a clean re-fit (tracking lost→regained, or a large loop seam): the
       // stale objects must not seed the fit that replaces them.
       previousObjects: _refitWithoutWarmStart ? const [] : _liveObjects,
+      // Tracked feature points ride along when the phone sent them (they are
+      // distinct from the surface snapshot; never a substitute for it).
+      featurePoints: e.liveFeaturePoints,
     );
     unawaited(_pumpLiveFit());
+  }
+
+  /// The aim-to-fit preview (lib/vectorize/live_aim.dart), recomputed on
+  /// every accepted snapshot — synchronously, right here: a cylinder select
+  /// plus one weighted plane fit is cheap next to the full live fit, and the
+  /// preview must land in the same tick as the snapshot to feel instant.
+  ///
+  /// Inputs: the snapshot's camera pose plus its sparse FEATURE points (a
+  /// build that sends no separate feature stream aims on the decimated
+  /// snapshot instead). A snapshot without any of them (iOS, flag off, older
+  /// native builds) leaves the preview untouched — and never claims the
+  /// feature is live ([_aimSeen] stays false, so no aim line shows).
+  ///
+  /// The preview never replaces the fitted objects; it rides the overlay
+  /// payload at a fixed strong alpha, and a first appearance (or a vanish)
+  /// pushes the overlay immediately so it is drawn the moment the user
+  /// points at a surface — not at the next fit.
+  void _updateAim(CaptureEvent e) {
+    final pose = e.cameraPosition;
+    final forward = e.cameraForward;
+    final points = e.liveFeaturePoints ?? e.livePoints;
+    if (pose == null || forward == null || points == null || points.length < 3) {
+      return;
+    }
+    _aimSeen = true;
+    final sw = Stopwatch()..start();
+    final aim = fitAimPlane(
+      positions: points,
+      cameraPosition: Vector3(pose[0], pose[1], pose[2]),
+      cameraForward: Vector3(forward[0], forward[1], forward[2]),
+    );
+    sw.stop();
+    final appeared = aim != null && _aimObject == null;
+    final vanished = aim == null && _aimObject != null;
+    _aimObject = aim;
+    _aimFitPoints = aim?.inlierCount ?? 0;
+    _aimFitMs = sw.elapsedMicroseconds / 1000.0;
+    if (appeared || vanished) _sendLiveOverlay();
+  }
+
+  /// The aim HUD line: class, RMS and outline extents while a surface is
+  /// recognised under the aim ("Wall · flat within 12 mm · 3.2 × 2.4 m"),
+  /// the prompt while nothing is, and null before the first aim-capable
+  /// snapshot (the feature cannot be live yet). Recording only — a paused or
+  /// finishing session shows no aim line.
+  String? _aimHudLine() {
+    if (!_liveVectorize || !_aimSeen || _phase != CapturePhase.recording) {
+      return null;
+    }
+    final aim = _aimObject;
+    if (aim == null) return _aimPromptLine;
+    return '${aimClassLabel(aim.cls)} · '
+        'flat within ${aim.rmsMm.toStringAsFixed(0)} mm · '
+        '${aim.bboxExtent.x.toStringAsFixed(1)} × '
+        '${aim.bboxExtent.y.toStringAsFixed(1)} m';
   }
 
   /// Run the pending fit if none is in flight; afterwards run a newer
@@ -1106,7 +1323,13 @@ class _CaptureScreenState extends State<CaptureScreen>
     final staleIds = _liveTrackingLost
         ? {for (final o in _liveObjects) o.id}
         : _overlayStaleIds;
-    _pushLiveOverlay(buildLiveOverlay(_liveObjects, staleIds: staleIds));
+    _pushLiveOverlay(
+      buildLiveOverlay(
+        _liveObjects,
+        staleIds: staleIds,
+        aimObject: _aimObject,
+      ),
+    );
   }
 
   /// Clear the native overlay (an empty payload): at most one empty send per
@@ -1175,11 +1398,23 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// Rebuild once per second so the elapsed label ticks while recording. A
   /// dropped tick (dialog up, jank) only delays the label by a second.
+  ///
+  /// The same tick drives BOTH clocks: during the stabilising window it
+  /// advances the from-start session clock ([_sinceStartSeconds], which the
+  /// `stabilisedSeconds` metric reads); afterwards it advances the recorded
+  /// elapsed clock — which is why the label stays at 0:00 until tracking has
+  /// held for [kStabilisationDuration].
   void _startElapsedTicker() {
     _elapsedTicker?.cancel();
     _elapsedTicker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _phase == CapturePhase.recording) {
-        setState(() => _elapsedSeconds++);
+        setState(() {
+          if (_stabilising) {
+            _sinceStartSeconds++;
+          } else {
+            _elapsedSeconds++;
+          }
+        });
       }
     });
   }
@@ -1193,6 +1428,9 @@ class _CaptureScreenState extends State<CaptureScreen>
       _phase = capturePhaseTransition(_phase, CaptureAction.pause);
     });
     _elapsedTicker?.cancel();
+    // A pause during the stabilising window suspends it; resume restarts it
+    // fresh (the state must hold `recording` continuously).
+    _stabiliseTimer?.cancel();
     // The frozen field must not keep a live overlay: cleared (the fits, and
     // so the overlay sends, resume with the next snapshot after Resume).
     _clearLiveOverlay();
@@ -1220,6 +1458,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       _statusState = null;
     });
     _startElapsedTicker();
+    if (_stabilising) _restartStabiliseWindow();
     try {
       await _channel.resume();
     } catch (e) {
@@ -1258,6 +1497,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       _phase = capturePhaseTransition(_phase, CaptureAction.finishRequested);
     });
     _elapsedTicker?.cancel();
+    _stabiliseTimer?.cancel();
     await _sub?.cancel();
     _sub = null;
     // The provisional overlay belongs to the LIVE session only: the
@@ -1374,6 +1614,12 @@ class _CaptureScreenState extends State<CaptureScreen>
         if (_liveVectorize) 'liveVectorize': true,
         if (_liveEnoughSeconds != null)
           'liveFitEnoughSeconds': _liveEnoughSeconds,
+        // The stabilising phase (aim-to-fit UX): the session second at which
+        // tracking had held continuously for kStabilisationDuration — how
+        // long the user waited before the recorded time began. Absent when
+        // the scan finished inside the window.
+        if (_stabilisedSeconds != null)
+          'stabilisedSeconds': _stabilisedSeconds,
       });
     } else if (_liveVectorize) {
       // The metrics callback never fired, but the live-fitting disclosure
@@ -1384,6 +1630,8 @@ class _CaptureScreenState extends State<CaptureScreen>
         'liveVectorize': true,
         if (_liveEnoughSeconds != null)
           'liveFitEnoughSeconds': _liveEnoughSeconds,
+        if (_stabilisedSeconds != null)
+          'stabilisedSeconds': _stabilisedSeconds,
       });
     }
     if (!_channel.simulate) {
@@ -1580,6 +1828,9 @@ class _CaptureScreenState extends State<CaptureScreen>
     });
     _sub = _channel.events().listen(_onEvent);
     _startElapsedTicker();
+    // A checkpoint taken (and continued) inside the stabilising window is a
+    // rare but legal path: the window restarts with the continued session.
+    if (_stabilising) _restartStabiliseWindow();
   }
 
   /// A copy of [s] carrying [preset] — everything else identical, except the
@@ -1868,6 +2119,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     final recordingDir = _recordDir;
     _recordDir = null;
     _elapsedTicker?.cancel();
+    _stabiliseTimer?.cancel();
     _clearLiveOverlay();
     await _sub?.cancel();
     try {
@@ -1897,6 +2149,7 @@ class _CaptureScreenState extends State<CaptureScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _elapsedTicker?.cancel();
+    _stabiliseTimer?.cancel();
     _sub?.cancel();
     // The native overlay must not outlive this screen either — same
     // fire-and-forget discipline as the session cancel below (dispose
@@ -1993,6 +2246,8 @@ class _CaptureScreenState extends State<CaptureScreen>
                       child: _DetailsPanel(
                         mode: _mode,
                         record: _record,
+                        liveSurfacePreview: _liveSurfacePreview,
+                        onLiveSurfacePreview: _setLiveSurfacePreview,
                         appliedConfig: _appliedConfig,
                         integrationMode: _integrationMode,
                         rawStatus: _status,
@@ -2019,6 +2274,13 @@ class _CaptureScreenState extends State<CaptureScreen>
                                 ? '${_liveUpdatedIds.length} of ${_liveObjects.length} '
                                     'updated since the last fit'
                                 : null,
+                        // The aim-to-fit preview's cheap diagnostics: how
+                        // many points the last attempt selected, how long it
+                        // took (measured wall time — honest, not a score).
+                        aimFit: _aimSeen
+                            ? '$_aimFitPoints points, '
+                                '${_aimFitMs.toStringAsFixed(1)} ms'
+                            : null,
                       ),
                     ),
                   ),
@@ -2070,6 +2332,8 @@ class _CaptureScreenState extends State<CaptureScreen>
                     voxelCapReached: _voxelCapReached,
                     stableCoverageGuidance: _stableGuidance,
                     seamGuidance: _seamGuidance,
+                    stabilising: _stabilising,
+                    aimLine: _aimHudLine(),
                     processStage: _processStage,
                     errorDetail: _errorDetail,
                     unsaved: _unsavedScan != null,
@@ -2114,6 +2378,8 @@ class _BottomHud extends StatelessWidget {
     this.voxelCapReached = false,
     this.stableCoverageGuidance,
     this.seamGuidance,
+    this.stabilising = false,
+    this.aimLine,
     this.processStage,
     this.errorDetail,
     this.unsaved = false,
@@ -2156,6 +2422,18 @@ class _BottomHud extends StatelessWidget {
   /// stabilized guidance until the forced re-fit lands, then null. The
   /// voxel-grid warning still outranks it.
   final String? seamGuidance;
+
+  /// True while the stabilising window is open (capture just started,
+  /// tracking has not held [kStabilisationDuration] yet): the guidance line
+  /// becomes the stabilising instruction and the elapsed clock stays at
+  /// 0:00. The one-shot seam line still outranks it — a drift disclosure
+  /// must not be suppressed by the transient window.
+  final bool stabilising;
+
+  /// The aim-to-fit HUD line, under the guidance: the recognised surface's
+  /// class/RMS/extents while aiming, the prompt while nothing is recognised,
+  /// null before the first aim-capable snapshot (no line at all then).
+  final String? aimLine;
   final ProcessStage? processStage;
   final String? errorDetail;
 
@@ -2181,15 +2459,18 @@ class _BottomHud extends StatelessWidget {
     // replaces the coverage guidance (one message at a time) — the grid
     // filling up is the most urgent thing the user can act on. The loop-seam
     // line (Phase 3) outranks the ordinary guidance while a seam re-fit is
-    // pending; it is one-shot and clears when that fit lands.
+    // pending; it is one-shot and clears when that fit lands. The
+    // stabilising instruction takes the recording slot for the first
+    // [kStabilisationDuration] of the session.
     final guidance = voxelGridWarning(
           voxelFill: voxelFill,
           voxelCapReached: voxelCapReached,
         ) ??
         (phase == CapturePhase.recording
             ? seamGuidance ??
-                stableCoverageGuidance ??
-                captureGuidance(kind)
+                (stabilising
+                    ? kStabilisingGuidance
+                    : stableCoverageGuidance ?? captureGuidance(kind))
             : captureGuidance(kind));
     final sessionActive =
         phase == CapturePhase.recording || phase == CapturePhase.paused;
@@ -2245,6 +2526,25 @@ class _BottomHud extends StatelessWidget {
               guidance,
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+          ),
+        ],
+        // The aim-to-fit line, under the guidance: what the phone is
+        // pointing at right now (or the prompt to point it at something).
+        // Brighter than the guidance — it is the live recognition feedback.
+        if (aimLine != null && phase != CapturePhase.finishing) ...[
+          const SizedBox(height: Insets.xs),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.l),
+            child: Text(
+              aimLine!,
+              key: const ValueKey('capture_aim_line'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: _hudBlue.withValues(alpha: 0.95),
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -2441,6 +2741,8 @@ class _DetailsPanel extends StatelessWidget {
   const _DetailsPanel({
     required this.mode,
     required this.record,
+    required this.liveSurfacePreview,
+    required this.onLiveSurfacePreview,
     this.appliedConfig,
     this.integrationMode,
     this.rawStatus,
@@ -2450,10 +2752,18 @@ class _DetailsPanel extends StatelessWidget {
     this.liveFitAt,
     this.liveStaleNote,
     this.liveUpdatedNote,
+    this.aimFit,
   });
 
   final CaptureMode mode;
   final bool record;
+
+  /// The camera-view surface preview (the scanned snapshot drawn as
+  /// room-anchored points across the whole camera view) and its Details-panel
+  /// switch: toggling applies to the live native view immediately and
+  /// persists the choice for future sessions.
+  final bool liveSurfacePreview;
+  final ValueChanged<bool> onLiveSurfacePreview;
 
   /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
   final String? appliedConfig;
@@ -2491,6 +2801,11 @@ class _DetailsPanel extends StatelessWidget {
   /// "N of M updated since the last fit" — for objects whose inlier count
   /// moved beyond the relative threshold between fits.
   final String? liveUpdatedNote;
+
+  /// The aim-to-fit preview's diagnostics ("N points, X ms" — the last
+  /// attempt's selected point count and wall time). Null before the first
+  /// aim-capable snapshot: a build without the pose keys shows no row.
+  final String? aimFit;
 
   @override
   Widget build(BuildContext context) {
@@ -2530,12 +2845,34 @@ class _DetailsPanel extends StatelessWidget {
               _detailLine('Live objects', liveStaleNote!, color: _hudAmber),
             if (liveUpdatedNote != null)
               _detailLine('Live objects', liveUpdatedNote!, color: _hudBlue),
+            if (aimFit != null) _detailLine('Aim fit', aimFit!),
             if (loopDrift != null)
               _detailLine(
                 'Loop closed',
                 'seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
                 color: _hudGreen,
               ),
+            // The camera-view surface preview switch: toggles the native
+            // whole-view point pass live and persists the choice beside the
+            // geotag flag for future sessions.
+            SizedBox(
+              width: double.infinity,
+              child: SwitchListTile(
+                value: liveSurfacePreview,
+                onChanged: onLiveSurfacePreview,
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Show scanned surface in camera view',
+                  style: TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+                subtitle: const Text(
+                  'Draws the scan so far over the camera image, fixed in '
+                  'the room.',
+                  style: TextStyle(color: Colors.white38, fontSize: 11),
+                ),
+              ),
+            ),
           ],
         ),
       ),

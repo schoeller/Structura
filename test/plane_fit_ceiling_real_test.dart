@@ -1,0 +1,586 @@
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:structura/model/scan.dart';
+import 'package:structura/vectorize/plane_fit.dart';
+import 'package:structura/vectorize/plane_objects.dart';
+import 'package:vector_math/vector_math_64.dart';
+
+/// Ceiling regressions from a REAL 3 × 3.1 × 5.4 m room scan captured with
+/// the phone pointed at the CEILING (test/fixtures/ceiling_scan_points.f32 —
+/// 5,590 little-endian float32 XYZ points, scan frame; floor y ≈ −1.2,
+/// ceiling y ≈ +1.0…+1.4, walls near-vertical).
+///
+/// The defects, with the full-scan evidence:
+///
+///   1. the ceiling's patches measured up to ~20° from horizontal (tracking
+///      drift while the phone points up) and the 15° horizontal tolerance
+///      classed nearly all of them `unclassifiedPlane` — ground/ceiling now
+///      tolerate [PlaneFitOptions.ceilingMaxTiltDeg] (25°);
+///   2. pieces of the ONE ceiling did not merge (different tilts and
+///      heights within ~0.3 m) — near-horizontal pieces in the upper half
+///      whose axes differ by up to the ceiling tolerance and whose gap is
+///      ≤ [maxThickCeilingGapMeters] now merge like thick walls, reporting
+///      [PrimitiveObject.thicknessMeters];
+///   3. drift also tilted near-vertical surfaces off the 15° wall band —
+///      a plane within [PlaneFitOptions.wallMaxDriftTiltDeg] (25°) of
+///      vertical whose centroid lies between the height range's quarters
+///      classes wall;
+///   4. tilt alone cannot finish the job: the height-BAND rule (see
+///      [PlaneFitOptions.heightBandCeilingFraction] and siblings) classes
+///      by position after every exact tilt rule failed — a ceiling is the
+///      room's TOP surface even where it slopes.
+///
+/// Honest fixture note: this 5,590-point slice is roughly 1/8 of the full
+/// scan (the evidence's 698-point patch appears here as an ~87-point
+/// region). At slice density the SEEDLESS positions-only fits bend the
+/// bigger ceiling fragments to 26–36° from horizontal — beyond the exact
+/// 25° tilt tolerance, so tilt-only classing left them `unclassifiedPlane`.
+/// The height-band rule now finishes the classification: those fragments'
+/// centroids sit in the top 30% of the height range and 27–36° is within
+/// the band's 45° tilt tolerance, so the fixture classes FIVE ceilings
+/// (the ≈87-point ≈23° patch via the exact rule; the four 27–36°
+/// fragments via the band) plus two walls — 7 of 7 objects classed. The
+/// two smaller evidence patches (131/78 pts ≈ 16/10 points here) fall
+/// below `minRegionPoints` and cannot appear at all. The full-scan
+/// 12–20° patches are covered by the synthetic drift tests below.
+/// Grows a triangle mesh patch by patch (consistent winding → sane derived
+/// normals for the fit's normal gate). No Random, no clock.
+class Builder {
+  final List<double> pos = [];
+  final List<int> idx = [];
+
+  void grid({
+    required List<double> origin,
+    required List<double> uAxis,
+    required List<double> vAxis,
+    required int stepsU,
+    required int stepsV,
+  }) {
+    final ids = List.generate(
+      stepsU + 1,
+      (_) => List<int>.filled(stepsV + 1, 0),
+    );
+    for (var i = 0; i <= stepsU; i++) {
+      for (var j = 0; j <= stepsV; j++) {
+        ids[i][j] = pos.length ~/ 3;
+        pos
+          ..add(origin[0] + uAxis[0] * i + vAxis[0] * j)
+          ..add(origin[1] + uAxis[1] * i + vAxis[1] * j)
+          ..add(origin[2] + uAxis[2] * i + vAxis[2] * j);
+      }
+    }
+    for (var i = 0; i < stepsU; i++) {
+      for (var j = 0; j < stepsV; j++) {
+        final a = ids[i][j], b = ids[i + 1][j];
+        final c = ids[i][j + 1], d = ids[i + 1][j + 1];
+        idx
+          ..add(a)
+          ..add(b)
+          ..add(c)
+          ..add(b)
+          ..add(d)
+          ..add(c);
+      }
+    }
+  }
+
+  MeshData mesh() => MeshData(
+        positions: Float32List.fromList(pos),
+        indices: Uint32List.fromList(idx),
+      );
+}
+
+void main() {
+  // Plane tilt from the horizontal plane, degrees (0° = vertical wall).
+  double tiltFromHorizontal(Vector3 n) =>
+      90.0 - math.asin(n.y.abs().clamp(0.0, 1.0)) * 180.0 / math.pi;
+  // Plane tilt from the vertical axis, degrees (0° = vertical wall).
+  double tiltFromVertical(Vector3 n) =>
+      math.asin(n.y.abs().clamp(0.0, 1.0)) * 180.0 / math.pi;
+
+  // The fixture as a positions-only buffer (the live snapshot's shape: no
+  // indices, no normals — the fitter derives what it needs).
+  Float32List loadCeilingFixture() {
+    final b =
+        File('test/fixtures/ceiling_scan_points.f32').readAsBytesSync();
+    final floats = b.length ~/ 4;
+    final bd = ByteData.sublistView(b);
+    final out = Float32List(floats);
+    for (var i = 0; i < floats; i++) {
+      out[i] = bd.getFloat32(4 * i, Endian.little);
+    }
+    return out;
+  }
+
+  // A 4 × 3 m floor at y = 0 (x −2..2, z −1.5..1.5), 5 cm grid.
+  void addFloor(Builder b) {
+    b.grid(
+      origin: [-2, 0, -1.5],
+      uAxis: [0.05, 0, 0],
+      vAxis: [0, 0, 0.05],
+      stepsU: 80,
+      stepsV: 60,
+    );
+  }
+
+  ScanPlaneInfo plane(String type, List<double> c, List<double> n) =>
+      ScanPlaneInfo(
+        type: type,
+        cx: c[0],
+        cy: c[1],
+        cz: c[2],
+        nx: n[0],
+        ny: n[1],
+        nz: n[2],
+        extentX: 1,
+        extentZ: 1,
+        polygonVertices: 0,
+      );
+
+  group('real ceiling scan (fixture, positions-only, no seeds)', () {
+    test('the drift-tilted ceiling patches class ceiling (exact rule + '
+        'height band)', () {
+      final positions = loadCeilingFixture();
+      final mesh = MeshData(positions: positions, indices: Uint32List(0));
+      final (boundsMin, boundsMax) = mesh.bounds();
+      final midHeight = (boundsMin.y + boundsMax.y) / 2;
+      final heightRange = boundsMax.y - boundsMin.y;
+      final ceilingBandBottomY =
+          boundsMax.y -
+              PlaneFitOptions.heightBandCeilingFraction * heightRange;
+      final r = fitPlanes(mesh, const [], scanId: 'ceiling-fixture');
+      expect(r.pointCount, 5590);
+
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(ceilings, hasLength(5), reason: 'what the fixture yields now: '
+          'the ≈87-point ≈23° patch classes ceiling by the exact tilt rule; '
+          'the four larger fragments fit at 27–36° from horizontal on this '
+          'slice — beyond the exact 25° tolerance — but their centroids sit '
+          'in the top 30% of the height range, so the height-band rule '
+          'classes them ceiling too (a ceiling is the room\'s TOP surface '
+          'even where it slopes)',);
+
+      // The exact-rule patch: within the 25° exact ceiling tolerance.
+      final exact = ceilings
+          .where((o) => tiltFromHorizontal(o.normal) <= 25.0)
+          .toList();
+      expect(exact, hasLength(1));
+      final c = exact.single;
+      expect(c.inlierCount, greaterThanOrEqualTo(80));
+      expect(
+        c.frame.centroid.y,
+        greaterThanOrEqualTo(midHeight),
+        reason: 'upper half of the height range',
+      );
+
+      // The band ceilings: beyond the exact tolerance, inside the top
+      // band, inside the 45° band tilt — and NOT classed by anything
+      // middle-band.
+      final band = ceilings
+          .where((o) => tiltFromHorizontal(o.normal) > 25.0)
+          .toList();
+      expect(band, hasLength(4));
+      for (final o in band) {
+        expect(
+          tiltFromHorizontal(o.normal),
+          lessThanOrEqualTo(PlaneFitOptions.ceilingMaxBandTiltDeg),
+          reason: '${o.inlierCount} pts at '
+              '${tiltFromHorizontal(o.normal).toStringAsFixed(1)}° — '
+              'drift-bent but inside the band tolerance',
+        );
+        expect(
+          o.frame.centroid.y,
+          greaterThanOrEqualTo(ceilingBandBottomY),
+          reason: 'the top band is what classes it — a middle-band '
+              'near-horizontal surface would stay unclassified',
+        );
+      }
+
+      // The full-scan patches at 12–20° are represented here by exactly
+      // one exact-rule ceiling object: report the merge count honestly —
+      // no ceiling pieces merged on the slice (the captured patches have
+      // holes between them, so their outlines do not overlap).
+      expect(
+        ceilings.every((o) => o.thicknessMeters == null),
+        isTrue,
+        reason: 'no merge happened on the slice, so no ceiling reports '
+            'thickness',
+      );
+    });
+
+    test('exact tilt rules win: drift wall and strict wall stay walls, '
+        'and no ceiling comes from the middle band', () {
+      final positions = loadCeilingFixture();
+      final mesh = MeshData(positions: positions, indices: Uint32List(0));
+      final (boundsMin, boundsMax) = mesh.bounds();
+      final heightRange = boundsMax.y - boundsMin.y;
+      final lowerQuarter = boundsMin.y + heightRange / 4;
+      final upperQuarter = boundsMax.y - heightRange / 4;
+      final groundBandTopY =
+          boundsMin.y +
+              PlaneFitOptions.heightBandGroundFraction * heightRange;
+      final ceilingBandBottomY =
+          boundsMax.y -
+              PlaneFitOptions.heightBandCeilingFraction * heightRange;
+      final r = fitPlanes(mesh, const [], scanId: 'ceiling-fixture-2');
+
+      // The observed split on the fixture: the four drift-bent fragments
+      // (27–36° from horizontal, centroids in the top 30%) class ceiling
+      // via the height band — before the band rule they were the four
+      // `unclassifiedPlane` objects this test pinned; the ≈23° patch
+      // classes ceiling via the exact rule; both walls are unchanged.
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ceiling),
+        hasLength(5),
+      );
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.wall),
+        hasLength(2),
+      );
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.unclassifiedPlane),
+        hasLength(0),
+        reason: 'every fragment is now classed: 27–36° from horizontal is '
+            'inside the top band\'s 45° tolerance',
+      );
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ground),
+        isEmpty,
+        reason: 'no fitted region sits in the bottom band on this slice',
+      );
+      // Band discipline: any ground/ceiling here was classed from a
+      // top/bottom-band centroid (or the exact rules) — never from the
+      // middle band.
+      for (final o in r.objects) {
+        if (o.cls == VectorClass.ceiling) {
+          expect(
+            o.frame.centroid.y,
+            greaterThanOrEqualTo(ceilingBandBottomY),
+            reason: '${o.inlierCount} pts: a ceiling must sit in the top '
+                'band or clear the exact tilt rule above mid-height',
+          );
+        }
+        if (o.cls == VectorClass.ground) {
+          expect(
+            o.frame.centroid.y,
+            lessThanOrEqualTo(groundBandTopY),
+          );
+        }
+      }
+      final driftWalls = r.objects
+          .where((o) =>
+              o.cls == VectorClass.wall && tiltFromVertical(o.normal) > 15.0,)
+          .toList();
+      expect(driftWalls, hasLength(1));
+      expect(driftWalls.single.inlierCount, greaterThanOrEqualTo(140));
+      // The exact drift rule wins before the bands: the drift wall's
+      // centroid stays between the quarters (and just below the top band
+      // at ≈0.69 of the range — a band-classed wall would need the
+      // middle band).
+      expect(
+        driftWalls.single.frame.centroid.y,
+        greaterThanOrEqualTo(lowerQuarter),
+      );
+      expect(
+        driftWalls.single.frame.centroid.y,
+        lessThanOrEqualTo(upperQuarter),
+      );
+    });
+
+    test('the height-band constants are the named values', () {
+      expect(PlaneFitOptions.heightBandCeilingFraction, 0.30);
+      expect(PlaneFitOptions.heightBandGroundFraction, 0.25);
+      expect(PlaneFitOptions.ceilingMaxBandTiltDeg, 45.0);
+      expect(PlaneFitOptions.groundMaxBandTiltDeg, 30.0);
+      expect(PlaneFitOptions.wallMaxBandTiltDeg, 40.0);
+    });
+
+    test('the fit is deterministic on real points', () {
+      final mesh = MeshData(
+        positions: loadCeilingFixture(),
+        indices: Uint32List(0),
+      );
+      final a = fitPlanes(mesh, const [], scanId: 'det');
+      final b = fitPlanes(mesh, const [], scanId: 'det');
+      expect(a.objects.length, b.objects.length);
+      for (var i = 0; i < a.objects.length; i++) {
+        expect(
+          a.objects[i].toJson(),
+          b.objects[i].toJson(),
+          reason: 'object $i differs',
+        );
+      }
+    });
+  });
+
+  group('drift classing (the evidence geometry, synthetic)', () {
+    test('a ceiling tilted 20° from horizontal classes ceiling — the full '
+        'scan\'s patches were 12–20° and the old 15° band dropped them', () {
+      final b = Builder();
+      addFloor(b);
+      // Ceiling y = 2.5 + tan20°·x for x −2..2, z −1.5..1.5.
+      final t = math.tan(20 * math.pi / 180);
+      b.grid(
+        origin: [-2, 2.5 - t * 2, -1.5],
+        uAxis: [0.05, 0.05 * t, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'drift-ceil');
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(ceilings, hasLength(1));
+      expect(tiltFromHorizontal(ceilings.single.normal), closeTo(20, 2));
+      expect(ceilings.single.frame.centroid.y, greaterThan(2.0));
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ground),
+        hasLength(1),
+        reason: 'the floor is untouched',
+      );
+    });
+
+    test('a ground plane tilted 20° classes ground', () {
+      final b = Builder();
+      // Tilted floor y = 0.3 + tan20°·x for x −2..2 (its left edge dips to
+      // −0.43 — still the room's lowest surface), plus a flat ceiling.
+      final t = math.tan(20 * math.pi / 180);
+      b.grid(
+        origin: [-2, 0.3 - t * 2, -1.5],
+        uAxis: [0.05, 0.05 * t, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      b.grid(
+        origin: [-2, 2.5, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'drift-ground');
+      final grounds =
+          r.objects.where((o) => o.cls == VectorClass.ground).toList();
+      expect(grounds, hasLength(1));
+      expect(tiltFromHorizontal(grounds.single.normal), closeTo(20, 2));
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ceiling),
+        hasLength(1),
+      );
+    });
+
+    test('a wall tilted 20° from vertical with a mid-height centroid '
+        'classes wall (drift band)', () {
+      final b = Builder();
+      addFloor(b);
+      // Wall along x 0..2, rising y 0.1..2.45 while drifting z 0..0.86:
+      // normal (0, ∓sin20°, ±cos20°) → 20° from vertical.
+      final s = math.sin(20 * math.pi / 180);
+      final c = math.cos(20 * math.pi / 180);
+      b.grid(
+        origin: [0, 0.1, 0],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0.05 * c, 0.05 * s],
+        stepsU: 40,
+        stepsV: 50,
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'drift-wall');
+      final walls =
+          r.objects.where((o) => o.cls == VectorClass.wall).toList();
+      expect(walls, hasLength(1), reason: 'one drift-tilted wall');
+      expect(tiltFromVertical(walls.single.normal), closeTo(20, 2));
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ceiling),
+        isEmpty,
+        reason: 'the tilted wall is no ceiling',
+      );
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ground),
+        hasLength(1),
+      );
+    });
+
+    test('a plane 30° from vertical with a mid-band centroid classes wall '
+        '(height-band rule — expectation deliberately updated)', () {
+      final b = Builder();
+      addFloor(b);
+      final s = math.sin(30 * math.pi / 180);
+      final c = math.cos(30 * math.pi / 180);
+      b.grid(
+        origin: [0, 0.1, 0],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0.05 * c, 0.05 * s],
+        stepsU: 40,
+        stepsV: 50,
+      );
+      final mesh = b.mesh();
+      final (boundsMin, boundsMax) = mesh.bounds();
+      final heightRange = boundsMax.y - boundsMin.y;
+      final groundBandTopY =
+          boundsMin.y +
+              PlaneFitOptions.heightBandGroundFraction * heightRange;
+      final ceilingBandBottomY =
+          boundsMax.y -
+              PlaneFitOptions.heightBandCeilingFraction * heightRange;
+      final r = fitPlanes(mesh, const [], scanId: 'steep');
+      // Steep-but-not-horizontal: 30° off vertical, 60° off horizontal.
+      final steep = r.objects
+          .where((o) =>
+              tiltFromVertical(o.normal) > 25.0 &&
+              tiltFromVertical(o.normal) < 65.0,)
+          .toList();
+      expect(steep, hasLength(1));
+      expect(tiltFromVertical(steep.single.normal), closeTo(30, 2));
+      // Premise: the plane's centroid is in the MIDDLE band (above the
+      // ground band, below the ceiling band) — so neither position band
+      // claims it.
+      expect(steep.single.frame.centroid.y, greaterThan(groundBandTopY));
+      expect(
+        steep.single.frame.centroid.y,
+        lessThan(ceilingBandBottomY),
+      );
+      // DELIBERATE expectation change (was `unclassifiedPlane`): under the
+      // height-band rule a middle-band plane up to
+      // [PlaneFitOptions.wallMaxBandTiltDeg] (40°) from vertical classes
+      // wall — a mid-band centroid already argues "wall, not floor or
+      // ceiling", and 30° of drift sits inside that tolerance. It is
+      // still explicitly not ground and not ceiling.
+      expect(steep.single.cls, VectorClass.wall);
+      expect(steep.single.cls, isNot(VectorClass.ground));
+      expect(steep.single.cls, isNot(VectorClass.ceiling));
+    });
+
+    test('a plane 60° from vertical (30° from horizontal) in the middle '
+        'band stays unclassifiedPlane — no band takes it', () {
+      final b = Builder();
+      addFloor(b);
+      final s = math.sin(60 * math.pi / 180);
+      final c = math.cos(60 * math.pi / 180);
+      b.grid(
+        origin: [0, 0.1, 0],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0.05 * c, 0.05 * s],
+        stepsU: 40,
+        stepsV: 50,
+      );
+      final mesh = b.mesh();
+      final (boundsMin, boundsMax) = mesh.bounds();
+      final heightRange = boundsMax.y - boundsMin.y;
+      final groundBandTopY =
+          boundsMin.y +
+              PlaneFitOptions.heightBandGroundFraction * heightRange;
+      final ceilingBandBottomY =
+          boundsMax.y -
+              PlaneFitOptions.heightBandCeilingFraction * heightRange;
+      final r = fitPlanes(mesh, const [], scanId: 'steeper');
+      // The floor is horizontal (90° from vertical) — filter it out and
+      // keep the 60°-from-vertical plane.
+      final steep = r.objects
+          .where((o) =>
+              tiltFromVertical(o.normal) > 45.0 &&
+              tiltFromVertical(o.normal) < 75.0,)
+          .toList();
+      expect(steep, hasLength(1));
+      final o = steep.single;
+      expect(tiltFromVertical(o.normal), closeTo(60, 2));
+      // Premise: middle band — the near-horizontal surface fails both
+      // position bands (a drift-warped table top: horizontal-ish, but
+      // furniture, not the room's top or bottom surface).
+      expect(o.frame.centroid.y, greaterThan(groundBandTopY));
+      expect(o.frame.centroid.y, lessThan(ceilingBandBottomY));
+      // 30° from horizontal is beyond the exact 25° ground/ceiling
+      // tolerance, the top/bottom bands reject the position, and 60° from
+      // vertical is beyond the wall band's 40° — nothing classes it.
+      expect(o.cls, VectorClass.unclassifiedPlane);
+    });
+  });
+
+  group('drift-tilted ceiling merge', () {
+    // Two pieces of ONE ceiling tilted ±12° (24° apart — inside the 25°
+    // ceiling tolerance), their planes 0.3 m apart at the overlapping seam,
+    // footprints overlapping over 1.5 of 2.0 m. Detected seeds keep the
+    // pieces deterministic (as the thick-wall regression does).
+    (PlaneFitResult, MeshData) buildSplitCeiling(double halfTiltDeg) {
+      final t = math.tan(halfTiltDeg * math.pi / 180);
+      final s = math.sin(halfTiltDeg * math.pi / 180);
+      final c = math.cos(halfTiltDeg * math.pi / 180);
+      final b = Builder();
+      addFloor(b);
+      // Piece A: y = 2.5 + t·x, x −1.25..0.75, z −1.5..1.5.
+      b.grid(
+        origin: [-1.25, 2.5 - t * 1.25, -1.5],
+        uAxis: [0.05, 0.05 * t, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 40,
+        stepsV: 60,
+      );
+      // Piece B: y = 2.8 − t·x, x −0.75..1.25, z −1.5..1.5 — 0.3 m above A
+      // at the seam (x = 0), overlapping A's footprint.
+      b.grid(
+        origin: [-0.75, 2.8 + t * 0.75, -1.5],
+        uAxis: [0.05, -0.05 * t, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 40,
+        stepsV: 60,
+      );
+      final seeds = [
+        plane('HORIZONTAL_UPWARD', [0, 0, 0], [0, 1, 0]),
+        plane('HORIZONTAL_UPWARD', [-0.25, 2.5 - t * 0.25, 0], [-s, c, 0]),
+        plane('HORIZONTAL_UPWARD', [-0.25, 2.8 + t * 0.25, 0], [s, c, 0]),
+      ];
+      return (fitPlanes(b.mesh(), seeds, scanId: 'ceil-merge'), b.mesh());
+    }
+
+    test('pieces 24° apart, ≤ 0.35 m apart in height, overlapping — merge '
+        'into ONE ceiling reporting thickness', () {
+      final (r, mesh) = buildSplitCeiling(12);
+      final (boundsMin, boundsMax) = mesh.bounds();
+      final midHeight = (boundsMin.y + boundsMax.y) / 2;
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(ceilings, hasLength(1), reason: 'two pieces of one drift-'
+          'tilted ceiling are ONE object',);
+      final merged = ceilings.single;
+      expect(merged.frame.centroid.y, greaterThan(midHeight));
+      expect(
+        tiltFromHorizontal(merged.normal),
+        lessThanOrEqualTo(25.0),
+        reason: 'the merged mid-plane is still near-horizontal',
+      );
+      // The thick-merge path reports the member planes' spread.
+      expect(merged.thicknessMeters, isNotNull);
+      expect(merged.thicknessMeters!, greaterThan(0.05));
+      expect(merged.thicknessMeters!, lessThan(0.45));
+      // Inliers are summed (two ~2,500-point pieces plus nothing else).
+      expect(merged.inlierCount, greaterThan(4000));
+      // The floor survives as its own object.
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ground),
+        hasLength(1),
+      );
+    });
+
+    test('pieces tilted 30° apart (beyond the ceiling tolerance) stay '
+        'separate ceilings', () {
+      final (r, _) = buildSplitCeiling(15);
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(ceilings, hasLength(2), reason: '30° of relative drift is '
+          'beyond the ceiling merge tolerance',);
+      expect(
+        ceilings.every((o) => o.thicknessMeters == null),
+        isTrue,
+        reason: 'no thick merge happened',
+      );
+    });
+
+    test('the ceiling thick gap is the named 0.35 m constant', () {
+      expect(maxThickCeilingGapMeters, 0.35);
+    });
+  });
+}

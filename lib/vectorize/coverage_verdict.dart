@@ -43,9 +43,11 @@ const int kVerdictMinWallsForRoom = 3;
 const double kVerdictMinSectorCoverage = 0.3;
 
 /// A plane counts as a CEILING candidate when it is an unclassified plane
-/// (the fitter classes near-horizontal planes below mid-height as ground, so
-/// an unclassified near-horizontal plane IS above mid-height) whose normal
-/// is near-vertical — |ny| at least this. Unvalidated until device-tested.
+/// whose normal is near-vertical — |ny| at least this. The fallback for
+/// sidecars fitted before `VectorClass.ceiling` existed (the old fitter
+/// classed near-horizontal planes below mid-height as ground, so an
+/// unclassified near-horizontal plane WAS above mid-height). Unvalidated
+/// until device-tested.
 const double kVerdictCeilingMinVerticalNy = 0.9;
 
 /// The number of direction sectors the progress events carry (the same
@@ -118,14 +120,19 @@ CoverageVerdict verdict({
     switch (o.cls) {
       case VectorClass.ground:
         ground = true;
+      case VectorClass.ceiling:
+        // The fitter classes near-horizontal planes above the mesh's
+        // mid-height as ceiling — the class IS the verdict.
+        ceiling = true;
       case VectorClass.wall || VectorClass.sheetPile:
         final captured = o.extentCovered >= kVerdictMinExtentCaptured &&
             o.confidence >= kVerdictMinConfidence;
         (captured ? capturedWalls : partialWalls).add(o);
       case VectorClass.road || VectorClass.unclassifiedPlane:
-        // A ceiling: an unclassified plane with a near-vertical normal — the
-        // fitter classes near-horizontal planes BELOW mid-height as ground,
-        // so an unclassified near-horizontal plane is above it.
+        // Fallback for sidecars fitted before the ceiling class existed: an
+        // unclassified plane with a near-vertical normal — the old fitter
+        // classed near-horizontal planes BELOW mid-height as ground, so an
+        // unclassified near-horizontal plane was above it.
         if (o.cls == VectorClass.unclassifiedPlane &&
             o.normal.y.abs() >= kVerdictCeilingMinVerticalNy) {
           ceiling = true;
