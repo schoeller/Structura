@@ -1,0 +1,231 @@
+# STRUCTURA VECTORIZE — Agent Master Brief
+# Semantic vectorized civil-engineering objects with live overlay
+# Status: refined direction (v2). Read this file fully before your session task.
+
+This is the refined version of the owner's brief. Changes from v1 are listed at
+the end so they can be reviewed in one place.
+
+## Context (agent: read only these files before starting any phase)
+- docs/ARCHITECTURE.md (data flow, capture contract, STR1 replay, binary blob layouts)
+- ROADMAP.md (Shipped v0.8.0 + Known limitations)
+- docs/HANDOVER.md (verification commands, toolchain paths, known limitations)
+- lib/mesh/scan_processor.dart, lib/mesh/optimize.dart
+- lib/mesh/regularize.dart (plane snapping, per-plane flatness, tilt, right angles,
+  wall-to-wall measurements — the "Straighten walls" geometry)
+- lib/mesh/straighten.dart (the switchable Straighten-walls policy and undo)
+- lib/model/capture_report.dart (the Report tab and the PDF both read this)
+- lib/export/ifc_exporter.dart, lib/export/exporters.dart (DXF)
+- docs/EVALUATION-PLAN.md if present
+Do not explore the host/native code beyond the files a phase explicitly names.
+
+## Product goal
+After and during a scan, Structura recognizes civil-engineering objects in the
+mesh — ground surface, road, wall, column, trench, pipeline, sheet-pile wall —
+as PARAMETRIC primitives (planes, cylinders, plane-intersection profiles) with
+per-object fit residual, rendered live in the scan scene as translucent
+overlays and exported through the existing IFC 4x3 / DXF exporters.
+
+## Accepted behaviors (decided by owner, do not revisit)
+- Overlay lag of ~1-2 s is accepted and intended; not a defect.
+- Live re-fitting (objects changing while more data arrives) is expected
+  behavior; visualize it via confidence, never hide it.
+- Drift handling is REQUIRED and bounded (see Phase 3):
+  - during a scan, drift is detected and disclosed — affected objects are
+    labelled provisional and the seam is reported;
+  - after finish, objects are re-fitted on the final mesh and those are
+    authoritative;
+  - mid-session re-warping of the scan is out of scope.
+
+## Non-negotiables (repo culture)
+- On-device, offline, no new network behavior, no analytics.
+- Honest metrics only: report "fit residual (RMS mm)" and "inliers / extent
+  covered". Never the word "accuracy" for a fit. Provisional live objects must
+  be labelled provisional in UI and report.
+- Non-destructive passes: input buffers never written; feature flags default
+  OFF until device-validated; existing flag-OFF output must stay byte-identical
+  (golden tests, including the committed reference fixtures).
+- Pure-Dart modules for all fitting, model, persistence and export logic
+  (isolate-safe, no Flutter imports), so the iOS capture path inherits them
+  unchanged.
+- No new dependencies without the owner's approval.
+- Every threshold is a named constant in one place per module, doc-commented
+  "unvalidated until device-tested", and logged to DECISIONS.md.
+- Fresh session per phase. One phase per session. Update DECISIONS.md (beside
+  ROADMAP.md; create if absent) and append one section to
+  docs/ARCHITECTURE.md per phase. Never modify ROADMAP.md ownership sections.
+- All work is for both platforms unless a phase explicitly states otherwise.
+
+## Object model (define in Phase 1, all later phases build on it)
+PrimitiveObject {
+  id,
+  class (ground | road | wall | sheetPile | column | pipeline | trench | unclassified),
+  primitive (plane{n, d} | cylinder{axis, r} | profile{planeRefs}),
+  // Pose of the object in the scan's coordinate frame. Keep it as a separate,
+  // swappable field from day one so a later phase can re-anchor it without
+  // touching the fit.
+  frame: centroid + basis,
+  origin (scan frame at fit time: "live" grid frame or final mesh),
+  inlierCount, inlierRatio, extentCovered,
+  rmsMm,
+  confidence,
+  provisional (bool) + staleness,
+  sourcePass (live | final),
+  fittedMesh (raw | straightened),
+  bboxExtent
+}
+
+## Phase plan — one session each, in order
+
+### Phase 1 — V1 plane fitter (post-capture, no ML)
+Files: new lib/vectorize/plane_objects.dart (model), plane_fit.dart,
+persistence.dart; edit lib/mesh/scan_processor.dart, the exporters, the PDF
+report code. Import from lib/mesh/regularize.dart; leave lib/mesh/straighten.dart
+untouched.
+1. Seeding and clustering
+   - Seed clusters from the scan's detected planes when the scan has them
+     (Android and iOS both record planes with outlines, normals and extents).
+   - When there are none, seed from a dominant-normal histogram.
+   - Refine each cluster by region growing: normal similarity above a constant,
+     distance band of AT LEAST one voxel size (a fixed 2 cm band is finer than
+     the Room preset's 3 cm voxels). Then refine by weighted least squares,
+     weighting by per-vertex confidence where it exists.
+   - Minimum region size as a named constant.
+2. Rule-based classing V1 (geometry only)
+   - Near-horizontal and below the scan's mid-height → ground.
+   - Near-vertical → wall.
+   - Near-vertical, tall and narrow, with a periodic ripple across its width
+     → sheet-pile candidate at reduced confidence. (Unvalidated: real sheet
+     piles are corrugated; if the ripple test is unreliable, report it.)
+   - Road is NOT assigned by geometry. Roads lie at ground level, so height
+     cannot separate them from ground. Road is a user tag in the review until
+     Phase 4.
+3. Flag `vectorizePlanes` (default OFF) in ScanProcessor after the existing
+   operations.
+4. Fit on the mesh as it is after the existing processing steps, and record
+   `fittedMesh`. If the user later runs "Straighten walls", state in the report
+   that the objects were fitted before straightening (or re-fit on demand —
+   pick one and log it in DECISIONS.md).
+5. Persistence: write a versioned `primitives.json` beside the scan (schema
+   version field; unknown or newer versions load as "no objects", never throw).
+   Include it in the review bundle. Old scans without the file load unchanged.
+6. Report Accuracy section: one row per object (class, provisional or final,
+   inliers and extent covered, RMS mm). Exports: DXF through the existing
+   outline path; IFC — ground → IfcSlab, wall → IfcWall, sheet pile → IfcPile
+   with the sheet-pile type (check the exact entity and type names against the
+   IFC 4x3 schema before using them; IFC 4x3 also has road and trench entities
+   for later phases). Flag OFF → exports and all other output byte-identical.
+7. Tests: synthetic mesh (two walls, a floor, a ripple wall, Gaussian noise) →
+   correct cluster count, sub-millimetre residual on clean input, graceful
+   degradation with noise, no road assigned by geometry; golden flag-OFF test;
+   persistence round trip and unknown-version tolerance; existing
+   straighten-walls tests pass unchanged.
+Done gate: `flutter test` green; report shows plane rows; DECISIONS.md records
+D1 and D2 as "agent default, pending owner".
+
+### Phase 2 — V2 cylinders + trench profiles
+Files: new lib/vectorize/cylinder_fit.dart, profile_fit.dart; wired like
+Phase 1 behind flag `vectorizeCylinders` (default OFF).
+1. Cylinder fit on the points not claimed by planes (Gaussian-Newton or Pratt;
+   self-contained, no new dependencies): column (near-vertical axis) and
+   pipeline (any axis). Minimum radius, maximum radius and aspect ratio are
+   named constants.
+2. Trench: two opposing, parallel vertical planes below the ground plane, with
+   a minimum separation → a profile object from the plane intersections.
+   Class "trench" only when the geometry is unambiguous, else "unclassified".
+3. IFC: column → IfcColumn, pipeline → IfcPipeSegment, trench → the IFC 4x3
+   trench entity if it exists, else IfcElementAssembly. Document the mapping
+   honestly in the report.
+4. Tests: synthetic cylinder scene and synthetic trench box scene; residual
+   thresholds as named constants.
+Done gate: tests green; flag-OFF golden tests still green.
+
+### Phase 3 — V3 live overlay + drift handling (required)
+Files named by the session when it starts. Native: the Android capture view
+renderer and capture plugin. Shared: the existing event channel. iOS: see
+step 7.
+1. Snapshot path: REUSE the existing decimated point snapshot that already
+   feeds the native inset view. Cap each update at a bounded number of points
+   (a named constant of a few tens of thousands). No GL-thread allocation
+   beyond pool reuse; drop an update when busy, never queue it.
+2. Dart VectorizeWorker isolate: warm-started incremental fitting from the
+   previous objects; publishes an immutable PrimitiveSnapshot of a few kB.
+3. Native overlay in the capture view: translucent per-class colours, opacity
+   following confidence, drawn above the camera image. The 1-2 s trailing
+   appearance is intended.
+4. Drift handling (required, bounded as stated under Accepted behaviors):
+   a. Mark objects stale and re-fit them at the next snapshot when tracking is
+      lost and regained, or when the part of the grid they occupy changes beyond
+      a named threshold. (ARCore has no "relocalization" callback; tracking
+      state changes and pose jumps are the available signals.)
+   b. While the measured loop seam exceeds a named constant, do not create new
+      objects in the seam region. On loop closure, re-fit the affected region
+      within a bounded budget. If the density-normalized duplication check
+      transfers to a live window, apply it live; otherwise detect, disclose
+      (dim the objects and report the seam) and correct only at finish. Log
+      which variant shipped in DECISIONS.md.
+   c. At finish, re-fit on the final mesh; those objects are authoritative.
+      Live objects are labelled provisional in the report.
+   d. Anchor binding is NOT required: objects fitted from the live grid are
+      already expressed in the camera session's own coordinate frame, which
+      does not change during a scan.
+5. STR1: record the snapshot cadence. Golden replay test: the replayed overlay
+   converges to the post-capture objects within a named tolerance.
+6. Tests: synthetic scenes with an injected tracking loss and an injected seam
+   offset → re-fit occurs, no crash, staleness reported honestly.
+7. iOS: the capture view on iOS needs an equivalent overlay. Implement it in
+   this phase, or — only if the owner agrees — record in DECISIONS.md that the
+   live overlay is Android-only for now. Post-capture fitting and export work
+   on iOS regardless.
+Non-goals: no pose-graph or SLAM, no mid-session re-warping, no image
+re-localization.
+Done gate: on a device, a scan of a wall-floor corner shows the overlay within
+2 s; objects re-fit after an injected tracking loss; replay golden test green.
+
+### Phase 4 — V4 semantic labels (ML, last)
+Files: native packet worker (Android first), STR1 format, Dart VectorizeWorker.
+0. This phase needs a TensorFlow Lite dependency: get the owner's approval
+   before adding it. The model itself is out of scope, so this phase ships no
+   real labels; it delivers the interface, the recording format and the tests.
+1. Run a small quantized instance-segmentation model on the existing camera
+   image inside the native packet worker, using the existing depth-to-pixel
+   map. Store one class byte per pixel, bit-packed.
+2. Extend STR1 recording and replay with the label channel (versioned,
+   backward compatible; old recordings replay without labels).
+3. Labels replace the Phase 1 rule-based classing where they disagree; the
+   rules remain as the fallback when the model is absent or disabled (flag
+   `semanticLabels`, default OFF). Confidence merge rules as named constants.
+4. Recordings with labels double as the training dataset for the civil
+   classes; document the collection workflow in the module. Recordings contain
+   camera images: the existing opt-in and the review-bundle rule (recordings
+   are never bundled) continue to apply.
+Done gate: replay with synthetic masks classifies walls and floor correctly;
+old recordings replay unchanged; golden tests green.
+
+## Decision points (agent defaults now; a review session with the owner before
+finalizing any threshold that affects shipped output)
+- D1: cluster seeding — detected-plane seeds first, dominant-normal histogram
+  as fallback (default).
+- D2: road vs ground without ML — user tag at review time (default);
+  automatic classification deferred to Phase 4.
+- D3: which live drift variant shipped in Phase 3 (4b).
+- D4: fit before or after "Straighten walls" (Phase 1, step 4).
+
+## Changes from v1
+- Drift is now defined as detect + disclose during the scan, and a re-fit at
+  finish; v1 called it a hard requirement while forbidding the methods that
+  could correct it mid-scan.
+- Anchor binding and "relocalization event" removed from Phase 3: ARCore has
+  no such callback, and objects fitted from the live grid already live in the
+  session's coordinate frame.
+- iOS: v1 excluded iOS overlay work; the standing rule is both platforms, so
+  Phase 3 now requires an iOS overlay or an explicit owner decision.
+- Plane seeding now starts from the planes every scan already records, on both
+  platforms; the histogram is the fallback.
+- The distance band is tied to the voxel size instead of a fixed 2 cm.
+- The rule "near-horizontal above a height → road" was removed: roads are at
+  ground level.
+- Sheet pile → IfcPile rather than IfcWall; road and trench entities noted
+  for IFC 4x3, to be verified against the schema.
+- Added: persistence of objects, inclusion in the review bundle, which mesh is
+  fitted, a cap on live snapshot size, reuse of the existing snapshot path,
+  the TensorFlow Lite dependency approval, and the current file list.
