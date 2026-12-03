@@ -218,6 +218,37 @@ Files: native packet worker (Android first), STR1 format, Dart VectorizeWorker.
 Done gate: replay with synthetic masks classifies walls and floor correctly;
 old recordings replay unchanged; golden tests green.
 
+## Future primitives (preview only — not in any current phase)
+Do not implement these in Phases 1-4. They are listed so the object model is
+not designed in a way that blocks them.
+
+| Primitive | Parameters | Used for | How it would be fitted |
+|---|---|---|---|
+| Curved wall (cylinder section) | axis, radius, start and end angle | curved façades, tunnel walls, tanks, retaining walls | fit a cylinder to points not claimed by planes, then trim it to the angular range covered |
+| Sloped ramp | a tilted plane plus its lower and upper edge lines | ramps, embankments, sloped slabs | a plane that is neither horizontal nor vertical, bounded by two measured edge lines |
+| Pipe with bends (swept cylinder) | axis line, radius, list of bend points and bend angles | pipelines, handrails, cables | fit straight cylinder runs first, then join neighbouring runs at their bend points |
+| Stairs | direction, step count, rise, run | staircases | a sequence of small parallel treads at regular height intervals |
+| Cone / frustum | axis, two radii, height | hoppers, piles, tapered columns, manhole shafts | least squares fit to points left over after cylinders |
+| Smooth surface (quadric) | centre, axes, curvature | domes, dish shapes, erosion surfaces | fit a second-order surface to points no other primitive claims |
+
+Known limits (unvalidated on a device):
+- Curved wall: a large-radius curve looks nearly flat at scan resolution. A
+  20 m radius wall over a 2 m span deviates from a straight line by about
+  2.5 cm, close to the Room voxel size, so gentle curves may be classed as
+  flat walls unless the object is long enough.
+- Sloped ramp: the tilted plane is simple; detecting its edges reliably is
+  the harder part.
+- Pipe with bends: depends on the straight cylinder fit (Phase 2); short
+  bends are often not resolved in a scan, so neighbouring runs may not meet
+  cleanly.
+- Stairs: step heights must be well above the voxel size. At the Outdoor
+  preset's 5 cm voxels, a normal 16 cm step is only three voxels tall.
+- Cone and smooth surface: fitted to leftover points, so they depend on the
+  earlier classes being correct first.
+
+Suggested order if these are taken up later: sloped ramp, curved wall, pipe
+with bends, then stairs, cone and smooth surface.
+
 ## Decision points (agent defaults now; a review session with the owner before
 finalizing any threshold that affects shipped output)
 - D1: cluster seeding — detected-plane seeds first, dominant-normal histogram
