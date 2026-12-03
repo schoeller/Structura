@@ -255,8 +255,8 @@ void main() {
   }
 
   testWidgets(
-      'overlay sent once per fit with outlines, class codes and the alpha '
-      'factor; region changes are labelled "updated" in Details',
+      'overlay sent once per fit with outlines, class codes and the '
+      'confidence alpha; region changes are labelled "updated" in Details',
       (tester) async {
     final sent = <LiveOverlayPayload>[];
     var fits = 0;
@@ -288,9 +288,10 @@ void main() {
     expect(p.counts, [3, 3, 3]);
     expect(p.classCodes, [0, 2, 2]); // ground, wall, wall
     expect(p.points, hasLength(27));
-    // alpha = confidence (0.9) × kLiveOverlayAlphaFactor (0.6)
+    // alpha = the raw fit confidence (0.9); the global dimmer (native
+    // OVERLAY_ALPHA) is not part of this payload.
     for (final a in p.alphas) {
-      expect(a, closeTo(0.54, 1e-6));
+      expect(a, closeTo(0.9, 1e-6));
     }
     // The outline reaches the wire in the scan world frame.
     expect(p.points[0], closeTo(1, 1e-6)); // ground centroid.x + 1
@@ -364,7 +365,7 @@ void main() {
     await tester.pump();
     expect(sent.single.isEmpty, isFalse);
     for (final a in sent.single.alphas) {
-      expect(a, closeTo(0.54, 1e-6)); // not dimmed yet
+      expect(a, closeTo(0.9, 1e-6)); // not dimmed yet
     }
 
     // Tracking lost (typed state, no liveSeq → no fit): all objects dim.
@@ -376,7 +377,7 @@ void main() {
     await tester.pump();
     expect(sent, hasLength(2));
     for (final a in sent.last.alphas) {
-      expect(a, closeTo(0.54 * kLiveOverlayStaleAlphaFactor, 1e-6));
+      expect(a, closeTo(0.9 * kLiveOverlayStaleAlphaFactor, 1e-6));
     }
     expect(
       find.textContaining(
@@ -403,7 +404,7 @@ void main() {
     // The fresh fit landed: staleness cleared, full alpha again.
     expect(sent.last.isEmpty, isFalse);
     for (final a in sent.last.alphas) {
-      expect(a, closeTo(0.54, 1e-6));
+      expect(a, closeTo(0.9, 1e-6));
     }
     expect(
       find.textContaining(
@@ -461,7 +462,7 @@ void main() {
     // Everything dims (detect + disclose — decision D3).
     expect(sent, hasLength(2));
     for (final a in sent.last.alphas) {
-      expect(a, closeTo(0.54 * kLiveOverlayStaleAlphaFactor, 1e-6));
+      expect(a, closeTo(0.9 * kLiveOverlayStaleAlphaFactor, 1e-6));
     }
 
     // The next snapshot re-fits WITHOUT the warm start; the line clears.
@@ -473,7 +474,7 @@ void main() {
       findsNothing,
     );
     for (final a in sent.last.alphas) {
-      expect(a, closeTo(0.54, 1e-6)); // undimmed
+      expect(a, closeTo(0.9, 1e-6)); // undimmed
     }
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose
@@ -520,7 +521,265 @@ void main() {
     await tester.pump();
     expect(warmStarts.last, 3);
     for (final a in sent.last.alphas) {
-      expect(a, closeTo(0.54, 1e-6));
+      expect(a, closeTo(0.9, 1e-6));
+    }
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose
+    await tester.pump(const Duration(milliseconds: 200));
+  });
+
+  testWidgets('loop closed with a NULL drift is a no-op', (tester) async {
+    final sent = <LiveOverlayPayload>[];
+    final warmStarts = <int>[];
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockCaptureChannel(startArgs, (events) => sink = events);
+    await pumpLiveCapture(
+      tester,
+      runner: (input, {options, required voxelSizeMeters}) async {
+        warmStarts.add(input.previousObjects.length);
+        return threeObjects();
+      },
+      sender: (payload) async => sent.add(payload),
+    );
+
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    expect(sent, hasLength(1));
+
+    sink!.success({
+      'vertexCount': 900,
+      'integrated': 12,
+      'loopClosed': true,
+      'pathMeters': 30.0,
+      // no driftMeters: nothing measured, nothing to act on
+    });
+    await tester.pump();
+    // No dim send, no seam line, no snackbar — and no forced re-fit.
+    expect(sent, hasLength(1));
+    expect(
+      find.textContaining('objects near the seam are being refitted'),
+      findsNothing,
+    );
+    expect(
+      find.textContaining('ends are'),
+      findsNothing,
+    );
+
+    // The next fit warm-starts normally at full alpha.
+    sink!.success(liveEvent(2));
+    await tester.pump();
+    expect(warmStarts.last, 3);
+    for (final a in sent.last.alphas) {
+      expect(a, closeTo(0.9, 1e-6));
+    }
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose
+    await tester.pump(const Duration(milliseconds: 200));
+  });
+
+  testWidgets(
+      'a fit landing while tracking is STILL lost dims ALL its objects — '
+      'including ids that first appear during the loss', (tester) async {
+    final sent = <LiveOverlayPayload>[];
+    var fits = 0;
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockCaptureChannel(startArgs, (events) => sink = events);
+    await pumpLiveCapture(
+      tester,
+      runner: (input, {options, required voxelSizeMeters}) async {
+        fits++;
+        // The second fit (while still lost) returns a BRAND-NEW object: a
+        // frozen stale-id set would draw it at full opacity.
+        return fits == 1
+            ? threeObjects()
+            : [
+                liveObj(
+                  VectorClass.ground,
+                  centroid: Vector3(0, -1, 0),
+                  id: 'live-new',
+                ),
+              ];
+      },
+      sender: (payload) async => sent.add(payload),
+    );
+
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    expect(sent, hasLength(1));
+    expect(sent.single.counts, [3, 3, 3]);
+    for (final a in sent.single.alphas) {
+      expect(a, closeTo(0.9, 1e-6));
+    }
+
+    // Tracking lost (no liveSeq → no fit): the transition send dims all.
+    sink!.success({
+      'vertexCount': 900,
+      'integrated': 12,
+      'state': 'trackingLost',
+    });
+    await tester.pump();
+    expect(sent, hasLength(2));
+
+    // A NEW snapshot fits while tracking is STILL lost: everything in the
+    // landed fit's payload arrives dimmed — including 'live-new'.
+    sink!.success(liveEvent(2));
+    await tester.pump();
+    expect(sent, hasLength(3));
+    expect(sent.last.isEmpty, isFalse);
+    expect(sent.last.counts, [3]); // the new object set reached the wire
+    for (final a in sent.last.alphas) {
+      expect(
+        a,
+        closeTo(0.9 * kLiveOverlayStaleAlphaFactor, 1e-6),
+        reason: 'lost tracking dims every current object, however new',
+      );
+    }
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose
+    await tester.pump(const Duration(milliseconds: 200));
+  });
+
+  testWidgets('cancel (Close → Discard) clears the overlay', (tester) async {
+    final sent = <LiveOverlayPayload>[];
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockCaptureChannel(startArgs, (events) => sink = events);
+    await pumpLiveCapture(
+      tester,
+      runner: fakeRunner,
+      sender: (payload) async => sent.add(payload),
+    );
+
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    expect(sent, hasLength(1));
+    expect(sent.single.isEmpty, isFalse);
+
+    // Close with geometry on screen → the discard confirmation → Discard.
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pump(); // the confirmation dialog is pushed
+    expect(find.text('Discard scanned geometry?'), findsOneWidget);
+    await tester.tap(find.text('Discard'));
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    // The overlay was cleared before the native session went away: every
+    // send after the drawn frame is an empty (clearing) one — the cancel's
+    // clear, and (defensively) dispose's clear after the pop.
+    expect(sent, hasLength(greaterThan(1)));
+    for (final p in sent.skip(1)) {
+      expect(p.isEmpty, isTrue, reason: 'cancel must clear the overlay');
+    }
+  });
+
+  testWidgets(
+      'checkpoint Continue resumes the overlay: the drift state does not '
+      'leak across the review boundary, and the next fit draws again',
+      (tester) async {
+    final sent = <LiveOverlayPayload>[];
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockCaptureChannel(
+      startArgs,
+      (events) => sink = events,
+      respond: (call) {
+        switch (call.method) {
+          case 'resume':
+            return true; // a live checkpoint session
+          case 'checkpoint':
+          case 'finish':
+            final raw = SyntheticScan.room();
+            return <Object?, Object?>{
+              'id': 'overlay-continue-test',
+              'quality': raw.quality.name,
+              'mesh': MeshCodec.encodeMesh(raw.mesh),
+            };
+        }
+        return null;
+      },
+    );
+    await pumpLiveCapture(
+      tester,
+      runner: fakeRunner,
+      sender: (payload) async => sent.add(payload),
+    );
+
+    await tester.tap(find.byTooltip('Show details'));
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    expect(sent, hasLength(1));
+    expect(sent.single.isEmpty, isFalse);
+    for (final a in sent.single.alphas) {
+      expect(a, closeTo(0.9, 1e-6));
+    }
+
+    // Tracking lost just before Finish: everything dims and the note shows.
+    sink!.success({
+      'vertexCount': 900,
+      'integrated': 12,
+      'state': 'trackingLost',
+    });
+    await tester.pump();
+    expect(sent, hasLength(2));
+    for (final a in sent.last.alphas) {
+      expect(a, closeTo(0.9 * kLiveOverlayStaleAlphaFactor, 1e-6));
+    }
+    expect(
+      find.textContaining(
+        'provisional — tracking lost, refitting',
+        findRichText: true,
+      ),
+      findsOneWidget,
+    );
+
+    // Finish (a checkpoint — the session stays alive): the overlay is
+    // cleared and the review opens with the Continue offer.
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(sent.last.isEmpty, isTrue);
+
+    // Continue → back to recording on the SAME session. The drift state
+    // reset: the tracking-lost note is gone without any fit landing.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Continue scanning'),
+      ),
+    );
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // pop finishes
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(
+      find.textContaining(
+        'provisional — tracking lost, refitting',
+        findRichText: true,
+      ),
+      findsNothing,
+    );
+
+    // The next fit RESUMES the overlay at full alpha — nothing dimmed,
+    // nothing left stale from before the checkpoint. (Four sends so far:
+    // the drawn fit, the tracking-lost dim, the checkpoint clear, this one.)
+    sink!.success(liveEvent(2));
+    await tester.pump();
+    expect(sent, hasLength(4));
+    expect(sent.last.isEmpty, isFalse);
+    for (final a in sent.last.alphas) {
+      expect(a, closeTo(0.9, 1e-6));
     }
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose

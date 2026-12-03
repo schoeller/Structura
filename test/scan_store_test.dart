@@ -6,6 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/model/scan.dart';
 import 'package:structura/storage/scan_store.dart';
+import 'package:structura/vectorize/persistence.dart' show primitivesFileName;
+import 'package:structura/vectorize/plane_objects.dart';
+import 'package:vector_math/vector_math_64.dart';
 
 /// ScanStore round-trip: save → list → load preserves geometry, colours,
 /// metadata, and the geotag; rename/delete behave. Runs against a temp
@@ -196,6 +199,100 @@ void main() {
     expect(decoded.positions, cloud.positions);
     expect(decoded.colors, cloud.colors);
   });
+
+  test('a truncated mesh blob, a bad geo date and malformed plane entries '
+      'load without throwing', () async {
+    await ScanStore.save(makeScan());
+    final dir = Directory('${(await ScanStore.root()).path}/test-1');
+
+    // Corrupt the geometry: cut the STM1 blob off mid-payload.
+    final meshFile = File('${dir.path}/mesh.stm1');
+    final blob = await meshFile.readAsBytes();
+    await meshFile.writeAsBytes(blob.sublist(0, blob.length ~/ 2), flush: true);
+
+    // Corrupt the metadata: an unreadable geo date and two malformed plane
+    // entries (one with wrong-typed values, one not even an object) beside
+    // an intact scan.json envelope.
+    final metaFile = File('${dir.path}/scan.json');
+    final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    (j['geo'] as Map<String, dynamic>)['capturedAt'] = 'not-a-date';
+    j['planes'] = [
+      {'type': 42, 'cx': 'high'},
+      'garbage',
+    ];
+    await metaFile.writeAsString(json.encode(j), flush: true);
+
+    final loaded = await ScanStore.load('test-1'); // must not throw
+    expect(loaded.id, 'test-1');
+    expect(loaded.name, 'Test scan');
+    expect(
+      loaded.mesh.vertexCount,
+      0,
+      reason: 'the truncated surface degrades to an empty mesh',
+    );
+    expect(
+      loaded.pointCloud,
+      isNotNull,
+      reason: 'the intact cloud still loads',
+    );
+    expect(
+      loaded.geo,
+      isNotNull,
+      reason: 'a bad capturedAt falls back to the epoch, geo survives',
+    );
+    expect(loaded.geo!.capturedAt, DateTime.fromMillisecondsSinceEpoch(0));
+    expect(loaded.planes, isEmpty, reason: 'malformed plane entries dropped');
+  });
+
+  test('a stale primitives.json sidecar is deleted when the re-saved scan '
+      'no longer carries objects', () async {
+    final sidecar = File(
+      '${(await ScanStore.root()).path}/test-1/$primitivesFileName',
+    );
+
+    // First save carries a fitted object → the sidecar is written.
+    await ScanStore.save(makeScan()..primitives = [_fittedObject()]);
+    expect(sidecar.existsSync(), isTrue);
+    expect((await ScanStore.load('test-1')).primitives, hasLength(1));
+
+    // The user deletes the objects and the scan is re-saved: the sidecar
+    // must go too, or the next load resurrects the deleted objects.
+    await ScanStore.save(makeScan());
+    expect(
+      sidecar.existsSync(),
+      isFalse,
+      reason: 'a stale sidecar would resurrect deleted objects',
+    );
+    expect((await ScanStore.load('test-1')).primitives, isNull);
+  });
+}
+
+/// A minimal fitted object, shaped like the fitter's output (only the fields
+/// the sidecar encoder/decoder actually touch are meaningful here).
+PrimitiveObject _fittedObject() {
+  final n = Vector3(0, 1, 0);
+  return PrimitiveObject(
+    id: 'test-1-p0',
+    cls: VectorClass.ground,
+    kind: PrimitiveKind.plane,
+    normal: n,
+    d: 1,
+    frame: PrimitiveFrame.fromNormal(n, Vector3(0, 1, 0)),
+    outline: [
+      Vector3(-1, 1, -1),
+      Vector3(1, 1, -1),
+      Vector3(1, 1, 1),
+    ],
+    inlierCount: 10,
+    inlierRatio: 0.9,
+    extentCovered: 0.8,
+    rmsMm: 2,
+    confidence: 0.8,
+    provisional: false,
+    sourcePass: FitSource.finalPass,
+    fittedMesh: FittedMesh.processed,
+    bboxExtent: Vector3(2, 2, 0.01),
+  );
 }
 
 extension on Scan {

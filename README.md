@@ -6,7 +6,7 @@ data, and export to every tool you use.** One app, both platforms — iPhone
 
 > Point your phone at a room, a building facade, a machine, a sculpture. Structura
 > reconstructs a real, measured 3D mesh on-device — no cloud, no account — then
-> lets you trim it, decimate it, measure it, and share it as USDZ, OBJ, glTF/GLB,
+> lets you trim it, decimate it, measure it, and share it as OBJ, glTF/GLB,
 > PLY, or STL.
 
 ---
@@ -32,8 +32,8 @@ never faked, on-device and private by default.
 | **Optimize** | Decimate (quadric edge-collapse), remove floating islands, fill small holes, weld duplicate verts, cap texture size — with a live triangle/size budget. |
 | **Measure** | Tap two points for a distance; area + bounding-box dimensions of the whole scan. |
 | **Review** | Post-capture 3D/Report review: inspect the mesh, read the measured capture report (session stats, frames, planes), and keep, re-scan, or discard. |
-| **Export** | **OBJ (+MTL) · glTF/GLB · binary PLY · STL · DXF** (planes as CAD 3DFACE), plus USDZ on iOS. |
-| **Share** | System share sheet to any app, **plus save a render or the USDZ straight to Photos.** |
+| **Export** | **OBJ (+MTL) · glTF/GLB · binary PLY · STL · DXF** (planes as CAD 3DFACE). USDZ is **not implemented** — the native `structura/export` channel has no handler on either platform. |
+| **Share** | System share sheet to any app, **plus save a render straight to Photos.** |
 
 Everything runs **on-device and offline.** Nothing is uploaded.
 
@@ -43,7 +43,12 @@ Everything runs **on-device and offline.** Nothing is uploaded.
 |--|-----|---------|
 | Capture API | ARKit Scene Reconstruction (LiDAR) | ARCore Depth API (ToF where present, depth-from-motion otherwise) |
 | Best devices | iPhone Pro / iPad Pro (LiDAR) | Pixel / Samsung with depth; ARCore-supported phones |
-| Min OS | iOS 17 | Android 10 (API 29) |
+| Min OS | Not pinned in this repository (there is no Xcode project; the Swift code is written against iOS 13.4+ APIs) | Android 7.0 (API 24 — `minSdk` in `android/app/build.gradle`) |
+
+> **USDZ / "View in AR" today:** the native `structura/export` USDZ converter has
+> no implementation on either platform, so USDZ export is not available and
+> "View in AR" — which hands the scan to the system AR viewer as USDZ — cannot
+> run on either platform yet. The other formats are pure Dart and work.
 
 > LiDAR gives the cleanest mesh; ARCore Depth works on a wide range of phones but
 > is noisier. Structura labels the capture quality it actually achieved — it never
@@ -75,9 +80,10 @@ Live capture is real and shipped: Android fuses ARCore Depth into a TSDF +
 Surface-Nets mesh on-device (device-validated), and iOS captures ARKit LiDAR
 scene reconstruction (implemented, not yet device-validated). Capture UX —
 setup presets, Pause/Resume, spatial-coverage compass, checkpoint/continue,
-and a post-capture review — is in active development on
-[`feat/capture-ux-phase3`](ROADMAP.md). Editing tools (crop-to-box, region
-delete, ground plane) and glTF compression are **planned, not built**.
+and a post-capture review — is in active development (work happens on feature
+branches; releases are tagged — see [`ROADMAP.md`](ROADMAP.md)).
+Editing tools (crop-to-box, region delete, ground plane) and glTF compression
+are **planned, not built**.
 
 ## Build
 

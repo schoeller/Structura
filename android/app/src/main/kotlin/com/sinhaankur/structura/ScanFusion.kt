@@ -130,6 +130,15 @@ class ScanFusion(
     @Volatile private var recordingFailed = false
     @Volatile private var recordingRequested = false
 
+    /**
+     * JVM-test seam for the start-supersede contract: whether a recording was
+     * requested for the live session — true from [beginRecording] until a
+     * teardown (configure/reset/abort) runs. A start that supersedes a
+     * previous capture must leave this true for the NEW recording once the
+     * worker queue drains.
+     */
+    internal val isRecordingRequested: Boolean get() = recordingRequested
+
     private val coverageBudget = 250_000
     private var framesSinceProgress = 0
     private var framesSinceSnapshot = 0
@@ -269,15 +278,22 @@ class ScanFusion(
     }
 
     fun endRecording(onClosed: ((String?) -> Unit)? = null) {
-        queue.post { onClosed?.invoke(endRecordingLocked()) }
+        // A refused post (worker stopped) must still answer: null = no healthy
+        // recording — the same honest answer an unhealthy close gives.
+        if (!queue.post { onClosed?.invoke(endRecordingLocked()) }) {
+            onClosed?.invoke(null)
+        }
     }
 
     /**
      * Close the recording AFTER all queued integration, THEN extract on the same
      * worker. Only a healthy recording is linked to a successful capture.
+     * A refused post (worker stopped after [shutdown]) answers the callback
+     * IMMEDIATELY with the typed [WORKER_STOPPED] failure instead of never
+     * running it — the caller would otherwise wait out the finish watchdog.
      */
     fun finalizeCapture(cb: ExtractCallback) {
-        queue.post {
+        val ran = queue.post {
             val healthyRecording = endRecordingLocked()
             if (recordingFailed || recordingRequested && healthyRecording == null) {
                 cb.onFailed("recording-failed",
@@ -286,6 +302,8 @@ class ScanFusion(
             }
             finalizeNow(cb, healthyRecording)
         }
+        if (!ran) cb.onFailed(WORKER_STOPPED,
+            "The fusion worker stopped before the finish could run — the capture engine was shut down.")
     }
 
     private fun finalizeNow(cb: ExtractCallback, recordingPath: String? = null) {
@@ -328,7 +346,12 @@ class ScanFusion(
      * frames fix an empty grid.
      */
     fun checkpoint(cb: ExtractCallback) {
-        queue.post { finalizeNow(cb, recordingPath = null) }
+        // A refused post (worker stopped) fails typed and immediately — the
+        // same contract as [finalizeCapture].
+        if (!queue.post { finalizeNow(cb, recordingPath = null) }) {
+            cb.onFailed(WORKER_STOPPED,
+                "The fusion worker stopped before the checkpoint could run — the capture engine was shut down.")
+        }
     }
 
     /**
@@ -582,11 +605,15 @@ class ScanFusion(
 
     /**
      * Consistent diagnostics snapshot, computed ON THE WORKER THREAD:
-     * counters, depth statistics, voxel bounds/cap state, timings.
+     * counters, depth statistics, voxel bounds/cap state, timings. The
+     * callback contract is ONE answer, always: a refused post (worker
+     * stopped) answers immediately with a typed error-marker JSON, so the
+     * finish path that composes this string can still complete its reply
+     * instead of hanging on the watchdog.
      */
     fun diagnostics(onReady: (String) -> Unit) {
-        queue.post {
-            onReady(diagnosticsJsonLocked())
+        if (!queue.post { onReady(diagnosticsJsonLocked()) }) {
+            onReady("{\"error\":\"$WORKER_STOPPED\"}")
         }
     }
 
@@ -650,6 +677,14 @@ class ScanFusion(
 
     companion object {
         private const val TAG = "ScanFusion"
+
+        /**
+         * Typed failure code for callback-bearing worker posts that the queue
+         * REFUSES (after [shutdown] quit the thread): the callback runs
+         * immediately instead of never — the Dart side fails fast instead of
+         * waiting out the 60 s finish watchdog.
+         */
+        const val WORKER_STOPPED = "worker-stopped"
 
         /**
          * LIVE VECTORIZE snapshot cadence — the pre-existing inset snapshot

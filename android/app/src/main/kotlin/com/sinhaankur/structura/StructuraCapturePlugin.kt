@@ -75,6 +75,62 @@ object FlatWallsSettings {
 }
 
 /**
+ * Pure builder for the settings a `start` request applies — named preset +
+ * explicit per-field Dart overrides + the [FlatWallsSettings] experiment.
+ * voxelSize/minDepth/maxDepth arrive UNTRUSTED from Dart, and the `require`s
+ * are the validation: a bad number throws [IllegalArgumentException] HERE
+ * with the message the plugin answers as the typed `invalid-settings` error —
+ * BEFORE any capture state is touched, so a rejected start can neither crash
+ * the platform thread mid-start nor tear down the live capture. The three
+ * caller-supplied numbers get explicit finite checks first ([CaptureSettings]
+ * accepts +Infinity as "positive" — an infinite voxel is exactly the kind of
+ * number that must never reach the native integration). Pure and JVM-tested
+ * ([StartSettingsTest]); the plugin's `start` calls this first.
+ */
+internal object StartSettings {
+  fun build(
+    mode: String,
+    voxelSize: Float?,
+    minDepth: Float?,
+    maxDepth: Float?,
+    flatWalls: Boolean?,
+  ): CaptureSettings {
+    if (voxelSize != null && !voxelSize.isFinite()) {
+      throw IllegalArgumentException("voxelSize must be a finite number")
+    }
+    if (minDepth != null && !minDepth.isFinite()) {
+      throw IllegalArgumentException("minDepth must be a finite number")
+    }
+    if (maxDepth != null && !maxDepth.isFinite()) {
+      throw IllegalArgumentException("maxDepth must be a finite number")
+    }
+    val preset = CaptureSettings.forMode(mode)
+    return FlatWallsSettings.apply(
+        mode, flatWalls,
+        CaptureSettings(
+            modeLabel = preset.modeLabel,
+            voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
+            minDepthMeters = minDepth ?: preset.minDepthMeters,
+            maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
+            maxWeight = preset.maxWeight,
+            hardVoxelCap = preset.hardVoxelCap,
+            depthStepPixels = preset.depthStepPixels,
+            minConfidence = preset.minConfidence,
+            incidenceEnabled = preset.incidenceEnabled,
+            minIncidenceCos = preset.minIncidenceCos,
+            edgePolicy = preset.edgePolicy,
+            edgeWeight = preset.edgeWeight,
+            edgeThresholdRelative = preset.edgeThresholdRelative,
+            edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
+            missingConfidenceWeight = preset.missingConfidenceWeight,
+            rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
+            liveSnapshotFrames = preset.liveSnapshotFrames,
+            integrationMode = preset.integrationMode,
+        ))
+  }
+}
+
+/**
  * The pure builder behind the plugin's throttled progress event — extracted
  * verbatim from [StructuraCapturePlugin.onProgress] so the LIVE VECTORIZE
  * additions and their flag-OFF behaviour are JVM-testable: with
@@ -334,7 +390,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
           result.error("invalid-mode", "Capture mode must be 'room', 'object' or 'outdoor'.", null)
           return
         }
-        start(
+        val settingsError = start(
             mode,
             (call.argument<Any>("voxelSize") as? Number)?.toFloat(),
             (call.argument<Any>("minDepth") as? Number)?.toFloat(),
@@ -343,6 +399,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
             call.argument<String>("recordDir"),
             call.argument<Boolean>("flatWalls"),
             (call.argument<Any>("liveVectorize") as? Boolean) ?: false)
+        // Untrusted start numbers are rejected BEFORE anything is torn down
+        // or armed — typed, instead of a require-crash on this thread.
+        if (settingsError != null) {
+          result.error("invalid-settings", settingsError, null)
+          return
+        }
         result.success(null)
       }
       "pause" -> {
@@ -393,6 +455,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * ONE progress event carrying the decimated snapshot points and the
    * currently tracked planes (see [ProgressEventBuilder]/[LiveVectorizeCodec]);
    * false keeps the event stream byte-for-byte identical to today's.
+   *
+   * Returns null on success, or the validation message for the typed
+   * `invalid-settings` error — untrusted start numbers fail HERE, before any
+   * capture state (flags, live capture, worker session) is touched.
    */
   private fun start(
     mode: String,
@@ -403,7 +469,15 @@ class StructuraCapturePlugin(private val activity: Activity) :
     recordDir: String?,
     flatWalls: Boolean? = null,
     liveVectorize: Boolean = false,
-  ) {
+  ): String? {
+    // VALIDATION FIRST: a bad voxelSize/minDepth/maxDepth must answer typed
+    // and touch NOTHING — the old order tore down the live capture (and let
+    // CaptureSettings' require throw on this thread) before validating.
+    val settings = try {
+      StartSettings.build(mode, voxelSize, minDepth, maxDepth, flatWalls)
+    } catch (e: IllegalArgumentException) {
+      return e.message ?: "Invalid capture settings."
+    }
     // LIVE VECTORIZE arm/disarm FIRST: a new scan never inherits the previous
     // session's flag or planes. With the flag false NOTHING below (or in the
     // fusion/renderer) behaves differently — no live keys are ever sent.
@@ -420,42 +494,29 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "(≤${LiveVectorizeCodec.livePointBudget} points, " +
               "≤${LiveVectorizeCodec.maxLivePlanes} planes).")
     }
-    // A fresh start SUPERSEDES any live capture first — a still-open
-    // checkpoint session, an in-flight finish/checkpoint and an open
-    // recording are torn down with the exact cancel mechanics before the new
-    // session is armed (the renderer consumes the cancel, closing the old
-    // ARCore session, then opens the new one).
-    cancelCaptureInternals()
+    // A fresh start SUPERSEDES a LIVE capture — but an IDLE engine (no open
+    // session, nothing in flight — the common case) must NOT go through the
+    // cancel mechanics: raising `cancelRequested` made the GL thread post a
+    // fusion.reset() that landed on the worker FIFO AFTER the configure and
+    // beginRecording queued below, so the reset closed the brand-new
+    // recording (an empty "complete" file) and dropped the new generation's
+    // first packets. An idle start queues its configure/beginRecording
+    // directly (configure aborts any stale writer first). When something IS
+    // live, [cancelCaptureInternals] performs the teardown — and its worker
+    // reset is queued THERE, FIFO ahead of the configure/beginRecording, so
+    // it can never touch the new session's recording.
+    if (hasLiveCapture()) {
+      cancelCaptureInternals()
+    } else {
+      // No session and nothing in flight: the start below re-arms the flag.
+      glStartRequested = false
+    }
     // The named preset is the single source of the numbers (room / object /
     // outdoor — see CaptureSettings.forMode); explicit Dart overrides win
     // per field on top of it. Every other field is inherited from the preset
     // verbatim — when a preset changes more than voxel/depth, live capture
-    // must apply exactly what the preset says.
-    val preset = CaptureSettings.forMode(mode)
-    val settings = FlatWallsSettings.apply(
-        mode, flatWalls,
-        CaptureSettings(
-            modeLabel = preset.modeLabel,
-            voxelSizeMeters = voxelSize ?: preset.voxelSizeMeters,
-            minDepthMeters = minDepth ?: preset.minDepthMeters,
-            maxDepthMeters = maxDepth ?: preset.maxDepthMeters,
-            maxWeight = preset.maxWeight,
-            hardVoxelCap = preset.hardVoxelCap,
-            depthStepPixels = preset.depthStepPixels,
-            minConfidence = preset.minConfidence,
-            incidenceEnabled = preset.incidenceEnabled,
-            minIncidenceCos = preset.minIncidenceCos,
-            edgePolicy = preset.edgePolicy,
-            edgeWeight = preset.edgeWeight,
-            edgeThresholdRelative = preset.edgeThresholdRelative,
-            edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
-            missingConfidenceWeight = preset.missingConfidenceWeight,
-            rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
-            liveSnapshotFrames = preset.liveSnapshotFrames,
-            integrationMode = preset.integrationMode,
-        ))
-    // The flag is a Room experiment: requested elsewhere it is ignored,
-    // out loud — the HUD can never disagree with what was applied.
+    // must apply exactly what the preset says. (Built and validated above,
+    // before any state was touched.)
     if (flatWalls == true && mode != "room") {
       Log.i("StructuraCapture",
           "flatWalls ignored for mode '$mode' — the experimental flatter-walls " +
@@ -494,7 +555,19 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // open ack publishes that.
     checkpointLiveness.onNewSession()
     glStartRequested = true
+    return null
   }
+
+  /**
+   * Is a capture actually alive right now — an ARCore session the GL thread
+   * holds (running, paused, or mid-open) or an unsettled finish/checkpoint
+   * whose extraction is still running on the worker? Only a live capture
+   * needs the cancel mechanics on a superseding start; an idle engine must
+   * start clean, without a cancel whose GL-side reset would land after the
+   * new session's own queued configure/beginRecording.
+   */
+  private fun hasLiveCapture(): Boolean =
+      glSession != null || glSessionRunning || finishSlot.unsettled() != null
 
   /**
    * The shared cancel mechanics — used by `cancel` itself AND by `start`
@@ -510,6 +583,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // order.
     req?.fail("cancelled", "Capture cancelled.")
     fusion.abortRecording() // .partial stays as flagged salvage, never "complete"
+    // The worker-side teardown is queued HERE — FIFO AHEAD of anything this
+    // thread queues next (a superseding start's configure/beginRecording).
+    // The GL thread used to post this reset when it consumed the cancel flag,
+    // i.e. AFTER the new session's writer had already opened — closing the
+    // recording the start had just created. Queued here, the reset can only
+    // ever tear down the OLD session's state.
+    fusion.reset()
     // Whether or not a request was in flight, the session is on its way down:
     // nothing is left to continue.
     checkpointLiveness.onSessionClosed()
@@ -836,12 +916,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
       // A Session is needed to know if the Depth API is available on this hardware.
       try {
         val s = Session(activity)
-        val depthSupported = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+        val depthSupported = try {
+          s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+        } finally {
+          // One-shot probe session: closed on EVERY path out of the query —
+          // a throw here used to leak it.
+          try { s.close() } catch (_: Throwable) {}
+        }
         // ToF presence is not directly exposed; AUTOMATIC uses ToF where present and
         // falls back to depth-from-motion. ARCore doesn't let us distinguish the two
         // at query time, so the honest label is depth-from-motion until capture
         // refines it from depth-confidence data.
-        s.close()
         if (depthSupported) {
           result.success(mapOf("supported" to true, "quality" to "depthFromMotion"))
         } else {
@@ -1115,6 +1200,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
     checkpointLiveness.onSessionOpened()
     glSessionRunning = true
     keepScreenOn(true)
+    // Lifecycle race: the activity may have paused WHILE the open was in
+    // flight — onHostActivityPaused saw no running session then and could
+    // not request a pause. Honour the recorded lifecycle state HERE, at the
+    // ack: the renderer consumes the pause on its next frame, so the camera
+    // never keeps running with the app in the background. An explicit user
+    // pause is recorded separately (pausedByUser) and wins.
+    if (lifecyclePaused && !pausedByUser) glPauseRequested = true
   }
 
   /**
@@ -1162,7 +1254,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * The app was backgrounded: pause the AR session through the SAME
    * mechanism as a user pause — but only a RUNNING session needs it (an
    * already-paused one stays paused), and an explicit user pause is never
-   * overridden.
+   * overridden. [lifecyclePaused] is recorded REGARDLESS of the session's
+   * state at this instant: a session whose open ack lands later honours it
+   * (see [glAckSessionOpened]), so the camera cannot keep running with the
+   * app in the background.
    */
   fun onHostActivityPaused() {
     lifecyclePaused = true
@@ -1171,10 +1266,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   /**
    * The app was foregrounded: request resume ONLY when the lifecycle owns
-   * the pause. A user pause stands (Done/Discard/cancel keep working).
+   * the pause. A user pause stands (Done/Discard/cancel keep working). A
+   * lifecycle pause that was armed but never consumed while backgrounded
+   * (the open-ack race) is dropped — it must not pause a session the user
+   * can see again.
    */
   fun onHostActivityResumed() {
     lifecyclePaused = false
+    if (!pausedByUser) glPauseRequested = false
     if (glSession != null && !glSessionRunning && !pausedByUser) {
       glResumeRequested = true
     }

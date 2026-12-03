@@ -14,7 +14,10 @@ import 'plane_objects.dart';
 ///   • `counts`   — Int32List, outline vertices per object;
 ///   • `classCodes` — Int32List per object (0 ground, 1 road, 2 wall,
 ///                  3 sheetPile, 4 unclassifiedPlane);
-///   • `alphas`   — Float32List per object, 0..1 opacity;
+///   • `alphas`   — Float32List per object, 0..1 opacity (confidence,
+///                  × [kLiveOverlayStaleAlphaFactor] when stale — the ONE
+///                  global dimmer is `LiveOverlayCodec.OVERLAY_ALPHA` in
+///                  FusionCore.kt on the native side, NOT applied here);
 ///   • empty `points` → the native side CLEARS the overlay; mismatched
 ///     lengths answer PlatformException('invalid-overlay').
 ///
@@ -24,12 +27,6 @@ import 'plane_objects.dart';
 /// imports — isolate-safe like every module under lib/vectorize/.
 
 // ── thresholds (unvalidated until device-tested) ─────────────────────────────
-
-/// Global opacity factor: a drawn object's alpha is its [PrimitiveObject
-/// .confidence] × this — opacity follows confidence (brief, Phase 3 step 3)
-/// and never reaches 1.0, so the camera stays visible under the overlay.
-/// Unvalidated until device-tested.
-const double kLiveOverlayAlphaFactor = 0.6;
 
 /// Additional factor on a STALE object's alpha (tracking lost or a loop-seam
 /// refit pending): dimmed, still visible — detect + disclose, never hide.
@@ -86,7 +83,11 @@ class LiveOverlayPayload {
   /// Class code per object (see the module doc).
   final Int32List classCodes;
 
-  /// Opacity per object, 0..1 (confidence × factors).
+  /// Opacity per object, 0..1: the fit confidence, ×
+  /// [kLiveOverlayStaleAlphaFactor] when the object is stale. The single
+  /// GLOBAL dimmer is the native renderer's `LiveOverlayCodec.OVERLAY_ALPHA`
+  /// (FusionCore.kt) — deliberately NOT applied here, so the two factors
+  /// cannot compound into invisibility.
   final Float32List alphas;
 
   /// True when nothing is drawn — a send of this clears the native overlay.
@@ -111,10 +112,12 @@ typedef LiveOverlaySender = Future<void> Function(LiveOverlayPayload payload);
 
 /// Pack [objects] (the live fit's provisional objects, in fit order) into an
 /// overlay payload. Per object: its closed outline in the scan world frame,
-/// its class code, and alpha = confidence × [kLiveOverlayAlphaFactor], times
+/// its class code, and alpha = confidence, times
 /// [kLiveOverlayStaleAlphaFactor] when the object's id is in [staleIds]
 /// (staleness is per object — tracking-lost dims ALL, a seam refit dims all
-/// likewise).
+/// likewise). The one GLOBAL dimmer lives on the native side
+/// (`LiveOverlayCodec.OVERLAY_ALPHA`, FusionCore.kt): this payload carries
+/// the raw per-object opacity so the factors cannot compound.
 ///
 /// Skipped, deterministically and silently: non-provisional objects (the
 /// overlay draws the LIVE picture only), objects with fewer than
@@ -143,9 +146,7 @@ LiveOverlayPayload buildLiveOverlay(
 
     var confidence = o.confidence;
     if (!confidence.isFinite) confidence = 0.0;
-    var alpha = (confidence * kLiveOverlayAlphaFactor)
-        .clamp(0.0, 1.0)
-        .toDouble();
+    var alpha = confidence.clamp(0.0, 1.0).toDouble();
     if (staleIds.contains(o.id)) {
       alpha = (alpha * kLiveOverlayStaleAlphaFactor).clamp(0.0, 1.0);
     }

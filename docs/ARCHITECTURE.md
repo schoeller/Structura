@@ -409,9 +409,11 @@ lib/vectorize/live_overlay.dart   buildLiveOverlay(objects, staleIds)
         │   — PURE DART: outlines concatenated per object in the scan world
         │   frame (Float32List XYZ), Int32List counts, Int32List classCodes
         │   (0 ground, 1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane),
-        │   alphas = confidence × kLiveOverlayAlphaFactor (0.6), ×
+        │   alphas = the raw fit confidence, ×
         │   kLiveOverlayStaleAlphaFactor (0.35) when the object's id is in
-        │   staleIds; non-provisional / <3-vertex / non-finite objects are
+        │   staleIds; the ONE global dimmer is the native renderer's
+        │   LiveOverlayCodec.OVERLAY_ALPHA (0.45, FusionCore.kt), applied at
+        │   draw time; non-provisional / <3-vertex / non-finite objects are
         │   skipped; empty payload = CLEAR the overlay; deterministic
         ▼
 CaptureChannel.setLiveOverlay (method `setLiveOverlay` on

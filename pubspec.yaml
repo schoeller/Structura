@@ -11,9 +11,6 @@ dependencies:
   flutter:
     sdk: flutter
 
-  # State management — lightweight, no codegen.
-  provider: ^6.1.2
-
   # 3D viewer. flutter_scene / three_dart-style rendering via a GL surface.
   # (We render the mesh ourselves with a custom GL widget; this pulls vector_math.)
   vector_math: ^2.1.4

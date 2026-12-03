@@ -1791,7 +1791,8 @@ class LiveOverlayObjects(
     val counts: IntArray,
     /** Per-object class code — see [LiveOverlayCodec] CLASS_* constants. */
     val classCodes: IntArray,
-    /** Per-object opacity 0..1 (derived from fit confidence by Dart). */
+    /** Per-object opacity 0..1 as sent by Dart — fit confidence (× 0.35
+     *  when stale); the global dimmer is [LiveOverlayCodec.OVERLAY_ALPHA]. */
     val alphas: FloatArray,
 ) {
     val objectCount: Int get() = counts.size
@@ -1836,9 +1837,12 @@ object LiveOverlayCodec {
     const val CLASS_UNCLASSIFIED_PLANE = 4
 
     /**
-     * Global overlay opacity multiplier — every object's own alpha (from its
-     * fit confidence) is multiplied by this so the camera image stays
-     * readable underneath. Unvalidated until device-tested.
+     * The single GLOBAL overlay opacity multiplier — this is where it lives:
+     * Dart sends each object's alpha as its raw fit confidence (× 0.35 when
+     * the object is stale — see lib/vectorize/live_overlay.dart), and the GL
+     * pass multiplies by this so the camera image stays readable underneath.
+     * No second factor may dim the overlay on either side, or the two would
+     * compound into near-invisibility. Unvalidated until device-tested.
      */
     const val OVERLAY_ALPHA = 0.45f
 

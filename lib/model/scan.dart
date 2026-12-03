@@ -100,9 +100,12 @@ class MeshData {
   bool get hasColors => colors.isNotEmpty;
   bool get isEmpty => positions.isEmpty || indices.isEmpty;
 
-  /// Axis-aligned bounds in metres. Returns (min, max); zero-vectors when empty.
+  /// Axis-aligned bounds in metres. Returns (min, max); zero-vectors when
+  /// there are no positions. Bounds cover the POSITIONS, not the index buffer
+  /// — an index-less (positions-only) mesh, such as the live fitter's point
+  /// clouds, still bounds its points instead of degenerating to zero.
   (Vector3, Vector3) bounds() {
-    if (isEmpty) return (Vector3.zero(), Vector3.zero());
+    if (positions.isEmpty) return (Vector3.zero(), Vector3.zero());
     final min = Vector3.all(double.infinity);
     final max = Vector3.all(double.negativeInfinity);
     for (var i = 0; i < positions.length; i += 3) {
@@ -243,20 +246,24 @@ class ScanPlaneInfo {
         if (polygon.isNotEmpty) 'polygon': polygon,
       };
 
+  /// Tolerant parse, in the style of [ScanCalibration.fromJson]: missing or
+  /// null numbers read as 0 (extents as 0, [type] as ''), the polygon only
+  /// keeps its numeric entries. Never throws on old or half-written fields —
+  /// callers that need stricter validation guard the JSON itself.
   static ScanPlaneInfo fromJson(Map<String, dynamic> j) => ScanPlaneInfo(
-        type: j['type'] as String,
-        cx: (j['cx'] as num).toDouble(),
-        cy: (j['cy'] as num).toDouble(),
-        cz: (j['cz'] as num).toDouble(),
-        nx: (j['nx'] as num).toDouble(),
-        ny: (j['ny'] as num).toDouble(),
-        nz: (j['nz'] as num).toDouble(),
-        extentX: (j['extentX'] as num).toDouble(),
-        extentZ: (j['extentZ'] as num).toDouble(),
+        type: j['type'] as String? ?? '',
+        cx: (j['cx'] as num?)?.toDouble() ?? 0,
+        cy: (j['cy'] as num?)?.toDouble() ?? 0,
+        cz: (j['cz'] as num?)?.toDouble() ?? 0,
+        nx: (j['nx'] as num?)?.toDouble() ?? 0,
+        ny: (j['ny'] as num?)?.toDouble() ?? 0,
+        nz: (j['nz'] as num?)?.toDouble() ?? 0,
+        extentX: (j['extentX'] as num?)?.toDouble() ?? 0,
+        extentZ: (j['extentZ'] as num?)?.toDouble() ?? 0,
         polygonVertices: (j['polygonVertices'] as num?)?.toInt() ?? 0,
         polygon: [
           for (final v in (j['polygon'] as List? ?? const []))
-            (v as num).toDouble(),
+            if (v is num) v.toDouble(),
         ],
       );
 }
@@ -486,16 +493,23 @@ class ScanGeo {
         'capturedAt': capturedAt.toIso8601String(),
       };
 
-  static ScanGeo fromJson(Map<String, dynamic> j) => ScanGeo(
-        latitude: (j['latitude'] as num).toDouble(),
-        longitude: (j['longitude'] as num).toDouble(),
-        altitude: (j['altitude'] as num).toDouble(),
-        horizontalAccuracy: (j['horizontalAccuracy'] as num).toDouble(),
-        verticalAccuracy: (j['verticalAccuracy'] as num?)?.toDouble(),
-        headingDegrees: (j['headingDegrees'] as num).toDouble(),
-        worldYawOffsetDegrees:
-            (j['worldYawOffsetDegrees'] as num?)?.toDouble() ??
-                (j['headingDegrees'] as num).toDouble(),
-        capturedAt: DateTime.parse(j['capturedAt'] as String),
-      );
+  /// Tolerant parse, in the style of [ScanCalibration.fromJson]: missing or
+  /// null numbers read as 0, an unreadable `capturedAt` falls back to the
+  /// epoch instead of throwing ([DateTime.tryParse]). Never throws on old or
+  /// half-written geo fields.
+  static ScanGeo fromJson(Map<String, dynamic> j) {
+    final heading = (j['headingDegrees'] as num?)?.toDouble() ?? 0;
+    return ScanGeo(
+      latitude: (j['latitude'] as num?)?.toDouble() ?? 0,
+      longitude: (j['longitude'] as num?)?.toDouble() ?? 0,
+      altitude: (j['altitude'] as num?)?.toDouble() ?? 0,
+      horizontalAccuracy: (j['horizontalAccuracy'] as num?)?.toDouble() ?? 0,
+      verticalAccuracy: (j['verticalAccuracy'] as num?)?.toDouble(),
+      headingDegrees: heading,
+      worldYawOffsetDegrees:
+          (j['worldYawOffsetDegrees'] as num?)?.toDouble() ?? heading,
+      capturedAt: DateTime.tryParse(j['capturedAt'] as String? ?? '') ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+    );
+  }
 }

@@ -11,30 +11,43 @@ import '../model/scan.dart';
 ///
 /// Layout, per the ASPRS LAS 1.4 R13 specification (little-endian throughout):
 ///  * a 375-byte public header;
-///  * point data record format 6 with a 34-byte record:
+///  * point data record format 10 with a 67-byte record. Format 10 is the
+///    WKT-CRS flavour of the extended formats and the only one carrying BOTH
+///    colour and NIR: formats 6/30 B have no colour at all and format 7/36 B
+///    has colour but no NIR field. The trailing 29 bytes are the waveform
+///    packet descriptor fields the spec reserves for formats 9 and 10 —
+///    required to be present, all zero because we never emit waveforms:
 ///
-///    | off | size | field                                            |
-///    |-----|------|--------------------------------------------------|
-///    | 0   | 4    | X int32 = round((x − minX) / scale)              |
-///    | 4   | 4    | Y int32                                          |
-///    | 8   | 4    | Z int32                                          |
-///    | 12  | 2    | intensity uint16 (sensor confidence, else 0)     |
-///    | 14  | 1    | return number 1 of 1 (bits 0–2 / bits 3–5)       |
-///    | 15  | 1    | classification flags 0 + scanner channel 0       |
-///    | 16  | 1    | classification = 1 (unclassified)                |
-///    | 17  | 1    | scan angle rank (0)                              |
-///    | 18  | 8    | GPS time, float64 (0.0)                          |
-///    | 26  | 6    | RGB as uint16 ×3 (0–65535)                       |
-///    | 32  | 2    | NIR uint16 (0 — phones have no NIR camera)       |
+///    | off | size | field                                              |
+///    |-----|------|----------------------------------------------------|
+///    | 0   | 4    | X int32 = round((x − minX) / scale)                |
+///    | 4   | 4    | Y int32                                            |
+///    | 8   | 4    | Z int32                                            |
+///    | 12  | 2    | intensity uint16 (sensor confidence, else 0)       |
+///    | 14  | 1    | return number (bits 0–3) + number of returns       |
+///    |     |      | (bits 4–7) → 0x11 = "1 of 1"                       |
+///    | 15  | 1    | classification flags 0 + scanner channel 0         |
+///    | 16  | 1    | classification uint8 = 1 (unclassified)            |
+///    | 17  | 1    | user data uint8 (0)                                |
+///    | 18  | 2    | scan angle int16, 0.006° units (0)                 |
+///    | 20  | 2    | point source id uint16 (0)                         |
+///    | 22  | 8    | GPS time, float64 (0.0)                            |
+///    | 30  | 6    | RGB as uint16 ×3 (0–65535)                         |
+///    | 36  | 2    | NIR uint16 (0 — phones have no NIR camera)         |
+///    | 38  | 29   | waveform packet fields, zero (no waveform packets) |
 ///
 ///  * VLRs: an OGC Coordinate System WKT record ("LASF_Projection", record id
 ///    2112, EPSG:4979) **only** when the scan is geotagged — otherwise no CRS
-///    VLR is written and the points stay in the scan's local metres frame. The
-///    spec requires no "LASF_Spec" record-id-7 VLR for point format 6: the
-///    LASF_Spec records are LASzip (id 0), extra bytes (id 4) and waveform
+///    VLR is written and the points stay in the scan's local metres frame.
+///    Formats 8–10 pair with WKT CRS VLRs (formats 0–5 are the GeoTIFF ones),
+///    and global-encoding bit 4 (WKT) is set exactly when the VLR is written.
+///    The spec requires no "LASF_Spec" record-id-7 VLR for point format 10:
+///    the LASF_Spec records are LASzip (id 0), extra bytes (id 4) and waveform
 ///    packet descriptors (ids 651–655), and waveform descriptors are mandatory
 ///    only for files that actually contain waveform packets — which we never
-///    emit — so none is written.
+///    emit — so none is written. The header's LEGACY point-count fields
+///    (offsets 107 and 111) are kept at 0: the spec requires that for point
+///    formats 6–10, whose counts live in the 64-bit fields at 247/255.
 ///
 /// Points come from the scan's fused point cloud when it exists (non-empty),
 /// otherwise from the mesh vertices; missing colours become white. The header
@@ -48,7 +61,14 @@ const lasFileExtension = 'las';
 /// int32 ceiling used by the scale overflow guard.
 const int _int32Max = 2147483647;
 
-/// Encodes a scan's points as an uncompressed LAS 1.4 (point format 6) file.
+/// Point data record format id written to the header (format 10: extended
+/// fields + RGB + NIR, per the class doc).
+const int _pointFormatId = 10;
+
+/// Point data record length in bytes for format [_pointFormatId].
+const int _pointRecordLength = 67;
+
+/// Encodes a scan's points as an uncompressed LAS 1.4 (point format 10) file.
 Uint8List encodeLasPointCloud(Scan scan) {
   // --- source points: the fused cloud when it exists, else mesh vertices ---
   final cloud = scan.pointCloud;
@@ -110,13 +130,16 @@ Uint8List encodeLasPointCloud(Scan scan) {
   }
 
   final offsetToPointData = 375 + vlrs.fold<int>(0, (s, v) => s + v.length);
-  final bytes = Uint8List(offsetToPointData + count * 34);
+  final bytes = Uint8List(offsetToPointData + count * _pointRecordLength);
   final bd = ByteData.sublistView(bytes);
 
   // --- public header block (LAS 1.4, offsets in bytes) ----------------------
   bytes.setRange(0, 4, ascii.encode('LASF')); // signature
   bd.setUint16(4, 0, Endian.little); // file source id
-  bd.setUint16(6, 0, Endian.little); // global encoding: GPS week time
+  // global encoding: bit 4 (WKT) is set exactly when the OGC WKT CRS VLR is
+  // present; bit 0 stays 0 (GPS time is standard GPS time, as formats 6–10
+  // always use).
+  bd.setUint16(6, vlrs.isNotEmpty ? 0x10 : 0, Endian.little);
   bd.setUint32(8, _fnv1a32('${scan.id}|guid1'), Endian.little);
   bd.setUint16(12, _fnv1a32('${scan.id}|guid2') & 0xFFFF, Endian.little);
   bd.setUint16(14, _fnv1a32('${scan.id}|guid3') & 0xFFFF, Endian.little);
@@ -134,11 +157,12 @@ Uint8List encodeLasPointCloud(Scan scan) {
   bd.setUint16(94, 375, Endian.little); // header size
   bd.setUint32(96, offsetToPointData, Endian.little);
   bd.setUint32(100, vlrs.length, Endian.little);
-  bd.setUint8(104, 6); // point data record format
-  bd.setUint16(105, 34, Endian.little); // point data record length
-  final legacyCount = count > 0xFFFFFFFF ? 0 : count;
-  bd.setUint32(107, legacyCount, Endian.little); // legacy point count
-  bd.setUint32(111, legacyCount, Endian.little); // legacy by return 1
+  bd.setUint8(104, _pointFormatId); // point data record format
+  bd.setUint16(105, _pointRecordLength, Endian.little); // record length
+  // The LEGACY point-count fields must stay 0 for point formats 6–10 (the
+  // real counts live in the uint64 fields at 247/255 below).
+  bd.setUint32(107, 0, Endian.little); // legacy number of point records
+  bd.setUint32(111, 0, Endian.little); // legacy number of points by return 1
   bd.setFloat64(131, scale, Endian.little); // x/y/z scale factor
   bd.setFloat64(139, scale, Endian.little);
   bd.setFloat64(147, scale, Endian.little);
@@ -155,7 +179,7 @@ Uint8List encodeLasPointCloud(Scan scan) {
   bd.setUint64(235, 0, Endian.little); // start of first extended VLR
   bd.setUint32(243, 0, Endian.little); // number of extended VLRs
   bd.setUint64(247, count, Endian.little); // number of point records
-  bd.setUint64(255, legacyCount, Endian.little); // by return 1
+  bd.setUint64(255, count, Endian.little); // by return 1
   // bytes 263..374 (returns 2–15) stay zero — every point is a single return.
 
   // --- VLRs, then the point records -----------------------------------------
@@ -180,26 +204,32 @@ Uint8List encodeLasPointCloud(Scan scan) {
     // intensity: sensor confidence scaled to uint16 when the provider sent it
     final c = (conf != null && i < conf.length) ? conf[i] : 0.0;
     bd.setUint16(o + 12, (c.clamp(0, 1) * 65535).round(), Endian.little);
-    bd.setUint8(o + 14, 0x09); // return 1 of 1
+    // byte 14: 4-bit return number (low) + 4-bit number of returns (high)
+    // — 0x11 = "1 of 1". The legacy formats 0–5 packed these as 3+3 bits;
+    // the extended formats widened both to 4.
+    bd.setUint8(o + 14, 0x11);
     bd.setUint8(o + 15, 0x00); // classification flags 0, scanner channel 0
     bd.setUint8(o + 16, 1); // classification: unclassified
-    bd.setInt8(o + 17, 0); // scan angle rank
-    bd.setFloat64(o + 18, 0.0, Endian.little); // GPS time
+    bd.setUint8(o + 17, 0); // user data
+    bd.setInt16(o + 18, 0, Endian.little); // scan angle (0.006° units)
+    bd.setUint16(o + 20, 0, Endian.little); // point source id
+    bd.setFloat64(o + 22, 0.0, Endian.little); // GPS time
     // 8-bit RGB → 16-bit is exact (×257 = 65535/255); missing colour → white
     final hasColor = col.length >= (i + 1) * 4;
-    bd.setUint16(o + 26, hasColor ? col[i * 4] * 257 : 65535, Endian.little);
+    bd.setUint16(o + 30, hasColor ? col[i * 4] * 257 : 65535, Endian.little);
     bd.setUint16(
-      o + 28,
+      o + 32,
       hasColor ? col[i * 4 + 1] * 257 : 65535,
       Endian.little,
     );
     bd.setUint16(
-      o + 30,
+      o + 34,
       hasColor ? col[i * 4 + 2] * 257 : 65535,
       Endian.little,
     );
-    bd.setUint16(o + 32, 0, Endian.little); // NIR
-    o += 34;
+    bd.setUint16(o + 36, 0, Endian.little); // NIR
+    // bytes 38..66 (waveform packet descriptor) stay zero — no waveforms.
+    o += _pointRecordLength;
   }
   return bytes;
 }

@@ -178,8 +178,8 @@ device-tested**:
 
 | Constant | Value | Role |
 |---|---|---|
-| `kLiveOverlayAlphaFactor` | 0.6 | drawn alpha = object confidence × this (opacity follows confidence, never 1.0) |
 | `kLiveOverlayStaleAlphaFactor` | 0.35 | extra factor while an object is stale (tracking lost or seam re-fit pending) — dimmed, never hidden |
+| *(removed)* `kLiveOverlayAlphaFactor` | — | removed: drawn alpha = the raw fit confidence; the ONE global dimmer is the native `LiveOverlayCodec.OVERLAY_ALPHA` (0.45, FusionCore.kt), applied once at draw time so factors cannot compound |
 | `kLiveOverlayUpdatedRelativeChange` | 0.25 | an object whose inlierCount changed between consecutive fits by MORE than this fraction is labelled "updated" in Details (region moved). Kept, not dropped, NOT dimmed |
 | `kLiveOverlayLoopSeamDriftMeters` | 0.10 m | seam offsets above this mark everything stale + one clean re-fit + the guidance line; at or below, disclosure only |
 | `kLiveOverlayMinOutlineVertices` | 3 | a drawable object needs a closed (≥ triangle) outline |

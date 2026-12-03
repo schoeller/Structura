@@ -40,4 +40,8 @@ There is no analytics SDK and no crash-reporting network call in the app.
 | Location (fine) | Read GPS + compass once per scan to geotag it | Only while geotagging is enabled |
 | Photos (add) | Save a render you asked to save | Only on "Save to Photos" |
 
+The Android manifest also declares the `INTERNET` permission — it is required
+by Flutter's development tooling (debug builds, hot reload, DevTools); the app
+itself contains no network code and makes no network requests.
+
 © Ankur Sinha.

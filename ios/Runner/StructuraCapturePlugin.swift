@@ -249,8 +249,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // (centre/extent/boundary/classification) behind the finish/checkpoint
     // `planes` JSON.
     cfg.planeDetection = [.horizontal, .vertical]
-    if type(of: cfg).supportsFrameSemantics(.sceneDepth) {
-      cfg.frameSemantics.insert(.sceneDepth) // per-pixel depth for the point cloud
+    // `.sceneDepth` — the semantics case and ARFrame.sceneDepth alike — is
+    // iOS 14.0+; the class supports iOS 13.4, so guard it. On iOS 13.x the
+    // session simply runs without depth semantics (no point cloud, mesh only).
+    if #available(iOS 14.0, *) {
+      if type(of: cfg).supportsFrameSemantics(.sceneDepth) {
+        cfg.frameSemantics.insert(.sceneDepth) // per-pixel depth for the point cloud
+      }
     }
     return cfg
   }
@@ -365,7 +370,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // for Android's fresh-depth signal: such a frame (while tracked) is the
     // geometry contribution the point cloud + mesh anchors feed on.
     let tracking = frame.camera.trackingState == .normal
-    let depthSeen = (frame.sceneDepth ?? frame.smoothedSceneDepth) != nil
+    // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+; on iOS 13.4–13.x
+    // treat the frame as "no depth this frame" (stats degrade gracefully).
+    var depthSeen = false
+    if #available(iOS 14.0, *) {
+      depthSeen = (frame.sceneDepth ?? frame.smoothedSceneDepth) != nil
+    }
     sessionStats.onFrame(tracking: tracking, geometrySeen: depthSeen,
                          nowNanos: SessionStats.nowNanos())
     if tracking && depthSeen { sessionStats.onFreshFrame() }
@@ -792,6 +802,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// is the raw fusion product the heatmap view + point-cloud export need; without
   /// it those features had no data. Subsampled so the cloud stays phone-sized.
   private func fuseCloudToBlob(frame: ARFrame, stride: Int = 4) -> Data? {
+    // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+; on iOS 13.4–13.x
+    // there is no depth this frame → no point cloud (the mesh still exports).
+    guard #available(iOS 14.0, *) else { return nil }
     guard let depth = frame.sceneDepth ?? frame.smoothedSceneDepth else { return nil }
     let depthMap = depth.depthMap
     let confMap = depth.confidenceMap

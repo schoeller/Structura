@@ -8,9 +8,10 @@ import 'package:structura/vectorize/plane_objects.dart';
 
 /// Unit tests for the Phase 3 live-overlay payload (lib/vectorize/
 /// live_overlay.dart): outline concatenation, class codes, the alpha
-/// factors (confidence × 0.6, × 0.35 when stale), the skip rules, the
-/// empty/clear payload, determinism — and the region-change ("updated")
-/// staleness rule at the named 0.25 relative threshold.
+/// rule (confidence, × 0.35 when stale — the ONE global dimmer is the
+/// native renderer's OVERLAY_ALPHA), the skip rules, the empty/clear
+/// payload, determinism — and the region-change ("updated") staleness rule
+/// at the named 0.25 relative threshold.
 void main() {
   /// A provisional plane object with a triangle outline around [centroid].
   PrimitiveObject obj(
@@ -86,15 +87,15 @@ void main() {
       expect(p.classCodes, [0, 1, 2, 3, 4]);
     });
 
-    test('alpha = confidence × 0.6, × 0.35 when the object is stale', () {
+    test('alpha = confidence, × 0.35 when the object is stale', () {
       final fresh = obj(VectorClass.wall, Vector3(2, 0, 0), confidence: 0.9);
       final stale = obj(VectorClass.wall, Vector3(-2, 0, 0), confidence: 0.9,
           id: 'stale-one',);
       final p = buildLiveOverlay([fresh, stale], staleIds: {'stale-one'});
-      expect(p.alphas[0], closeTo(0.9 * 0.6, 1e-6)); // 0.54
+      expect(p.alphas[0], closeTo(0.9, 1e-6));
       expect(
         p.alphas[1],
-        closeTo(0.9 * 0.6 * kLiveOverlayStaleAlphaFactor, 1e-6), // 0.189
+        closeTo(0.9 * kLiveOverlayStaleAlphaFactor, 1e-6), // 0.315
       );
     });
 
@@ -105,7 +106,7 @@ void main() {
         obj(VectorClass.wall, Vector3(2, 0, 0), confidence: double.nan,
             id: 'nan',),
       ]);
-      expect(p.alphas[0], closeTo(0.6, 1e-6));
+      expect(p.alphas[0], closeTo(1.0, 1e-6)); // confidence passes through
       expect(p.alphas[1], 0.0); // negative confidence clamps to 0
       expect(p.alphas[2], 0.0); // NaN confidence reads as 0
     });
@@ -220,7 +221,6 @@ void main() {
     });
 
     test('named thresholds keep their contract values', () {
-      expect(kLiveOverlayAlphaFactor, 0.6);
       expect(kLiveOverlayStaleAlphaFactor, 0.35);
       expect(kLiveOverlayUpdatedRelativeChange, 0.25);
       expect(kLiveOverlayLoopSeamDriftMeters, 0.10);

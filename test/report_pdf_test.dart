@@ -93,16 +93,21 @@ void main() {
   );
 
   /// Builds the PDF uncompressed so the text content is directly extractable
-  /// from the serialized bytes.
+  /// from the serialized bytes. [includeLocation] defaults to TRUE here so
+  /// the existing measured-value assertions keep exercising the geotag row —
+  /// the production default is false (opt-in, like the review bundle), which
+  /// is pinned separately below.
   Future<Uint8List> buildUncompressed(
     Scan scan, {
     Uint8List? previewPng,
+    bool includeLocation = true,
   }) =>
       buildCaptureReportPdf(
         CaptureReport.fromScan(scan),
         scanName: scan.name,
         createdAt: scan.createdAt,
         previewPng: previewPng,
+        includeLocation: includeLocation,
         compress: false,
       );
 
@@ -199,6 +204,33 @@ void main() {
     expect(words, isNot(contains('null')));
     expect(words, contains('GPS'));
     expect(words, contains('±3.0'));
+  });
+
+  test(
+      'the GPS position is opt-in: "Not included" by default, printed '
+      'only on request (same gate as the review bundle)', () async {
+    // The PRODUCTION default (parameter omitted): the Geotagging section
+    // stays but the position row honestly says "Not included" — the
+    // measured GPS summary and its accuracy figure never reach the document.
+    final scan = makeScan();
+    final off = pdfWords(
+      await buildCaptureReportPdf(
+        CaptureReport.fromScan(scan),
+        scanName: scan.name,
+        compress: false,
+      ),
+    );
+    expect(off, contains('Geotagging'));
+    expect(off, contains('Not'));
+    expect(off, contains('included'));
+    expect(off, isNot(contains('GPS')));
+    expect(off, isNot(contains('±3.0')));
+
+    // Explicit opt-in: the position prints as measured.
+    final on =
+        pdfWords(await buildUncompressed(makeScan(), includeLocation: true));
+    expect(on, contains('GPS'));
+    expect(on, contains('±3.0'));
   });
 
   test('works with and without a preview image (image object only when given)',

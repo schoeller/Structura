@@ -12,6 +12,7 @@ typedef CaptureReportPdfBuilder = Future<Uint8List> Function(
   Uint8List? previewPng,
   String? scanName,
   DateTime? createdAt,
+  bool includeLocation,
 });
 
 /// `structura-report-<sanitized scan name>.pdf` — safe for every file system:
@@ -30,6 +31,11 @@ String captureReportPdfFileName(String scanName) {
 /// never-measured values. Only facts already present in the [CaptureReport]
 /// are printed — never invented values, never a coverage percentage.
 ///
+/// [includeLocation] gates the GPS position, exactly like the review bundle's
+/// opt-in (default FALSE — an export carries no location unless the caller
+/// explicitly asked). When false, the Geotagging section's position row
+/// prints "Not included" instead of "GPS · ±N m".
+///
 /// [compress] exists so tests can serialize the document uncompressed and
 /// assert on its text content; production keeps the (smaller) default.
 Future<Uint8List> buildCaptureReportPdf(
@@ -37,6 +43,7 @@ Future<Uint8List> buildCaptureReportPdf(
   Uint8List? previewPng,
   String? scanName,
   DateTime? createdAt,
+  bool includeLocation = false,
   bool compress = true,
 }) async {
   final doc = pw.Document(
@@ -62,6 +69,7 @@ Future<Uint8List> buildCaptureReportPdf(
         previewPng: previewPng,
         scanName: scanName,
         createdAt: createdAt,
+        includeLocation: includeLocation,
       ),
     ),
   );
@@ -81,6 +89,7 @@ List<pw.Widget> _reportWidgets(
   Uint8List? previewPng,
   String? scanName,
   DateTime? createdAt,
+  required bool includeLocation,
 }) {
   final r = report;
   final session = r.session;
@@ -308,8 +317,11 @@ List<pw.Widget> _reportWidgets(
       ('Live objects', r.liveProvisionalSummary!),
   ]);
 
+  // Location is opt-in for exports, exactly like the review bundle: the row
+  // stays (so the section never silently vanishes) but prints the honest
+  // "Not included" unless the caller explicitly asked for the position.
   section('Geotagging', [
-    ('Position', r.geoSummary),
+    ('Position', includeLocation ? r.geoSummary : 'Not included'),
   ]);
 
   section('Recommendations', const [], bullets: r.recommendations);

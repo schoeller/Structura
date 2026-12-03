@@ -88,6 +88,7 @@ object Recording {
     const val FOOTER = MAGIC xor 0x45
     const val VERSION = 3
     const val VERSION_2 = 2
+    const val VERSION_3 = 3
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
@@ -478,7 +479,10 @@ object RecordingReader {
             val voxelCenter = s.bytes(1)[0] == 1.toByte()
             // VERSION 3 appends the live-snapshot cadence; older recordings
             // (and the committed v2 fixtures) read as the shared default.
-            val liveFrames = if (version > Recording.VERSION_2) s.i32()
+            // Explicit VERSION_3 (not "anything above v2"): a future v4 with
+            // a different settings layout must not be misread as carrying
+            // this field.
+            val liveFrames = if (version >= Recording.VERSION_3) s.i32()
                 else CaptureSettings.DEFAULT_LIVE_SNAPSHOT_FRAMES
             settings = CaptureSettings(
                 modeLabel = mode, voxelSizeMeters = voxel, minDepthMeters = minD,

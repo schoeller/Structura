@@ -535,11 +535,14 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   // ── live overlay + drift handling (Phase 3; only when the flag opted in) ──
 
-  /// Ids of the live objects currently STALE — dimmed on the native overlay
-  /// (alpha × [kLiveOverlayStaleAlphaFactor]) until a forced re-fit lands.
-  /// Tracking loss and a large loop-seam offset mark ALL live objects stale;
-  /// per-object "updated" labels are tracked separately
-  /// ([_liveUpdatedIds]) and never dim.
+  /// Ids of the live objects currently STALE from a LOOP-SEAM refit — dimmed
+  /// on the native overlay (alpha × [kLiveOverlayStaleAlphaFactor]) until
+  /// the forced re-fit lands. Tracking loss is deliberately NOT tracked
+  /// here: while [_liveTrackingLost] every CURRENT object dims at send time
+  /// ([_sendLiveOverlay]), so objects that first appear during a loss are
+  /// dimmed too — a frozen id set would let them draw at full opacity.
+  /// Per-object "updated" labels are tracked separately ([_liveUpdatedIds])
+  /// and never dim.
   Set<String> _overlayStaleIds = const {};
 
   /// True when the NEXT live fit must run WITHOUT the warm start: tracking
@@ -708,9 +711,57 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
   }
 
+  /// True while [_startCapture] is in flight. Re-entrancy guard: a double
+  /// tap on the chooser's Start (or on the error panel's Retry) must run
+  /// exactly ONE native start — the second call is dropped while the first
+  /// is still awaiting. Released on every exit path (finally).
+  bool _starting = false;
+
   /// Start a FRESH scan generation: reset per-session state, then open the
   /// channel. A thrown start lands in the error state (Retry re-runs this).
+  /// Guarded against re-entrancy: two rapid taps produce one start.
   Future<void> _startCapture() async {
+    if (_starting) return;
+    _starting = true;
+    try {
+      await _startNewGeneration();
+    } finally {
+      _starting = false;
+    }
+  }
+
+  /// The guarded body of [_startCapture]: one fresh scan generation.
+  Future<void> _startNewGeneration() async {
+    // A fresh generation must never inherit a previous checkpoint's
+    // identity: [_checkpointScan]'s id is what re-attaches a continued scan
+    // to its library entry (`ScanStore.save` writes into `<root>/<id>/`),
+    // so a generation started after a FAILED checkpoint would re-attach the
+    // old id at the next finish and OVERWRITE that unrelated saved scan.
+    // Clear the identity here — but never orphan a still-LIVE native
+    // checkpoint session: while one exists (the same `resume()` probe the
+    // review flow trusts), cancel it first, with the discard path's
+    // best-effort discipline. A failed checkpoint has already torn the
+    // native session down, so the probe answers false there and only the
+    // identity is dropped.
+    if (_checkpointScan != null || _checkpointLive) {
+      var live = false;
+      try {
+        live = await _channel.resume();
+      } catch (_) {
+        live = false;
+      }
+      if (!mounted) return;
+      if (live) {
+        try {
+          await _channel.cancel();
+        } catch (_) {
+          // A dead session must not block the fresh start.
+        }
+        if (!mounted) return;
+      }
+      _checkpointLive = false;
+      _checkpointScan = null;
+    }
     _vertexCount = 0;
     _integratedCount = 0;
     _status = null;
@@ -1042,13 +1093,21 @@ class _CaptureScreenState extends State<CaptureScreen>
     }());
   }
 
-  /// Pack the CURRENT live objects (dimming whatever is in
-  /// [_overlayStaleIds]) and send one frame. Called at most once per fit,
-  /// plus once per staleness TRANSITION (tracking lost / seam closed) so a
-  /// dim factor change actually reaches the native renderer.
-  void _sendLiveOverlay() => _pushLiveOverlay(
-        buildLiveOverlay(_liveObjects, staleIds: _overlayStaleIds),
-      );
+  /// Pack the CURRENT live objects (dimming whatever is stale) and send one
+  /// frame. Called at most once per fit, plus once per staleness TRANSITION
+  /// (tracking lost / seam closed) so a dim factor change actually reaches
+  /// the native renderer.
+  ///
+  /// Staleness is resolved at SEND time: while tracking is lost, ALL current
+  /// objects dim — computed fresh from [_liveObjects], so a fit that lands
+  /// while tracking is still lost dims its (possibly brand-new) objects too.
+  /// Otherwise the loop-seam handler's id set applies.
+  void _sendLiveOverlay() {
+    final staleIds = _liveTrackingLost
+        ? {for (final o in _liveObjects) o.id}
+        : _overlayStaleIds;
+    _pushLiveOverlay(buildLiveOverlay(_liveObjects, staleIds: staleIds));
+  }
 
   /// Clear the native overlay (an empty payload): at most one empty send per
   /// condition, sent on finish, cancel, pause, error and dispose.
@@ -1058,10 +1117,13 @@ class _CaptureScreenState extends State<CaptureScreen>
   }
 
   /// Drift handling 4a: the typed capture state just changed. Tracking loss
-  /// (`trackingLost`, or ARKit's `limitedTracking`) marks ALL live objects
-  /// stale — dimmed now, Details says "provisional — tracking lost,
-  /// refitting". When tracking RETURNS, the next snapshot re-fits WITHOUT
-  /// the warm start; staleness clears only once that fresh fit lands.
+  /// (`trackingLost`, or ARKit's `limitedTracking`) dims ALL live objects —
+  /// now, and on every later send while [_liveTrackingLost] holds, so
+  /// objects that appear during the loss are dimmed as well ([_sendLiveOverlay]
+  /// resolves staleness at send time; no id set is frozen here). Details
+  /// says "provisional — tracking lost, refitting". When tracking RETURNS,
+  /// the next snapshot re-fits WITHOUT the warm start; the dimming and the
+  /// note clear only once that fresh fit lands.
   void _updateTrackingStaleness(CaptureEvent e) {
     if (!_liveVectorize) return;
     final kind = captureStatusKindFromState(e.state);
@@ -1069,8 +1131,7 @@ class _CaptureScreenState extends State<CaptureScreen>
         kind == CaptureStatusKind.limitedTracking;
     if (lost && !_liveTrackingLost) {
       _liveTrackingLost = true;
-      _overlayStaleIds = {for (final o in _liveObjects) o.id};
-      if (_overlayStaleIds.isNotEmpty) _sendLiveOverlay(); // dim now
+      if (_liveObjects.isNotEmpty) _sendLiveOverlay(); // dim now
       return;
     }
     if (!lost && _liveTrackingLost && e.state != null) {
@@ -1171,6 +1232,11 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
   }
 
+  /// True while the empty-finish confirmation dialog is up: Finish is
+  /// effectively disabled then, so a double tap can never stack two dialogs
+  /// (whose Discards would cancel the session twice).
+  bool _emptyFinishDialogOpen = false;
+
   /// Finish + process + save + review. An empty field never reaches the
   /// channel: the user is asked whether to keep scanning or discard (a silent
   /// empty archive is the worst outcome). The channel call is a CHECKPOINT,
@@ -1183,6 +1249,7 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// instead of navigating away — one failed write must never lose a finished
   /// capture.
   Future<void> _finish() async {
+    if (_emptyFinishDialogOpen) return; // Finish disabled while the dialog is up
     if (!_geometryExists) {
       await _confirmEmptyFinish();
       return;
@@ -1308,6 +1375,16 @@ class _CaptureScreenState extends State<CaptureScreen>
         if (_liveEnoughSeconds != null)
           'liveFitEnoughSeconds': _liveEnoughSeconds,
       });
+    } else if (_liveVectorize) {
+      // The metrics callback never fired, but the live-fitting disclosure
+      // must not depend on it: record a MINIMAL metrics map carrying the
+      // flag (and the enough-moment when reached) — the report reads exactly
+      // these keys to state that the live objects were provisional.
+      scan.processMetricsJson = json.encode({
+        'liveVectorize': true,
+        if (_liveEnoughSeconds != null)
+          'liveFitEnoughSeconds': _liveEnoughSeconds,
+      });
     }
     if (!_channel.simulate) {
       try {
@@ -1413,7 +1490,6 @@ class _CaptureScreenState extends State<CaptureScreen>
             ? CaptureScreenResult.done
             : CaptureScreenResult.scanAgain;
         setState(() {
-          _checkpointLive = false;
           _checkpointScan = null;
           // The finishing indicator must not show the last checkpoint's
           // completed stage while the finalizing finish runs.
@@ -1423,9 +1499,16 @@ class _CaptureScreenState extends State<CaptureScreen>
           _liveObjects = const [];
           _liveVerdict = null;
           _pendingLiveFit = null;
+          // `_checkpointLive` deliberately stays TRUE here: the session is
+          // only closed once the finalizing finish SUCCEEDS. If it throws,
+          // the route still pops (the user chose Done) but the dispose
+          // guard below sees the live flag and cancels the possibly-still-
+          // open native session.
         });
         try {
           await _channel.finish();
+          // Finalization succeeded — the session is closed for good.
+          if (mounted) setState(() => _checkpointLive = false);
         } catch (e) {
           // The user chose Done: the scan is saved, so a failed
           // finalization must still pop — reported, not swallowed.
@@ -1457,9 +1540,10 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// generation, so every live metric deliberately survives — the elapsed
   /// clock resumes from where it stopped, and vertex count, loop info and
   /// status stay on the HUD. What resets is the per-finish UI: the
-  /// processing stage/metrics and (defensively) the unsaved panel. The event
-  /// subscription was cancelled before the checkpoint, so it is
-  /// re-established here for the continued capture.
+  /// processing stage/metrics, (defensively) the unsaved panel, and the
+  /// Phase 3 drift state (seam line / stale set / tracking-lost note /
+  /// forced-refit flag). The event subscription was cancelled before the
+  /// checkpoint, so it is re-established here for the continued capture.
   Future<void> _continueScanning() async {
     if (!mounted) return;
     setState(() {
@@ -1482,6 +1566,17 @@ class _CaptureScreenState extends State<CaptureScreen>
       _liveSeqGate.reset();
       _pendingLiveFit = null;
       _liveFitBusy = false;
+      // Drift state must not leak across the review boundary either: a seam
+      // line, a frozen stale set, a "tracking lost" note or a forced-refit
+      // flag set just before Finish would otherwise survive the Continue
+      // (and persist indefinitely — the fit that clears them landed before
+      // the checkpoint). The overlay was cleared at the checkpoint; the
+      // next fit after Continue resumes drawing at full opacity and
+      // warm-starts normally.
+      _seamGuidance = null;
+      _overlayStaleIds = const {};
+      _liveTrackingLost = false;
+      _refitWithoutWarmStart = false;
     });
     _sub = _channel.events().listen(_onEvent);
     _startElapsedTicker();
@@ -1685,30 +1780,38 @@ class _CaptureScreenState extends State<CaptureScreen>
   }
 
   /// Nothing has been integrated — finishing would archive an empty scan.
-  /// Ask: keep scanning, or discard the session entirely.
+  /// Ask: keep scanning, or discard the session entirely. One-shot: while
+  /// the dialog is open, Finish is disabled ([_emptyFinishDialogOpen]) so a
+  /// double tap opens exactly one dialog.
   Future<void> _confirmEmptyFinish() async {
-    final discard = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Nothing has been captured yet'),
-        content: const Text(
-          'No geometry has been integrated so far — finishing now would '
-          'produce an empty scan. Keep moving to capture, or discard the '
-          'session.',
+    if (_emptyFinishDialogOpen) return;
+    _emptyFinishDialogOpen = true;
+    try {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Nothing has been captured yet'),
+          content: const Text(
+            'No geometry has been integrated so far — finishing now would '
+            'produce an empty scan. Keep moving to capture, or discard the '
+            'session.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Keep scanning'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Discard'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Keep scanning'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Discard'),
-          ),
-        ],
-      ),
-    );
-    if (discard ?? false) await _cancel();
+      );
+      if (discard ?? false) await _cancel();
+    } finally {
+      _emptyFinishDialogOpen = false;
+    }
   }
 
   /// Top-left Close. With an unsaved processed scan, route to the same
