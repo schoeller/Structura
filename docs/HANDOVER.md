@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.9.0** (vectorize Phase 1 — plane objects; not yet device-validated)
+Date: 2026-12-02 · Branch: `main` · Release: **v0.10.0** (vectorize Phase 2 — live fit during the scan; not yet device-validated)
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -112,6 +112,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.7.0 | screen stays on during a scan; self-test recursion/out-of-memory fix; PDF scan report; LAS 1.4, E57 (ASTM E2807, validated with libE57Format) and IFC 4x3 exports; `View in AR` disabled with a reason when unavailable; Outdoor capture preset (50 mm voxels, 0.5–12 m); iOS parity batch 1 written in Swift (keep-screen-on, presets, checkpoint/Continue, session statistics, planes, coverage compass, review-bundle and PDF export) — NOT compiled or device-tested; iOS frame recording/replay still missing |
 | v0.8.0 | scan precision: half weight for frames without confidence data, distance-scaled edge threshold, pose/depth time gate, voxel-grid fill warning; Object preset uses every depth pixel; per-preset post-processing; viewer action 'Straighten walls' (Room, with undo); opt-in 'Flatter walls (experimental)' switch (Room, Android; VOXEL_CENTER integration); report 'Accuracy' section (wall flatness, tilt, right angles, wall-to-wall, loop check, scale status, depth usable). Reference fixtures regenerated for the edge-threshold change. Not yet device-validated |
 | v0.9.0 | Vectorize Phase 1 (flag `vectorizePlanes`, default OFF): plane objects fitted to the processed mesh after a scan — ground, wall, sheet-pile candidate, unclassified plane; road is a user tag. Saved as `primitives.json` beside the scan, included in the review bundle, shown in the report, exported to DXF and IFC 4x3. 'Straighten walls' snaps to the fitted planes when objects exist. DXF export fixes (3D polylines, plane rectangles, layer table, units). Decisions and unvalidated thresholds in DECISIONS.md. Not yet device-validated |
+| v0.10.0 | Vectorize Phase 2 (Android, Room scans; flag `liveVectorize`, default OFF): planes are fitted about once a second during the scan from a bounded point snapshot; the scan screen shows a verdict on whether more scanning is needed and why; the report notes when the live fit first judged the scan complete. iOS has no live point stream yet (deferred). Not yet device-validated |
 
 ## 6. Open work (priority order)
 

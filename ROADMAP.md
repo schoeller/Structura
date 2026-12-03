@@ -13,7 +13,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 
 ## Shipped
 - ✅ **v0.9.0** — Vectorize Phase 1: plane objects after a scan (flag, default
-  OFF), report rows, DXF/IFC export, DXF fixes. In progress: Phase 2 live fit.
+  OFF), report rows, DXF/IFC export, DXF fixes. - ✅ **v0.10.0** — Vectorize Phase 2: live fit during the scan with a verdict
+  on whether more scanning is needed (Android, flag default OFF).
 - ✅ **v0.8.0** — scan precision fixes, per-preset processing, 'Straighten walls'
   (with undo), opt-in 'Flatter walls' switch, report Accuracy section.
   Open: seam correction from loop drift, larger voxel grid, range-limit
