@@ -11,31 +11,45 @@ import 'plane_objects.dart';
 /// Turns a scan mesh into parametric plane objects ([PrimitiveObject]):
 ///
 ///   1. Seeds: the scan's detected [ScanPlaneInfo]s (normal + centre) in
-///      input order when present; otherwise a dominant-normal histogram over
-///      mesh triangle normals, binned on a unit-cube map and split by signed
-///      offset (positions give the offsets).
+///      input order when present; otherwise a dominant-normal histogram —
+///      over mesh triangle normals for indexed meshes, over estimated point
+///      normals for positions-only snapshots (the live fitter's meshes) —
+///      binned on a unit-cube map and split by signed offset. After the
+///      first fit, RESIDUAL SEEDING re-runs the histogram search over every
+///      point no surviving object claimed (bounded rounds): a corridor
+///      whose seeds cover only the floor still gets its walls and ceiling.
 ///   2. Assignment: every vertex joins AT MOST ONE seed — the nearest seed
 ///      (smallest |signed distance|) whose band contains it and whose normal
 ///      agrees on the AXIS (|dot| — scan meshes carry no global normal
 ///      orientation, so a planar vertex's normal is as often anti-parallel
 ///      as parallel to the seed); ties go to the earliest seed in input
-///      order.
+///      order. A seed whose first region is too small is re-grown at 2× and
+///      3× the distance band before it is given up on.
 ///   3. Refinement: weighted least squares (normal + offset) per region —
 ///      uniform weights today, per-vertex confidence when a channel exists
 ///      ([weightedPlaneFit] carries the hook). Grow → refine → re-grow
 ///      iterates (bounded by [_maxGrowRefineIterations]) until the
 ///      assignment stops changing, so a seed that starts slightly off still
 ///      grows to its full extent — and never at the cost of a region
-///      shrinking (a shrink iteration is rejected, see the loop in
-///      `fitPlanes`).
+///      shrinking (a shrink iteration is rejected, see
+///      [_growRefineLoop]).
 ///   4. Regions below [PlaneFitOptions.minRegionPoints] are dropped.
-///   5. Outline: convex hull of the inliers in the plane basis, simplified
+///   5. Merge: coplanar neighbouring regions — axes within
+///      [_mergeMaxAngleDeg], plane gap below the distance band at the
+///      midpoint of the two regions' centroids, outlines overlapping or
+///      touching within one voxel — become ONE object (union outline,
+///      summed inliers, combined RMS): a corridor floor reported as six
+///      pieces is one floor.
+///   6. Outline: convex hull of the inliers in the plane basis, simplified
 ///      to at most 16 vertices, written back as scan-frame points.
-///   6. Classing (geometry only): near-horizontal below the scan's
+///   7. Classing (geometry only): near-horizontal below the scan's
 ///      mid-height → ground; near-vertical → wall; near-vertical + elongated
 ///      + large enough + a measurable ripple → sheetPile at halved
-///      confidence; everything else → unclassifiedPlane. Road is NEVER
-///      assigned by geometry — only via the explicit user tag.
+///      confidence (below [_sheetPileMinConfidence] it degrades back to
+///      unclassifiedPlane); everything else → unclassifiedPlane. Road is
+///      NEVER assigned by geometry — only via the explicit user tag. Noise
+///      objects — confidence below [_minObjectConfidence] AND fewer than
+///      [_noiseInlierFactor] × minRegionPoints inliers — are dropped.
 ///
 /// Metrics are honest: `rmsMm` is the fit residual, `inlierRatio` counts
 /// inliers against everything the outline's slab could hold, and
@@ -100,8 +114,16 @@ const double _minOutlineRectAreaM2 = 1e-9;
 const double _rippleBinWidthDivisor = 2.0;
 
 /// Minimum normalized autocorrelation for a ripple to count as measurable.
+/// 0.7: a flat wall carrying 1 cm of sensor noise still cleared 0.5 once the
+/// fitting band was widened; a true corrugation correlates far higher.
 /// Unvalidated until device-tested.
-const double _rippleMinCorrelation = 0.5;
+const double _rippleMinCorrelation = 0.7;
+
+/// Share of ripple bins that must contain points, and the fewest points a
+/// populated bin needs, before a ripple is searched at all (sampling guard).
+/// Unvalidated until device-tested.
+const double _rippleMinPopulatedBinFraction = 0.8;
+const int _rippleMinBinTally = 3;
 
 /// The smallest lag whose correlation is within this of the best lag wins,
 /// so the fundamental period is preferred over its harmonics. Unvalidated
@@ -126,7 +148,64 @@ const double _hullEpsilon = 1e-12;
 /// device-tested.
 const double _seedNormalEpsilon = 1e-9;
 
+// ── residual seeding / weak support / merging / suppression ──────────────────
+
+/// Bounded rounds of residual seeding: after the first fit, the histogram
+/// seed finder re-searches every point no surviving object claimed, up to
+/// this many rounds, stopping earlier when a round adds no object with at
+/// least minRegionPoints. Unvalidated until device-tested.
+const int _maxResidualSeedingRounds = 4;
+
+/// A histogram bin over POINT samples (residual rounds, positions-only
+/// snapshots) seeds a plane only with at least this many samples on top of
+/// the relative floor ([_histogramMinSupportFraction] of the sample count).
+/// Unvalidated until device-tested.
+const int _histogramMinSupportSamples = 24;
+
+/// A seed whose first region holds fewer than minRegionPoints is re-grown
+/// at these multiples of the distance band (in order, then tightened back
+/// through the normal grow/refine loop) before the seed is given up on.
+/// Unvalidated until device-tested.
+const List<double> _weakBandRetryFactors = [2.0, 3.0];
+
+/// Two objects merge when their plane AXES agree within this angle
+/// (absolute dot — no global normal orientation) and their aligned offsets
+/// differ by less than the distance band. Unvalidated until device-tested.
+const double _mergeMaxAngleDeg = 5.0;
+
+/// An object whose confidence is below this AND whose inlier count is below
+/// [_noiseInlierFactor] × minRegionPoints is dropped as noise. Unvalidated
+/// until device-tested.
+const double _minObjectConfidence = 0.05;
+
+/// The inlier-count multiple of minRegionPoints under which the
+/// [_minObjectConfidence] floor drops an object. Unvalidated until
+/// device-tested.
+const double _noiseInlierFactor = 3.0;
+
+/// A sheet-pile candidate below this confidence degrades to
+/// unclassifiedPlane — the corrugation gate alone does not make sheet pile.
+/// Unvalidated until device-tested.
+const double _sheetPileMinConfidence = 0.2;
+
+// ── point-normal estimation (positions-only meshes) ──────────────────────────
+
+/// Point normals are estimated for at most this many points (evenly
+/// strided) of a positions-only mesh — the seeding subset. Unvalidated
+/// until device-tested.
+const int _pointNormalMaxEstimates = 6000;
+
+/// Neighbours per estimated point: the nearest this many points within the
+/// 3 × 3 × 3 block of band-sized cells define the local plane. Unvalidated
+/// until device-tested.
+const int _pointNormalMaxNeighbours = 16;
+
+/// Fewer usable neighbours than this → no normal: the point skips the
+/// normal gate and the seeding sample set. Unvalidated until device-tested.
+const int _pointNormalMinNeighbours = 3;
+
 // ── public entry point ───────────────────────────────────────────────────────
+
 
 /// Fit plane objects to [mesh], seeded from [detectedPlanes] (the scan's
 /// recorded structural planes) when present, else from a dominant-normal
@@ -171,8 +250,33 @@ PlaneFitResult fitPlanes(
     );
   }
 
+  // Vertex normals: the mesh channel when present, else derived from the
+  // adjacent triangles — or, on positions-only snapshots (no triangles at
+  // all, the live fitter's meshes), estimated from each point's
+  // neighbourhood (bounded subset; see [_estimatePointNormals]). Vertices
+  // without a usable normal skip the gate.
+  final positions = mesh.positions;
+  final pointOnly = mesh.triangleCount == 0;
+  var normals = mesh.normals;
+  if (normals.length < pointCount * 3) {
+    normals = pointOnly
+        ? _estimatePointNormals(positions, pointCount, band)
+        : _triangleVertexNormals(mesh);
+  }
+  final normalLen = Float64List(pointCount);
+  for (var v = 0; v < pointCount; v++) {
+    final x = normals[v * 3], y = normals[v * 3 + 1], z = normals[v * 3 + 2];
+    normalLen[v] = math.sqrt(x * x + y * y + z * z);
+  }
+
   var seeds = _seedsFromDetected(detectedPlanes);
   if (seeds.isEmpty) seeds = _seedsFromHistogram(mesh, o);
+  if (seeds.isEmpty && pointOnly) {
+    // Positions-only fallback: seed the dominant planes of the estimated
+    // point normals (the triangle histogram above found nothing because
+    // there are no triangles).
+    seeds = _seedsFromPointSamples(positions, normals, normalLen, band, o);
+  }
   if (seeds.isEmpty) {
     return PlaneFitResult(
       objects: const [],
@@ -182,65 +286,46 @@ PlaneFitResult fitPlanes(
     );
   }
 
-  // Vertex normals: the mesh channel when present, else derived from the
-  // adjacent triangles. Vertices without a usable normal skip the gate.
-  final positions = mesh.positions;
-  var normals = mesh.normals;
-  if (normals.length < pointCount * 3) normals = _triangleVertexNormals(mesh);
-  final normalLen = Float64List(pointCount);
-  for (var v = 0; v < pointCount; v++) {
-    final x = normals[v * 3], y = normals[v * 3 + 1], z = normals[v * 3 + 2];
-    normalLen[v] = math.sqrt(x * x + y * y + z * z);
-  }
+  // Points claimed by a SURVIVING region. Residual seeding and the
+  // weak-seed retry may only grow into the rest — detected/previous
+  // objects keep priority.
+  final claimed = Uint8List(pointCount);
+  final regions = <_Region>[];
 
-  // 1. assign → 2. refine → 3. re-grow, iterated (bounded) until the
-  // assignment stops changing. One re-grow can stop short when the seed
-  // plane was slightly off: the first refinement pulls it onto the surface,
-  // and the region only reaches its full extent on the next grow.
-  // An iteration that would SHRINK a region is rejected instead (the
-  // refinement pulled the plane off part of its own region — e.g. a
-  // corrugated surface whose crests and troughs straddle the distance
-  // band): the previous assignment and planes are kept and the loop stops.
+  // Round 0: the initial seed fit — 1. assign → 2. refine → 3. re-grow,
+  // iterated (bounded) until the assignment stops changing. One re-grow can
+  // stop short when the seed plane was slightly off: the first refinement
+  // pulls it onto the surface, and the region only reaches its full extent
+  // on the next grow. An iteration that would SHRINK a region is rejected
+  // instead (the refinement pulled the plane off part of its own region —
+  // e.g. a corrugated surface whose crests and troughs straddle the
+  // distance band): the previous assignment and planes are kept and the
+  // loop stops (see [_growRefineLoop]).
   var owner = _assignOwner(seeds, positions, normals, normalLen, band, o);
-  for (var i = 0; i < _maxGrowRefineIterations; i++) {
-    final planeSnapshot = [
-      for (final s in seeds) (normal: Vector3.copy(s.normal), d: s.d),
-    ];
-    final moved = _refineSeeds(seeds, owner, positions, o);
-    final regrown = _assignOwner(seeds, positions, normals, normalLen, band, o);
-    final sizesBefore = _regionSizes(owner, seeds.length);
-    final sizesAfter = _regionSizes(regrown, seeds.length);
-    var shrank = false;
-    for (var s = 0; s < seeds.length; s++) {
-      if (sizesAfter[s] < sizesBefore[s]) {
-        shrank = true;
-        break;
-      }
-    }
-    if (shrank) {
-      for (var s = 0; s < seeds.length; s++) {
-        seeds[s]
-          ..normal = planeSnapshot[s].normal
-          ..d = planeSnapshot[s].d;
-      }
-      break;
-    }
-    final stable = !moved && _sameOwner(owner, regrown);
-    owner = regrown;
-    if (stable) break;
-  }
+  owner = _growRefineLoop(seeds, owner, positions, normals, normalLen, band, o);
 
-  // Collect final regions; drop the ones below the minimum size.
+  // Collect final regions; drop the ones below the minimum size — a weak
+  // seed gets wider bands (2×, then 3×) before it is given up on.
   final regionVerts = List<List<int>>.generate(seeds.length, (_) => <int>[]);
   for (var v = 0; v < pointCount; v++) {
     final s = owner[v];
     if (s >= 0) regionVerts[s].add(v);
   }
-
-  final regions = <_Region>[];
   for (var s = 0; s < seeds.length; s++) {
-    final verts = regionVerts[s];
-    if (verts.length < o.minRegionPoints) continue;
+    var verts = regionVerts[s];
+    if (verts.length < o.minRegionPoints) {
+      final regrown = _growWeakSeed(
+        seed: seeds[s],
+        positions: positions,
+        normals: normals,
+        normalLen: normalLen,
+        band: band,
+        o: o,
+        claimed: claimed,
+      );
+      if (regrown == null || regrown.length < o.minRegionPoints) continue;
+      verts = regrown;
+    }
     final r = _buildRegion(
       seedIndex: s,
       detectedIndex: seeds[s].detectedIndex,
@@ -250,8 +335,96 @@ PlaneFitResult fitPlanes(
       d: seeds[s].d,
       band: band,
     );
-    if (r != null) regions.add(r);
+    if (r == null) continue;
+    regions.add(r);
+    for (final v in verts) {
+      claimed[v] = 1;
+    }
   }
+
+  // Residual seeding: the points no surviving object claimed are searched
+  // again with the histogram seed finder — round after round (bounded) so
+  // the surfaces the seeds never covered (the corridor's walls and ceiling
+  // behind a floor-only seed) still fit. Detected/previous objects keep
+  // priority: a residual seed that re-seeds a held plane is skipped.
+  for (var round = 0; round < _maxResidualSeedingRounds; round++) {
+    final samples = _unclaimedNormalSamples(
+      positions,
+      normals,
+      normalLen,
+      claimed,
+      regions,
+      band,
+    );
+    if (samples.count == 0) break;
+    final minSupport = math.max(
+      _histogramMinSupportSamples,
+      (_histogramMinSupportFraction * samples.count).ceil(),
+    );
+    final found = _seedsFromSamples(
+      samples,
+      minSupport,
+      band,
+      o,
+      // Positions-only samples planify their offsets against the bin mean
+      // normals (see [_planifySampleOffsets]); mesh samples keep the
+      // triangle/vertex-normal n·p arithmetic.
+      sampleOffsets:
+          pointOnly ? _planifySampleOffsets(samples, o) : null,
+    )
+        .where((seed) => !_seedDuplicatesRegion(seed, regions, band))
+        .toList();
+    if (found.isEmpty) break;
+    final baseIndex = seeds.length;
+    seeds.addAll(found);
+    var residualOwner = _assignOwner(
+      found,
+      positions,
+      normals,
+      normalLen,
+      band,
+      o,
+      blocked: claimed,
+    );
+    residualOwner = _growRefineLoop(
+      found,
+      residualOwner,
+      positions,
+      normals,
+      normalLen,
+      band,
+      o,
+      blocked: claimed,
+    );
+    var added = 0;
+    for (var k = 0; k < found.length; k++) {
+      final verts = <int>[
+        for (var v = 0; v < pointCount; v++)
+          if (residualOwner[v] == k) v,
+      ];
+      if (verts.length < o.minRegionPoints) continue;
+      final r = _buildRegion(
+        seedIndex: baseIndex + k,
+        detectedIndex: -1,
+        verts: verts,
+        positions: positions,
+        normal: found[k].normal,
+        d: found[k].d,
+        band: band,
+      );
+      if (r == null) continue;
+      regions.add(r);
+      for (final v in verts) {
+        claimed[v] = 1;
+      }
+      added++;
+    }
+    if (added == 0) break;
+  }
+
+  // Merge coplanar neighbours: a corridor floor reported as six pieces is
+  // one floor — union outline, summed inliers, combined RMS.
+  _mergeCoplanarRegions(regions, positions, band, o);
 
   // extentCovered reference density: inliers per m² of the best-covered
   // plane's bounding rectangle. Relative by design — documented in
@@ -337,7 +510,25 @@ PlaneFitResult fitPlanes(
 
     var confidence =
         math.sqrt(ratio * extent).clamp(0.0, 1.0).toDouble();
-    if (cls == VectorClass.sheetPile) confidence *= 0.5;
+    if (cls == VectorClass.sheetPile) {
+      confidence *= 0.5;
+      if (confidence < _sheetPileMinConfidence) {
+        // A candidate this weak is not a sheet pile. It still passed the
+        // near-vertical test on the way here, so it stays a wall (the
+        // halving no longer applies) rather than losing its class.
+        cls = thetaDeg <= o.wallMaxTiltDeg
+            ? VectorClass.wall
+            : VectorClass.unclassifiedPlane;
+        confidence = (confidence / 0.5).clamp(0.0, 1.0).toDouble();
+      }
+    }
+    // Noise suppression: a weakly supported AND small region is dropped —
+    // a real wall or floor dwarfs minRegionPoints, a spurious "sheet pile"
+    // (63 points, confidence 0.01) does not survive both gates.
+    if (confidence < _minObjectConfidence &&
+        r.verts.length < _noiseInlierFactor * o.minRegionPoints) {
+      continue;
+    }
 
     objects.add(
       PrimitiveObject(
@@ -376,14 +567,14 @@ PlaneFitResult fitPlanes(
     return c != 0 ? c : a.id.compareTo(b.id);
   });
 
-  var claimed = 0;
+  var claimedByObjects = 0;
   for (final ob in objects) {
-    claimed += ob.inlierCount;
+    claimedByObjects += ob.inlierCount;
   }
   return PlaneFitResult(
     objects: objects,
     pointCount: pointCount,
-    unclaimedPointCount: pointCount - claimed,
+    unclaimedPointCount: pointCount - claimedByObjects,
     voxelSizeMeters: o.voxelSizeMeters,
   );
 }
@@ -483,19 +674,10 @@ List<_Seed> _seedsFromDetected(List<ScanPlaneInfo> planes) {
   return seeds;
 }
 
-/// Dominant-normal histogram fallback: bins triangle normals on a unit-cube
-/// map — each normal joins the face of its dominant axis, then a coarse
-/// (u, v) grid inside that face — seeds the well-supported bins, strongest
-/// first, merged within the separation angle, capped.
-///
-/// Two properties the classic (theta, phi) grid lacks:
-///   • Pole-hugging normals (a floor's or ceiling's ±y) smear across every
-///     azimuth bin, so no single bin clears the support threshold; cube
-///     faces keep them together.
-///   • Each bin's triangles are split by SIGNED plane offset: two parallel
-///     surfaces (both walls along one axis, floor + ceiling) share an
-///     orientation, and their mean offset is a plane that exists nowhere in
-///     the mesh. One seed per offset cluster.
+/// Dominant-normal histogram fallback over the mesh's TRIANGLE normals:
+/// one (position, unit normal) sample per triangle, binned and split by
+/// [_seedsFromSamples]. Unchanged behaviour for indexed meshes — triangle
+/// order and arithmetic are preserved exactly.
 List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
   final triangleCount = mesh.triangleCount;
   if (triangleCount == 0) return const [];
@@ -503,21 +685,184 @@ List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
     o.distanceBandVoxels * o.voxelSizeMeters,
     o.distanceBandMinMeters,
   );
-  final gap = _histogramOffsetGapBands * band;
+  final minCount = math.max(
+    _histogramMinSupportTriangles,
+    (_histogramMinSupportFraction * triangleCount).ceil(),
+  );
+  return _seedsFromSamples(_triangleNormalSamples(mesh), minCount, band, o);
+}
+
+/// Dominant-normal histogram over a positions-only point cloud: the
+/// decimated subset of points that carries an estimated normal
+/// ([_estimatePointNormals]) bins exactly like the triangle histogram, with
+/// plane offsets planified against the bin mean normals
+/// ([_planifySampleOffsets] — why). This is what lets a live snapshot with
+/// no ARCore planes and no previous objects seed its first surfaces.
+List<_Seed> _seedsFromPointSamples(
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  double band,
+  PlaneFitOptions o,
+) {
+  final samples = _NormalSamples();
+  for (var v = 0; v < normalLen.length; v++) {
+    final len = normalLen[v];
+    if (!(len > _normalLengthEpsilon)) continue;
+    samples.add(
+      positions[v * 3],
+      positions[v * 3 + 1],
+      positions[v * 3 + 2],
+      normals[v * 3],
+      normals[v * 3 + 1],
+      normals[v * 3 + 2],
+    );
+  }
+  if (samples.count == 0) return const [];
+  final minCount = math.max(
+    _histogramMinSupportSamples,
+    (_histogramMinSupportFraction * samples.count).ceil(),
+  );
+  return _seedsFromSamples(
+    samples,
+    minCount,
+    band,
+    o,
+    sampleOffsets: _planifySampleOffsets(samples, o),
+  );
+}
+
+/// Per-sample plane offsets measured against the sample's BIN MEAN normal
+/// rather than the sample's own normal.
+///
+/// Why: a sample's tilt error correlates with its in-plane position. A
+/// floor point at x = 20 m whose estimated normal tilts 3° reports
+/// n·p ≈ ±1 m — the offsets of ONE flat surface smear over metres and the
+/// offset-gap split fuses floor and ceiling into one phantom mid-air
+/// plane. The bin mean is a clean axis (the tilts average out), so the
+/// offsets read the surfaces' true depths (± noise). The bin assignment
+/// here is the same cube map [_seedsFromSamples] bins with, so every
+/// offset lands in the bin that will seed it. Deterministic.
+Float64List _planifySampleOffsets(_NormalSamples samples, PlaneFitOptions o) {
   var grid = math.max(1, o.histogramBins ~/ _histogramFaceGridDivisor);
-  // Odd grid: the exact axis normal sits in the middle of the centre cell.
-  // An even grid splits a face's near-axis normals across a sign boundary,
-  // and each half then seeds the same plane with a tilt-biased offset (the
-  // cell conditions the normal noise, which correlates with the in-plane
-  // position, shifting the mean offset by noise × extent) — offsets that
-  // differ by more than the merge gap on wide surfaces.
   if (grid.isEven) grid -= 1;
   final binCount = 6 * grid * grid;
-  final sum = Float64List(binCount * 4); // per bin: nx, ny, nz, offset
+  final sum = Float64List(binCount * 4);
   final tally = Uint32List(binCount);
-  // Per-bin signed offsets (unit triangle normal · centroid) for the
-  // surface split below.
-  final offsets = List<List<double>>.generate(binCount, (_) => <double>[]);
+  final bins = Int32List(samples.count);
+  final pos = samples.positions;
+  final nrm = samples.normals;
+  for (var t = 0; t < samples.count; t++) {
+    final bin = _cubeNormalBin(
+      nrm[t * 3],
+      nrm[t * 3 + 1],
+      nrm[t * 3 + 2],
+      grid,
+    );
+    bins[t] = bin;
+    tally[bin]++;
+    sum[bin * 4] += nrm[t * 3];
+    sum[bin * 4 + 1] += nrm[t * 3 + 1];
+    sum[bin * 4 + 2] += nrm[t * 3 + 2];
+  }
+  final offsets = Float64List(samples.count);
+  for (var t = 0; t < samples.count; t++) {
+    final count = tally[bins[t]];
+    var mx = sum[bins[t] * 4] / count;
+    var my = sum[bins[t] * 4 + 1] / count;
+    var mz = sum[bins[t] * 4 + 2] / count;
+    final len = math.sqrt(mx * mx + my * my + mz * mz);
+    if (!len.isFinite || len <= _seedNormalEpsilon) continue;
+    mx /= len;
+    my /= len;
+    mz /= len;
+    offsets[t] =
+        mx * pos[t * 3] + my * pos[t * 3 + 1] + mz * pos[t * 3 + 2];
+  }
+  return offsets;
+}
+
+/// (position, unit normal) samples for the points no surviving region
+/// explains — the residual seeding input. A point is unexplained when no
+/// region claimed it AND its distance to every surviving region's plane
+/// exceeds the band: points within the band are that region's own
+/// gate-failure fringe (noise-jittered vertices of an already-fitted
+/// surface), not a new surface — seeding them would grow phantom tilted
+/// planes out of garbage normals. Points without a usable normal (the
+/// non-estimated bulk of a positions-only cloud) cannot be sampled; mesh
+/// channel normals are normalized here on the fly.
+_NormalSamples _unclaimedNormalSamples(
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  Uint8List claimed,
+  List<_Region> regions,
+  double band,
+) {
+  final samples = _NormalSamples();
+  final planes = [
+    for (final r in regions)
+      (nx: r.normal.x, ny: r.normal.y, nz: r.normal.z, d: r.d),
+  ];
+  for (var v = 0; v < normalLen.length; v++) {
+    if (claimed[v] != 0) continue;
+    final len = normalLen[v];
+    if (!(len > _normalLengthEpsilon)) continue;
+    final px = positions[v * 3];
+    final py = positions[v * 3 + 1];
+    final pz = positions[v * 3 + 2];
+    var explained = false;
+    for (final p in planes) {
+      final sd = p.nx * px + p.ny * py + p.nz * pz - p.d;
+      if (sd.abs() <= band) {
+        explained = true;
+        break;
+      }
+    }
+    if (explained) continue;
+    samples.add(
+      px,
+      py,
+      pz,
+      normals[v * 3] / len,
+      normals[v * 3 + 1] / len,
+      normals[v * 3 + 2] / len,
+    );
+  }
+  return samples;
+}
+
+/// Flat, growable (position, unit normal) sample list.
+class _NormalSamples {
+  final positions = <double>[];
+  final normals = <double>[];
+
+  int get count => positions.length ~/ 3;
+
+  void add(
+    double px,
+    double py,
+    double pz,
+    double nx,
+    double ny,
+    double nz,
+  ) {
+    positions
+      ..add(px)
+      ..add(py)
+      ..add(pz);
+    normals
+      ..add(nx)
+      ..add(ny)
+      ..add(nz);
+  }
+}
+
+/// One sample per triangle: the triangle's unit normal and centroid, in
+/// triangle order (so histogram accumulation matches the previous
+/// in-loop arithmetic bit for bit). Degenerate triangles are skipped.
+_NormalSamples _triangleNormalSamples(MeshData mesh) {
+  final samples = _NormalSamples();
   final pos = mesh.positions;
   final idx = mesh.indices;
   final vc = mesh.vertexCount;
@@ -539,48 +884,73 @@ List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
     nx /= len;
     ny /= len;
     nz /= len;
+    final ccx = (ax + pos[b * 3] + pos[c * 3]) / 3;
+    final ccy = (ay + pos[b * 3 + 1] + pos[c * 3 + 1]) / 3;
+    final ccz = (az + pos[b * 3 + 2] + pos[c * 3 + 2]) / 3;
+    samples.add(ccx, ccy, ccz, nx, ny, nz);
+  }
+  return samples;
+}
 
-    // Cube face of the dominant axis, ties to the earliest axis (x, y, z) —
-    // deterministic; (u, v) are the two minor components in [−1, 1].
-    final absX = nx.abs(), absY = ny.abs(), absZ = nz.abs();
-    int face;
-    double u, v;
-    if (absX >= absY && absX >= absZ) {
-      face = nx >= 0 ? 0 : 1;
-      u = ny;
-      v = nz;
-    } else if (absY >= absZ) {
-      face = ny >= 0 ? 2 : 3;
-      u = nx;
-      v = nz;
-    } else {
-      face = nz >= 0 ? 4 : 5;
-      u = nx;
-      v = ny;
-    }
-    var ub = ((u + 1) / 2 * grid).floor();
-    if (ub < 0) ub = 0;
-    if (ub >= grid) ub = grid - 1;
-    var vb = ((v + 1) / 2 * grid).floor();
-    if (vb < 0) vb = 0;
-    if (vb >= grid) vb = grid - 1;
-    final bin = (face * grid + ub) * grid + vb;
+/// Dominant-normal histogram over (position, unit normal) samples —
+/// bins the normals on a unit-cube map — each sample joins the face of its
+/// dominant axis, then a coarse (u, v) grid inside that face — seeds the
+/// well-supported bins, strongest first, merged within the separation
+/// angle, capped. [sampleOffsets], when given, supplies each sample's
+/// signed plane offset (the positions-only path passes the points'
+/// neighbourhood plane fits); otherwise the offset is n·p, the triangle
+/// path's original arithmetic.
+///
+/// Two properties the classic (theta, phi) grid lacks:
+///   • Pole-hugging normals (a floor's or ceiling's ±y) smear across every
+///     azimuth bin, so no single bin clears the support threshold; cube
+///     faces keep them together.
+///   • Each bin's samples are split by SIGNED plane offset: two parallel
+///     surfaces (both walls along one axis, floor + ceiling) share an
+///     orientation, and their mean offset is a plane that exists nowhere in
+///     the mesh. One seed per offset cluster.
+List<_Seed> _seedsFromSamples(
+  _NormalSamples samples,
+  int minCount,
+  double band,
+  PlaneFitOptions o, {
+  Float64List? sampleOffsets,
+}) {
+  final sampleCount = samples.count;
+  if (sampleCount == 0) return const [];
+  final gap = _histogramOffsetGapBands * band;
+  var grid = math.max(1, o.histogramBins ~/ _histogramFaceGridDivisor);
+  // Odd grid: the exact axis normal sits in the middle of the centre cell.
+  // An even grid splits a face's near-axis normals across a sign boundary,
+  // and each half then seeds the same plane with a tilt-biased offset (the
+  // cell conditions the normal noise, which correlates with the in-plane
+  // position, shifting the mean offset by noise × extent) — offsets that
+  // differ by more than the merge gap on wide surfaces.
+  if (grid.isEven) grid -= 1;
+  final binCount = 6 * grid * grid;
+  final sum = Float64List(binCount * 4); // per bin: nx, ny, nz, offset
+  final tally = Uint32List(binCount);
+  // Per-bin signed offsets (unit normal · position) for the surface split
+  // below.
+  final offsets = List<List<double>>.generate(binCount, (_) => <double>[]);
+  final pos = samples.positions;
+  final nrm = samples.normals;
+  for (var t = 0; t < sampleCount; t++) {
+    final nx = nrm[t * 3];
+    final ny = nrm[t * 3 + 1];
+    final nz = nrm[t * 3 + 2];
+    final bin = _cubeNormalBin(nx, ny, nz, grid);
     tally[bin]++;
     sum[bin * 4] += nx;
     sum[bin * 4 + 1] += ny;
     sum[bin * 4 + 2] += nz;
-    final ccx = (ax + pos[b * 3] + pos[c * 3]) / 3;
-    final ccy = (ay + pos[b * 3 + 1] + pos[c * 3 + 1]) / 3;
-    final ccz = (az + pos[b * 3 + 2] + pos[c * 3 + 2]) / 3;
-    final off = nx * ccx + ny * ccy + nz * ccz;
+    final off = sampleOffsets != null
+        ? sampleOffsets[t]
+        : nx * pos[t * 3] + ny * pos[t * 3 + 1] + nz * pos[t * 3 + 2];
     sum[bin * 4 + 3] += off;
     offsets[bin].add(off);
   }
 
-  final minCount = math.max(
-    _histogramMinSupportTriangles,
-    (_histogramMinSupportFraction * triangleCount).ceil(),
-  );
   final candidates = <int>[];
   for (var bin = 0; bin < binCount; bin++) {
     if (tally[bin] >= minCount) candidates.add(bin);
@@ -635,22 +1005,76 @@ List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
   return kept;
 }
 
+/// Cube-face bin of a (unit) normal on the histogram's map: the face of the
+/// dominant axis (ties to the earliest axis — x, y, z — deterministic; the
+/// (u, v) minors are the two other components in [−1, 1]), then the coarse
+/// (u, v) cell inside that face. Shared by the seeding histogram and the
+/// offset planifier so both bin identically.
+int _cubeNormalBin(double nx, double ny, double nz, int grid) {
+  final absX = nx.abs(), absY = ny.abs(), absZ = nz.abs();
+  int face;
+  double u, v;
+  if (absX >= absY && absX >= absZ) {
+    face = nx >= 0 ? 0 : 1;
+    u = ny;
+    v = nz;
+  } else if (absY >= absZ) {
+    face = ny >= 0 ? 2 : 3;
+    u = nx;
+    v = nz;
+  } else {
+    face = nz >= 0 ? 4 : 5;
+    u = nx;
+    v = ny;
+  }
+  var ub = ((u + 1) / 2 * grid).floor();
+  if (ub < 0) ub = 0;
+  if (ub >= grid) ub = grid - 1;
+  var vb = ((v + 1) / 2 * grid).floor();
+  if (vb < 0) vb = 0;
+  if (vb >= grid) vb = grid - 1;
+  return (face * grid + ub) * grid + vb;
+}
+
+/// Whether residual [seed] re-seeds a plane a surviving region already
+/// holds — axis within the merge angle, plane gap (at the region's
+/// centroid, so tilted pieces of one surface compare cleanly) below one
+/// band. Earlier (detected/previous) objects keep priority: the residual
+/// search exists for the surfaces they never covered.
+bool _seedDuplicatesRegion(_Seed seed, List<_Region> regions, double band) {
+  final cosMerge = math.cos(_mergeMaxAngleDeg * math.pi / 180.0);
+  for (final r in regions) {
+    final dot = seed.normal.dot(r.normal);
+    if (dot.abs() < cosMerge) continue;
+    final c = r.centroid;
+    final gap = (seed.normal.x * c.x + seed.normal.y * c.y +
+                seed.normal.z * c.z - seed.d) -
+        (r.normal.x * c.x + r.normal.y * c.y + r.normal.z * c.z - r.d);
+    if (gap.abs() < band) return true;
+  }
+  return false;
+}
+
 // ── assignment / refinement ──────────────────────────────────────────────────
 
 /// Every vertex joins at most one seed: the nearest containing seed (smallest
 /// |signed distance| within the band AND passing the normal gate), ties to
-/// the earliest seed in input order. Deterministic.
+/// the earliest seed in input order. Deterministic. When [blocked] is given,
+/// its non-zero vertices are skipped (they are claimed by an earlier,
+/// higher-priority region).
 List<int> _assignOwner(
   List<_Seed> seeds,
   Float32List positions,
   Float32List normals,
   Float64List normalLen,
   double band,
-  PlaneFitOptions o,
-) {
+  PlaneFitOptions o, {
+  Uint8List? blocked,
+}) {
   final vertexCount = normalLen.length;
   final owner = List<int>.filled(vertexCount, -1);
   for (var v = 0; v < vertexCount; v++) {
+    if (blocked != null && blocked[v] != 0) continue;
     final px = positions[v * 3];
     final py = positions[v * 3 + 1];
     final pz = positions[v * 3 + 2];
@@ -683,6 +1107,138 @@ List<int> _assignOwner(
     owner[v] = best;
   }
   return owner;
+}
+
+/// The bounded assign → refine → re-grow loop shared by every fit round
+/// (the initial seeds, the weak-seed retries, the residual rounds).
+///
+/// One re-grow can stop short when the seed plane was slightly off: the
+/// first refinement pulls it onto the surface, and the region only reaches
+/// its full extent on the next grow. An iteration that would SHRINK a
+/// region is rejected instead (the refinement pulled the plane off part of
+/// its own region — e.g. a corrugated surface whose crests and troughs
+/// straddle the distance band): the previous assignment and planes are
+/// kept and the loop stops.
+List<int> _growRefineLoop(
+  List<_Seed> seeds,
+  List<int> owner,
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  double band,
+  PlaneFitOptions o, {
+  Uint8List? blocked,
+}) {
+  for (var i = 0; i < _maxGrowRefineIterations; i++) {
+    final planeSnapshot = [
+      for (final s in seeds) (normal: Vector3.copy(s.normal), d: s.d),
+    ];
+    final moved = _refineSeeds(seeds, owner, positions, o);
+    final regrown = _assignOwner(
+      seeds,
+      positions,
+      normals,
+      normalLen,
+      band,
+      o,
+      blocked: blocked,
+    );
+    final sizesBefore = _regionSizes(owner, seeds.length);
+    final sizesAfter = _regionSizes(regrown, seeds.length);
+    var shrank = false;
+    for (var s = 0; s < seeds.length; s++) {
+      if (sizesAfter[s] < sizesBefore[s]) {
+        shrank = true;
+        break;
+      }
+    }
+    if (shrank) {
+      for (var s = 0; s < seeds.length; s++) {
+        seeds[s]
+          ..normal = planeSnapshot[s].normal
+          ..d = planeSnapshot[s].d;
+      }
+      break;
+    }
+    final stable = !moved && _sameOwner(owner, regrown);
+    owner = regrown;
+    if (stable) break;
+  }
+  return owner;
+}
+
+/// A seed whose first region is too small gets wider bands before it is
+/// given up on: grow at 2×, then 3× the distance band (refining between),
+/// then tighten back through the normal grow/refine loop at the base band.
+/// The widened passes may only claim points no surviving region holds
+/// ([claimed]). Returns the tightened region, or null when no attempt
+/// clears [PlaneFitOptions.minRegionPoints] — the caller then drops the
+/// seed without claiming anything.
+List<int>? _growWeakSeed({
+  required _Seed seed,
+  required Float32List positions,
+  required Float32List normals,
+  required Float64List normalLen,
+  required double band,
+  required PlaneFitOptions o,
+  required Uint8List claimed,
+}) {
+  var verts = <int>[];
+  for (final factor in _weakBandRetryFactors) {
+    final wideBand = band * factor;
+    var wide = _assignOwner(
+      [seed],
+      positions,
+      normals,
+      normalLen,
+      wideBand,
+      o,
+      blocked: claimed,
+    );
+    wide = _growRefineLoop(
+      [seed],
+      wide,
+      positions,
+      normals,
+      normalLen,
+      wideBand,
+      o,
+      blocked: claimed,
+    );
+    verts = [
+      for (var v = 0; v < wide.length; v++)
+        if (wide[v] >= 0) v,
+    ];
+    if (verts.length >= o.minRegionPoints) break;
+  }
+  if (verts.length < o.minRegionPoints) return null;
+
+  // Tighten: the wide band may have swept up points the base band rejects.
+  var tight = _assignOwner(
+    [seed],
+    positions,
+    normals,
+    normalLen,
+    band,
+    o,
+    blocked: claimed,
+  );
+  tight = _growRefineLoop(
+    [seed],
+    tight,
+    positions,
+    normals,
+    normalLen,
+    band,
+    o,
+    blocked: claimed,
+  );
+  final tightened = [
+    for (var v = 0; v < tight.length; v++)
+      if (tight[v] >= 0) v,
+  ];
+  if (tightened.length < o.minRegionPoints) return null;
+  return tightened;
 }
 
 /// Weighted least-squares refinement of every seed that has a region; the
@@ -998,6 +1554,133 @@ double _pointSegmentDistance(
   return math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
 }
 
+// ── merging coplanar neighbours ──────────────────────────────────────────────
+
+/// Merge coplanar neighbouring regions in place until none mergeable is
+/// left: two regions merge when their plane axes agree within
+/// [_mergeMaxAngleDeg] (absolute dot), the plane gap at the midpoint of
+/// their centroids is below the distance band, and their outlines'
+/// bounding boxes overlap or touch within one voxel. The merged region
+/// refits its plane over the union ([weightedPlaneFit]), so it carries the
+/// union outline (recomputed hull), the summed inliers and the combined
+/// RMS. The survivor keeps a detected plane's identity — its user road tag
+/// rides along — otherwise the larger region's. Deterministic: lowest-index
+/// pairs merge first.
+void _mergeCoplanarRegions(
+  List<_Region> regions,
+  Float32List positions,
+  double band,
+  PlaneFitOptions o,
+) {
+  if (regions.length < 2) return;
+  final cosMerge = math.cos(_mergeMaxAngleDeg * math.pi / 180.0);
+  var mergedAny = true;
+  while (mergedAny) {
+    mergedAny = false;
+    for (var i = 0; i < regions.length && !mergedAny; i++) {
+      for (var j = i + 1; j < regions.length; j++) {
+        if (!_mergeable(regions[i], regions[j], cosMerge, band, o)) continue;
+        final a = regions[i];
+        final b = regions[j];
+        final _Region keep;
+        if (a.detectedIndex >= 0 != (b.detectedIndex >= 0)) {
+          keep = a.detectedIndex >= 0 ? a : b;
+        } else {
+          keep = a.verts.length >= b.verts.length ? a : b;
+        }
+        final union = List<int>.of(a.verts)..addAll(b.verts)..sort();
+        final fit = weightedPlaneFit(positions, union);
+        Vector3 normal;
+        double d;
+        if (fit.normal.length2 <= 0) {
+          // Degenerate union: keep the survivor's fitted plane.
+          normal = keep.normal;
+          d = keep.d;
+        } else {
+          // Keep the survivor's orientation (the road tag and downstream
+          // consumers read the sign).
+          normal = fit.normal.dot(keep.normal) < 0
+              ? -fit.normal
+              : fit.normal;
+          d = normal.dot(fit.centroid);
+        }
+        final merged = _buildRegion(
+          seedIndex: keep.seedIndex,
+          detectedIndex: keep.detectedIndex,
+          verts: union,
+          positions: positions,
+          normal: normal,
+          d: d,
+          band: band,
+        );
+        if (merged == null) continue;
+        regions[i] = merged;
+        regions.removeAt(j);
+        mergedAny = true;
+        break;
+      }
+    }
+  }
+}
+
+/// The coplanar-merge gate: axes within [cosMerge], plane gap below one
+/// [band] where the pieces actually are, outlines overlapping or touching
+/// within one voxel.
+bool _mergeable(
+  _Region a,
+  _Region b,
+  double cosMerge,
+  double band,
+  PlaneFitOptions o,
+) {
+  final dot = a.normal.dot(b.normal);
+  if (dot.abs() < cosMerge) return false;
+  // The gap between the two planes, measured at the midpoint of their
+  // centroids. For parallel pieces this IS the raw offset difference; for
+  // slightly tilted pieces of one surface it reads the local gap instead
+  // of tilt × distance (two ±0.3° strips of one floor sit 3 cm apart in
+  // raw d three metres along the corridor, yet are the same plane).
+  final mx = (a.centroid.x + b.centroid.x) / 2;
+  final my = (a.centroid.y + b.centroid.y) / 2;
+  final mz = (a.centroid.z + b.centroid.z) / 2;
+  final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d)
+      .abs();
+  if (gap >= band) return false;
+  return _outlinesTouch(a, b, o.voxelSizeMeters);
+}
+
+/// Axis-aligned overlap test with one-voxel tolerance: two regions'
+/// outline bounding boxes must overlap or touch when grown by [voxel] on
+/// every side. The hull's AABB is the inliers' AABB.
+bool _outlinesTouch(_Region a, _Region b, double voxel) {
+  var aMinX = double.infinity, aMinY = double.infinity, aMinZ = double.infinity;
+  var aMaxX = -double.infinity, aMaxY = -double.infinity, aMaxZ = -double.infinity;
+  for (final p in a.outline) {
+    if (p.x < aMinX) aMinX = p.x;
+    if (p.y < aMinY) aMinY = p.y;
+    if (p.z < aMinZ) aMinZ = p.z;
+    if (p.x > aMaxX) aMaxX = p.x;
+    if (p.y > aMaxY) aMaxY = p.y;
+    if (p.z > aMaxZ) aMaxZ = p.z;
+  }
+  var bMinX = double.infinity, bMinY = double.infinity, bMinZ = double.infinity;
+  var bMaxX = -double.infinity, bMaxY = -double.infinity, bMaxZ = -double.infinity;
+  for (final p in b.outline) {
+    if (p.x < bMinX) bMinX = p.x;
+    if (p.y < bMinY) bMinY = p.y;
+    if (p.z < bMinZ) bMinZ = p.z;
+    if (p.x > bMaxX) bMaxX = p.x;
+    if (p.y > bMaxY) bMaxY = p.y;
+    if (p.z > bMaxZ) bMaxZ = p.z;
+  }
+  return aMinX <= bMaxX + voxel &&
+      bMinX <= aMaxX + voxel &&
+      aMinY <= bMaxY + voxel &&
+      bMinY <= aMaxY + voxel &&
+      aMinZ <= bMaxZ + voxel &&
+      bMinZ <= aMaxZ + voxel;
+}
+
 // ── ripple measurement (sheet-pile gate) ─────────────────────────────────────
 
 /// Periodic signed-distance pattern along the in-plane axis perpendicular to
@@ -1081,6 +1764,14 @@ double _pointSegmentDistance(
   final minLag = math.max(1, (minPeriod / binWidth).floor());
   final maxLag = math.min(binCount - 1, (maxPeriod / binWidth).floor());
   if (nonEmpty < 3 || maxLag < minLag) return null;
+  // Sampling guard: when the points are sparser than the bins, empty bins are
+  // skipped below and each populated bin ends up compared with itself a few
+  // steps along — a perfect correlation that is the sampling grid, not a
+  // ripple. A real corrugation is sampled densely; require well-filled bins.
+  if (nonEmpty / binCount < _rippleMinPopulatedBinFraction) return null;
+  for (var b = 0; b < binCount; b++) {
+    if (binTally[b] > 0 && binTally[b] < _rippleMinBinTally) return null;
+  }
 
   final rs = Float64List(maxLag + 1);
   var bestR = -2.0;
@@ -1178,6 +1869,107 @@ Vector3 _smallestEigenvector(
   if (!len.isFinite || len <= 0) return Vector3.zero();
   n.scale(1 / len);
   return n;
+}
+
+/// Per-point normals for a positions-only mesh (no triangle indices — the
+/// live fitter's snapshots): a spatial-hash grid at the [cellSize] (the
+/// distance band); for each point of a decimated subset (at most
+/// [_pointNormalMaxEstimates], evenly strided) the up to
+/// [_pointNormalMaxNeighbours] nearest points from the 3 × 3 × 3 block of
+/// neighbouring cells define a local plane via [weightedPlaneFit] — the
+/// plane's normal (smallest covariance eigenvector) is the point's. Fewer
+/// than [_pointNormalMinNeighbours] candidates → zero normal: the point
+/// skips the normal gate and the seeding sample set. Stored normals are
+/// unit and canonically signed (dominant-axis component positive) so the
+/// histogram sees one surface in one bin. Deterministic; read-only.
+Float32List _estimatePointNormals(
+  Float32List positions,
+  int pointCount,
+  double cellSize,
+) {
+  final normals = Float32List(pointCount * 3);
+  if (pointCount < _pointNormalMinNeighbours ||
+      !(cellSize > 0) ||
+      !cellSize.isFinite) {
+    return normals;
+  }
+
+  // Spatial hash: cell key → point indices, appended in index order.
+  final grid = <int, List<int>>{};
+  for (var v = 0; v < pointCount; v++) {
+    final key = _cellKey(
+      (positions[v * 3] / cellSize).floor(),
+      (positions[v * 3 + 1] / cellSize).floor(),
+      (positions[v * 3 + 2] / cellSize).floor(),
+    );
+    (grid[key] ??= <int>[]).add(v);
+  }
+
+  final stride = pointCount <= _pointNormalMaxEstimates
+      ? 1
+      : (pointCount + _pointNormalMaxEstimates - 1) ~/
+          _pointNormalMaxEstimates;
+  final candidates = <int>[];
+  for (var v = 0; v < pointCount; v += stride) {
+    final px = positions[v * 3];
+    final py = positions[v * 3 + 1];
+    final pz = positions[v * 3 + 2];
+    final cx = (px / cellSize).floor();
+    final cy = (py / cellSize).floor();
+    final cz = (pz / cellSize).floor();
+    candidates.clear();
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dz = -1; dz <= 1; dz++) {
+          final bucket = grid[_cellKey(cx + dx, cy + dy, cz + dz)];
+          if (bucket != null) candidates.addAll(bucket);
+        }
+      }
+    }
+    if (candidates.length < _pointNormalMinNeighbours) continue;
+    // Nearest first, ties by index — deterministic.
+    candidates.sort((a, b) {
+      final da = _dist2(positions, a, px, py, pz);
+      final db = _dist2(positions, b, px, py, pz);
+      if (da != db) return da < db ? -1 : 1;
+      return a.compareTo(b);
+    });
+    if (candidates.length > _pointNormalMaxNeighbours) {
+      candidates.length = _pointNormalMaxNeighbours;
+    }
+    final fit = weightedPlaneFit(positions, candidates);
+    final n = fit.normal;
+    if (n.length2 <= 0) continue;
+    // Canonical sign: the dominant-axis component points positive, so a
+    // planar surface's normals all land in the same histogram face.
+    final ax = n.x.abs(), ay = n.y.abs(), az = n.z.abs();
+    final positive = (ax >= ay && ax >= az)
+        ? n.x >= 0
+        : (ay >= az ? n.y >= 0 : n.z >= 0);
+    normals[v * 3] = positive ? n.x : -n.x;
+    normals[v * 3 + 1] = positive ? n.y : -n.y;
+    normals[v * 3 + 2] = positive ? n.z : -n.z;
+  }
+  return normals;
+}
+
+/// 63-bit spatial-hash key for integer cell coordinates: each axis folded
+/// into 21 bits above a 2^20 offset. Coordinates beyond ±2^20 cells collide
+/// rather than overflow (candidate filtering happens by distance anyway).
+int _cellKey(int cx, int cy, int cz) {
+  const offset = 1 << 20;
+  const mask = (1 << 21) - 1;
+  final x = (cx + offset) & mask;
+  final y = (cy + offset) & mask;
+  final z = (cz + offset) & mask;
+  return (x << 42) | (y << 21) | z;
+}
+
+double _dist2(Float32List positions, int a, double px, double py, double pz) {
+  final dx = positions[a * 3] - px;
+  final dy = positions[a * 3 + 1] - py;
+  final dz = positions[a * 3 + 2] - pz;
+  return dx * dx + dy * dy + dz * dz;
 }
 
 /// Vertex normals accumulated from adjacent triangle normals (raw sums; the

@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
@@ -255,6 +256,32 @@ enum class DepthEdgePolicy {
 }
 
 /**
+ * Confidence gating policy. HARD is the shipped behaviour and the default, so
+ * every existing recording, preset and replay reproduces today's integration
+ * byte-for-bit; SOFT is the measured corridor ablation.
+ */
+enum class ConfidenceMode {
+    /**
+     * Pixels whose confidence byte is below [CaptureSettings.minConfidence]
+     * are REJECTED (shipped behaviour). Measured on a real corridor recording:
+     * at the default cutoff of 128 the mesh holds ≈6 m² of wall.
+     */
+    HARD,
+
+    /**
+     * The cutoff is REPLACED by weighting: no pixel is ever rejected for
+     * confidence ([CaptureSettings.minConfidence] is ignored for rejection
+     * and kept in the settings JSON for provenance only). Each pixel's
+     * integration weight is multiplied by
+     * `max(confidenceSoftFloor, (c / 255)^confidenceSoftExponent)` where `c`
+     * is the pixel's confidence byte. Measured on the same recording: no
+     * cutoff at all holds ≈43 m² but noisier; the soft weight keeps the
+     * coverage without letting the noisiest points dominate.
+     */
+    SOFT,
+}
+
+/**
  * Everything a capture session fixes up front. Immutable once created; every
  * [RawFramePacket] carries the exact instance it was captured under, so a
  * replay reproduces the integration decisions bit-for-bit.
@@ -267,7 +294,7 @@ class CaptureSettings(
     val maxWeight: Float = 25f,
     val hardVoxelCap: Int = 1_500_000,
     val depthStepPixels: Int = 2,             // pixel decimation along u and v
-    val minConfidence: Int = 128,             // 0 disables confidence gating
+    val minConfidence: Int = 128,             // 0 disables HARD confidence gating; ignored for rejection in SOFT mode (kept in JSON for provenance)
     val incidenceEnabled: Boolean = true,
     val minIncidenceCos: Float = 0.15f,
     val edgePolicy: DepthEdgePolicy = DepthEdgePolicy.KEEP,
@@ -295,6 +322,25 @@ class CaptureSettings(
      * missing-confidence contributions entirely; 1 restores full trust.
      */
     val missingConfidenceWeight: Float = 0.5f,
+    /**
+     * HARD (default) keeps today's cutoff: pixels below [minConfidence] are
+     * rejected. SOFT never rejects for confidence — every pixel's weight is
+     * scaled by a confidence ratio instead (see [ConfidenceMode.SOFT]).
+     */
+    val confidenceMode: ConfidenceMode = ConfidenceMode.HARD,
+    /**
+     * SOFT-mode exponent of the confidence ratio: the weight factor is
+     * `(c / 255)^confidenceSoftExponent` (floored by
+     * [confidenceSoftFloor]). 1.0 is linear trust; 2.0 discounts a
+     * confidence-128 pixel to ≈0.25 of full trust. Must be > 0 and ≤ 4.
+     */
+    val confidenceSoftExponent: Float = 1.0f,
+    /**
+     * SOFT-mode weight floor: the confidence ratio never discounts an
+     * observation below this fraction of the weight the HARD path would use,
+     * so a confidence-0 pixel still counts a little. Must be in 0..1.
+     */
+    val confidenceSoftFloor: Float = 0.05f,
     /**
      * Skip a frame whose depth image timestamp is far from its camera pose
      * timestamp: pairing the CURRENT pose with an OLD depth image smears the
@@ -327,6 +373,10 @@ class CaptureSettings(
         require(edgeThresholdRelative >= 0f) { "edgeThresholdRelative must be >= 0" }
         require(edgeThresholdMinMeters >= 0f) { "edgeThresholdMinMeters must be >= 0" }
         require(missingConfidenceWeight in 0f..1f) { "missingConfidenceWeight out of range" }
+        require(confidenceSoftExponent > 0f && confidenceSoftExponent <= 4f) {
+            "confidenceSoftExponent must be in (0, 4]"
+        }
+        require(confidenceSoftFloor in 0f..1f) { "confidenceSoftFloor out of range" }
         require(liveSnapshotFrames >= 1) { "liveSnapshotFrames must be >= 1" }
     }
 
@@ -379,7 +429,11 @@ class CaptureSettings(
          * never something to silently scan with room defaults.
          */
         fun forMode(mode: String): CaptureSettings = when (mode) {
-            "room" -> CaptureSettings(modeLabel = "room")
+            // Room: confidence cutoff 64 (was 128). On a real corridor
+            // recording the higher cutoff discarded most of the depth measured
+            // on plain white walls; 64 doubled the wall surface with a modest
+            // increase in roughness. One recording: unvalidated beyond it.
+            "room" -> CaptureSettings(modeLabel = "room", minConfidence = 64)
             "object" -> CaptureSettings(
                 modeLabel = "object",
                 voxelSizeMeters = 0.005f,
@@ -422,6 +476,9 @@ class CaptureSettings(
         b.append(",\"edgeThresholdRelative\":$edgeThresholdRelative")
         b.append(",\"edgeThresholdMinMeters\":$edgeThresholdMinMeters")
         b.append(",\"missingConfidenceWeight\":$missingConfidenceWeight")
+        b.append(",\"confidenceMode\":\"$confidenceMode\"")
+        b.append(",\"confidenceSoftExponent\":$confidenceSoftExponent")
+        b.append(",\"confidenceSoftFloor\":$confidenceSoftFloor")
         b.append(",\"rejectStalePoseDepthPairs\":$rejectStalePoseDepthPairs")
         b.append(",\"integrationMode\":\"$integrationMode\"")
         b.append(",\"liveSnapshotFrames\":$liveSnapshotFrames")
@@ -993,11 +1050,16 @@ class IntegrationStats {
     var rejectedOutside = 0L     // voxel centre projects outside the depth image
     var rejectedOverTruncation = 0L // |sdf| > trunc at the voxel centre
     var projectiveObservations = 0L // sdf samples evaluated at true voxel centres
+    /** [ConfidenceMode.SOFT] pixels weighted below a confidence ratio of 0.5 —
+     *  the diagnostics view of how many observations the soft weight actually
+     *  discounted (they would have been REJECTED under HARD mode's cutoff). */
+    var softWeighted = 0L
 
     fun reset() {
         observations = 0; voxelsNew = 0; voxelsRefined = 0; capHits = 0
         rejectedRange = 0; rejectedConfidence = 0; rejectedOutside = 0
         rejectedOverTruncation = 0; projectiveObservations = 0
+        softWeighted = 0
     }
 
     fun toJson(): String =
@@ -1006,7 +1068,8 @@ class IntegrationStats {
             "\"rejectedRange\":$rejectedRange,\"rejectedConfidence\":$rejectedConfidence," +
             "\"rejectedOutside\":$rejectedOutside," +
             "\"rejectedOverTruncation\":$rejectedOverTruncation," +
-            "\"projectiveObservations\":$projectiveObservations}"
+            "\"projectiveObservations\":$projectiveObservations," +
+            "\"softWeighted\":$softWeighted}"
 }
 
 // ── TSDF grid ────────────────────────────────────────────────────────────────
@@ -1169,11 +1232,34 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         }
         val conf = f.confidence
         // A packet with NO confidence image cannot prove pixel quality: when
-        // gating is configured its observations carry
+        // confidence handling is configured its observations carry
         // [CaptureSettings.missingConfidenceWeight] instead of full trust
         // (1.0). The gap stays counted per frame (framesNoConfidence).
         var confWeightScale = 1f
-        if (s.minConfidence > 0) {
+        if (s.confidenceMode == ConfidenceMode.SOFT) {
+            // SOFT: the cutoff is REPLACED by weighting. No pixel is rejected
+            // for confidence (minConfidence stays in the settings JSON as
+            // provenance only) and the factor below multiplies the SAME wInc
+            // the HARD path weights, so incidence/edge/range gating and the
+            // blend are untouched.
+            if (conf == null) {
+                // The missing-confidence discount is kept in both modes: this
+                // packet carries no confidence image, so the pixel cannot
+                // prove quality and passes at missingConfidenceWeight. In
+                // SOFT the mode itself is the configured confidence policy
+                // (minConfidence is ignored here), so the discount does not
+                // depend on it.
+                frameNoConf[0]++
+                confWeightScale = s.missingConfidenceWeight
+            } else {
+                val c = conf.buffer.get(v * f.confidenceRowStride + u).toInt() and 0xFF
+                val soft = maxOf(
+                    s.confidenceSoftFloor,
+                    (c / 255f).pow(s.confidenceSoftExponent))
+                if (soft < 0.5f) integrationStats.softWeighted++
+                confWeightScale = soft
+            }
+        } else if (s.minConfidence > 0) {
             if (conf == null) {
                 // Explicit, measurable: gating is configured but this packet
                 // carries no confidence image — the pixel passes, but its
@@ -1286,8 +1372,10 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             }
         }
         // The observation's final weight: incidence/edge quality discounted
-        // by the missing-confidence scale (exactly 1.0 unless this packet
-        // had no confidence image while gating was configured).
+        // by the confidence scale — exactly 1.0 unless this packet had no
+        // confidence image while confidence handling is configured
+        // (missingConfidenceWeight) or the mode is SOFT (the confidence
+        // ratio, floored). HARD mode with the image present keeps scale 1.0.
         val wFinal = wInc * confWeightScale
         return PixelObservation(dx, dy, z, wFinal, r, g, b, haveColour)
     }

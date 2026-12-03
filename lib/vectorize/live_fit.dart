@@ -20,7 +20,10 @@ import 'plane_objects.dart';
 /// once keeps its identity while more of the room arrives), then ARCore's
 /// live planes that no previous object already represents join as new seeds
 /// — each within a named angle/offset tolerance, capped, so a noisy stream
-/// can never flood the fitter with seeds.
+/// can never flood the fitter with seeds. When neither source has a plane —
+/// the first ticks of a scan, or a corridor ARCore finds no planes in — the
+/// fit seeds itself from the snapshot's dominant estimated point normals,
+/// the same fallback the post-capture fitter uses on positions-only meshes.
 ///
 /// Pure, deterministic, non-destructive, never throws: malformed input
 /// (short/misaligned buffers, NaNs, degenerate seeds) yields an empty list.
@@ -127,8 +130,13 @@ class LiveFitInput {
 /// seeds it with the previous objects' planes FIRST, then the live planes
 /// that no previous object already represents (within
 /// [liveFitSeedMaxAngleDeg]/[liveFitSeedMaxOffsetMeters]), capped at
-/// [liveFitMaxLiveSeeds]. Everything is fitted `provisional: true` with
-/// `sourcePass: live`.
+/// [liveFitMaxLiveSeeds]. When neither source has a plane — the first
+/// snapshots of a scan, or a corridor ARCore finds no planes in — the
+/// snapshot is still fitted: [fitPlanes] then seeds itself from the
+/// dominant ESTIMATED point normals (the same fallback the post-capture
+/// fitter uses on positions-only meshes), so the surfaces the phone already
+/// sees appear live instead of never. Everything is fitted
+/// `provisional: true` with `sourcePass: live`.
 ///
 /// [voxelSizeMeters] ALWAYS wins over [options]' own voxel size — it is the
 /// scan preset's real resolution and drives the distance band; [options]
@@ -150,8 +158,12 @@ List<PrimitiveObject> fitLivePlanes(
       if (!positions[i].isFinite) return const [];
     }
 
+    // Warm-start seeds when present; empty otherwise — an empty list seeds
+    // nothing, but the fitter's own histogram seeding still runs (the same
+    // dominant-normal fallback the post-capture fit uses on point-only
+    // meshes), so the first snapshot of a room with no ARCore planes yet is
+    // still fitted.
     final seeds = _liveSeeds(input);
-    if (seeds.isEmpty) return const [];
 
     final mesh = MeshData(positions: positions, indices: Uint32List(0));
     final o = options ?? PlaneFitOptions();

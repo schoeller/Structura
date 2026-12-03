@@ -21,6 +21,9 @@ class ReplayOverrides(
     val edgeThresholdRelative: Float? = null,
     val edgeThresholdMinMeters: Float? = null,
     val missingConfidenceWeight: Float? = null,
+    val confidenceMode: ConfidenceMode? = null,
+    val confidenceSoftExponent: Float? = null,
+    val confidenceSoftFloor: Float? = null,
     val rejectStalePoseDepthPairs: Boolean? = null,
     val liveSnapshotFrames: Int? = null,
 ) {
@@ -30,8 +33,9 @@ class ReplayOverrides(
             minConfidence != null || incidenceEnabled != null || minIncidenceCos != null ||
             edgePolicy != null || edgeWeight != null || depthStepPixels != null ||
             edgeThresholdRelative != null || edgeThresholdMinMeters != null ||
-            missingConfidenceWeight != null || rejectStalePoseDepthPairs != null ||
-            liveSnapshotFrames != null
+            missingConfidenceWeight != null || confidenceMode != null ||
+            confidenceSoftExponent != null || confidenceSoftFloor != null ||
+            rejectStalePoseDepthPairs != null || liveSnapshotFrames != null
 
     /** The recording's settings with every explicitly-set override applied. */
     fun applyTo(s: CaptureSettings): CaptureSettings = CaptureSettings(
@@ -50,6 +54,9 @@ class ReplayOverrides(
         edgeThresholdRelative = edgeThresholdRelative ?: s.edgeThresholdRelative,
         edgeThresholdMinMeters = edgeThresholdMinMeters ?: s.edgeThresholdMinMeters,
         missingConfidenceWeight = missingConfidenceWeight ?: s.missingConfidenceWeight,
+        confidenceMode = confidenceMode ?: s.confidenceMode,
+        confidenceSoftExponent = confidenceSoftExponent ?: s.confidenceSoftExponent,
+        confidenceSoftFloor = confidenceSoftFloor ?: s.confidenceSoftFloor,
         rejectStalePoseDepthPairs = rejectStalePoseDepthPairs ?: s.rejectStalePoseDepthPairs,
         integrationMode = integrationMode ?: s.integrationMode,
         liveSnapshotFrames = liveSnapshotFrames ?: s.liveSnapshotFrames,
@@ -78,6 +85,9 @@ class ReplayOverrides(
         edgeThresholdRelative?.let { put("edgeThresholdRelative", "$it") }
         edgeThresholdMinMeters?.let { put("edgeThresholdMinMeters", "$it") }
         missingConfidenceWeight?.let { put("missingConfidenceWeight", "$it") }
+        confidenceMode?.let { put("confidenceMode", "\"$it\"") }
+        confidenceSoftExponent?.let { put("confidenceSoftExponent", "$it") }
+        confidenceSoftFloor?.let { put("confidenceSoftFloor", "$it") }
         rejectStalePoseDepthPairs?.let { put("rejectStalePoseDepthPairs", "$it") }
         liveSnapshotFrames?.let { put("liveSnapshotFrames", "$it") }
         b.append("}")
