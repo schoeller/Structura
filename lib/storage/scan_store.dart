@@ -12,6 +12,23 @@ import '../capture/capture_channel.dart';
 import '../model/scan.dart';
 import '../ui/mesh_view.dart' show renderScanToPng;
 
+/// The pre-straightening state of a scan, archived by
+/// [ScanStore.saveStraightenBackup] and restored by "Undo straighten":
+/// the mesh exactly as it was before the viewer's "Straighten walls" action
+/// replaced it, the planes it was measured against, and the processing
+/// metrics as they were.
+class StraightenBackup {
+  const StraightenBackup({
+    required this.mesh,
+    required this.planes,
+    this.processMetricsJson,
+  });
+
+  final MeshData mesh;
+  final List<ScanPlaneInfo> planes;
+  final String? processMetricsJson;
+}
+
 /// One-line summary for the home grid — no geometry parsing.
 class ScanSummary {
   ScanSummary({
@@ -170,6 +187,99 @@ class ScanStore {
           .writeAsString(json.encode(geojson), flush: true);
     }
     return dir.path;
+  }
+
+  // ── straighten backup (reversibility for "Straighten walls") ─────────────
+
+  /// The pre-straightening mesh, archived in the scan directory. Deliberately
+  /// named apart from `raw_mesh.stm1` (the native capture archive written at
+  /// finish): this is the mesh the user was LOOKING at just before the
+  /// viewer's "Straighten walls" replaced it, so the action stays reversible
+  /// even after the app restarts. Unsaved (simulated) scans have no directory
+  /// to back up into — the caller keeps an in-memory backup instead.
+  static const String _straightenMeshFile = 'mesh.raw.stm1';
+  static const String _straightenMetaFile = 'straighten.json';
+
+  /// Archive [scan]'s CURRENT mesh / planes / processing metrics as the
+  /// state to restore on "Undo straighten". Must be called BEFORE the
+  /// straightened scan replaces the saved one. Best effort for unsaved
+  /// scans: without a scan directory this is a no-op (the in-memory backup
+  /// covers the same session).
+  static Future<void> saveStraightenBackup(
+    Scan scan, {
+    required List<ScanPlaneInfo> planes,
+    String? processMetricsJson,
+  }) async {
+    final base = await root();
+    final dir = _scanDir(base, scan.id);
+    if (!await dir.exists()) return;
+    await File(p.join(dir.path, _straightenMeshFile))
+        .writeAsBytes(MeshCodec.encodeMesh(scan.mesh), flush: true);
+    await File(p.join(dir.path, _straightenMetaFile)).writeAsString(
+      json.encode({
+        'planes': [for (final pl in planes) pl.toJson()],
+        if (processMetricsJson != null)
+          'processMetrics': json.decode(processMetricsJson),
+      }),
+      flush: true,
+    );
+  }
+
+  /// The archived pre-straightening state for scan [id], or null when there
+  /// is none (never straightened, already undone, or a corrupt backup —
+  /// which is skipped rather than restored half-way).
+  static Future<StraightenBackup?> loadStraightenBackup(String id) async {
+    final base = await root();
+    final meshFile = File(p.join(_scanDir(base, id).path, _straightenMeshFile));
+    if (!await meshFile.exists()) return null;
+    try {
+      final mesh = MeshCodec.decodeMesh(await meshFile.readAsBytes());
+      var planes = const <ScanPlaneInfo>[];
+      String? processMetricsJson;
+      final metaFile =
+          File(p.join(_scanDir(base, id).path, _straightenMetaFile));
+      if (await metaFile.exists()) {
+        final j =
+            json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+        planes = [
+          for (final e in (j['planes'] as List? ?? const []))
+            ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()),
+        ];
+        final pm = j['processMetrics'];
+        if (pm != null) processMetricsJson = json.encode(pm);
+      }
+      return StraightenBackup(
+        mesh: mesh,
+        planes: planes,
+        processMetricsJson: processMetricsJson,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Whether a straighten backup exists for scan [id] (the Undo affordance
+  /// is only offered when it does, or when the session holds one in memory).
+  static Future<bool> hasStraightenBackup(String id) async {
+    final base = await root();
+    return File(p.join(_scanDir(base, id).path, _straightenMeshFile)).exists();
+  }
+
+  /// Remove the straighten backup after a successful undo (or when it is
+  /// superseded) — a missing backup is fine.
+  static Future<void> deleteStraightenBackup(String id) async {
+    final base = await root();
+    final dir = _scanDir(base, id);
+    for (final name in [_straightenMeshFile, _straightenMetaFile]) {
+      final f = File(p.join(dir.path, name));
+      if (await f.exists()) {
+        try {
+          await f.delete();
+        } catch (_) {
+          // Best-effort cleanup; a stale backup is harmless.
+        }
+      }
+    }
   }
 
   // ── list / load / delete / rename ────────────────────────────────────────

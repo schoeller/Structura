@@ -393,10 +393,6 @@ class _ReviewScreenState extends State<ReviewScreen>
                 'Tracking losses',
                 CaptureReport.formatCount(session?.trackingLostTransitions),
               ),
-              _Row(
-                'Keyframes',
-                CaptureReport.formatCount(r.keyframeCount),
-              ),
             ],
           ),
           _Section(
@@ -418,6 +414,11 @@ class _ReviewScreenState extends State<ReviewScreen>
                 CaptureReport.formatCount(frames?.droppedNoBuffer),
               ),
               _Row('Failed', CaptureReport.formatCount(frames?.failedFrames)),
+            ],
+            children: [
+              // Counters are an Android plugin feature — on iOS (and old
+              // files) the section is dashes, and the report says why.
+              if (frames == null) const _Note(CaptureReport.androidCountersNote),
             ],
           ),
           _Section(
@@ -468,7 +469,7 @@ class _ReviewScreenState extends State<ReviewScreen>
             title: 'Dimensions',
             rows: [
               _Row(
-                'Bounding box',
+                'Bounding box (all points)',
                 CaptureReport.formatDimensions(r.dimensionsMeters),
               ),
             ],
@@ -477,6 +478,37 @@ class _ReviewScreenState extends State<ReviewScreen>
                 const _Note(
                   'approximate — measured from depth-from-motion capture',
                 ),
+            ],
+          ),
+          _Section(
+            title: 'Accuracy',
+            rows: [
+              _Row(
+                'Wall flatness',
+                r.wallFlatnessSummary ?? CaptureReport.unavailable,
+              ),
+              _Row(
+                'Floor tilt',
+                CaptureReport.formatDegrees(r.roomMeasurements?.floorTiltDeg),
+              ),
+              _Row(
+                'Ceiling tilt',
+                CaptureReport.formatDegrees(
+                  r.roomMeasurements?.ceilingTiltDeg,
+                ),
+              ),
+              _Row(
+                'Right angles',
+                r.rightAngleSummary ?? CaptureReport.unavailable,
+              ),
+              for (final span in r.wallSpanSummaries)
+                _Row('Wall to wall', span),
+              _Row('Loop check', r.loopSummary),
+              _Row('Scale', r.scaleStatus),
+              _Row(
+                'Depth usable (share of tracked time)',
+                CaptureReport.formatRatio01(r.depthAvailability),
+              ),
             ],
           ),
           _Section(
@@ -492,7 +524,7 @@ class _ReviewScreenState extends State<ReviewScreen>
               for (final rec in r.recommendations)
                 _RecommendationLine(
                   text: rec,
-                  isAllClear: rec == CaptureReport.allClearMessage,
+                  isAllClear: CaptureReport.isCalmLine(rec),
                 ),
             ],
           ),

@@ -6,7 +6,9 @@ import '../ar/ar_service.dart';
 import '../export/export_service.dart';
 import '../export/exporters.dart';
 import '../mesh/dedrift.dart';
+import '../mesh/regularize.dart';
 import '../mesh/scan_processor.dart';
+import '../mesh/straighten.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import 'mesh_view.dart';
@@ -53,6 +55,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   void initState() {
     super.initState();
     _refreshArAvailability();
+    _refreshStraightenBackup();
   }
 
   void _refreshArAvailability() {
@@ -62,6 +65,19 @@ class _ViewerScreenState extends State<ViewerScreen> {
       if (mounted) {
         setState(() => _arAvailability = ArAvailability.platformUnsupported);
       }
+    });
+  }
+
+  /// Whether a saved straighten backup exists on disk (the Undo affordance
+  /// also works in-session via [_preStraighten]). Checked on open and after
+  /// every straighten/undo.
+  bool _diskStraightenBackup = false;
+
+  void _refreshStraightenBackup() {
+    ScanStore.hasStraightenBackup(_scan.id).then((exists) {
+      if (mounted) setState(() => _diskStraightenBackup = exists);
+    }).catchError((Object _) {
+      if (mounted) setState(() => _diskStraightenBackup = false);
     });
   }
 
@@ -76,6 +92,17 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
   late DriftReport _drift = DeDrift.analyze(_scan.mesh);
+
+  /// The pre-straightening state, kept in memory when this session ran
+  /// "Straighten walls" — Undo's first choice. The on-disk backup
+  /// (ScanStore, `mesh.raw.stm1`) covers undo after the app restarted; an
+  /// unsaved (simulated) scan has no directory and relies on this alone.
+  StraightenBackup? _preStraighten;
+
+  /// Undo is offered when the session holds the pre-straightening state or
+  /// the scan directory carries one from an earlier session.
+  bool get _canUndoStraighten =>
+      _preStraighten != null || _diskStraightenBackup;
 
   /// Reference-distance scale calibration (§6.3): the user taps two points on
   /// a span whose true length they know, enters the reference, and the scan's
@@ -434,28 +461,66 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           ),
           const SizedBox(height: Insets.m),
-          // optimize controls — Optimize cleans a triangulated mesh; a
-          // points-only scan has nothing for it to do (the native fusion
-          // already voxel-reduces), so it's disabled honestly.
+          // straighten + optimize controls — "Straighten walls" snaps the mesh
+          // onto the tracked structural planes (Room scans with ≥3 planes in a
+          // gravity-aligned frame; anything else is disabled with the honest
+          // reason). It is reversible: the pre-straightening mesh is archived
+          // (disk for saved scans, memory for this session) and the button
+          // becomes "Undo straighten". Optimize cleans a triangulated mesh; a
+          // points-only scan has nothing for either to do, so they're disabled
+          // honestly.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: Row(
+            child: Column(
               children: [
-                Expanded(
-                  child: Tooltip(
-                    message: _scan.mesh.isEmpty
-                        ? 'Needs a mesh — points are already voxel-reduced'
-                        : 'Weld, de-speckle, decimate',
-                    child: OutlinedButton.icon(
-                      onPressed:
-                          (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
-                      icon: const Icon(Icons.auto_fix_high),
-                      label: const Text('Optimize'),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message: _canUndoStraighten
+                            ? 'Restore the mesh as it was before straightening'
+                            : (_straightenReason ??
+                                'Snap walls exactly vertical and square'),
+                        child: OutlinedButton.icon(
+                          onPressed: _straightenActionEnabled
+                              ? (_canUndoStraighten
+                                  ? _undoStraighten
+                                  : _straighten)
+                              : null,
+                          icon: Icon(
+                            _canUndoStraighten
+                                ? Icons.undo
+                                : Icons.architecture,
+                          ),
+                          label: Text(
+                            _canUndoStraighten
+                                ? 'Undo straighten'
+                                : 'Straighten walls',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: Insets.s),
+                    Expanded(
+                      child: Tooltip(
+                        message: _scan.mesh.isEmpty
+                            ? 'Needs a mesh — points are already voxel-reduced'
+                            : 'Weld, de-speckle, decimate',
+                        child: OutlinedButton.icon(
+                          onPressed:
+                              (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
+                          icon: const Icon(Icons.auto_fix_high),
+                          label: const Text('Optimize'),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: Insets.s),
-                Expanded(
+                const SizedBox(height: Insets.s),
+                SizedBox(
+                  width: double.infinity,
                   child: FilledButton.icon(
                     onPressed: _busy ? null : _showExportSheet,
                     icon: const Icon(Icons.share),
@@ -507,6 +572,122 @@ class _ViewerScreenState extends State<ViewerScreen> {
     _toast(
       'Merged duplicates: ${_fmt(before)} → ${_fmt(merged.vertexCount)} vertices',
     );
+  }
+
+  /// Why "Straighten walls" is disabled, or null when the scan qualifies
+  /// (the same policy [straightenRoom] enforces — the button and the action
+  /// cannot disagree).
+  String? get _straightenReason => straightenDisabledReason(_scan);
+
+  /// The first action slot is enabled while not busy: Undo when a backup
+  /// exists (session or disk), otherwise Straighten — and Straighten only
+  /// when the scan qualifies.
+  bool get _straightenActionEnabled =>
+      !_busy && (_canUndoStraighten || _straightenReason == null);
+
+  /// "Straighten walls": snap the mesh onto its straightened structural
+  /// planes, make the result reversible (archive the pre-straightening state
+  /// BEFORE the saved scan is replaced), re-save, and report the measured
+  /// outcome in one line.
+  Future<void> _straighten() async {
+    final reason = _straightenReason;
+    if (reason != null) return; // disabled buttons don't reach here anyway
+    setState(() => _busy = true);
+    // One frame for the busy state to paint before the straightening pass
+    // (pure Dart, main isolate: a few hundred ms on a large room mesh).
+    await Future<void>.delayed(Duration.zero);
+    if (!mounted) return;
+
+    // The state Undo must restore — captured BEFORE anything is replaced.
+    final backup = StraightenBackup(
+      mesh: _scan.mesh,
+      planes: List.of(_scan.planes),
+      processMetricsJson: _scan.processMetricsJson,
+    );
+    final result = straightenRoom(_scan, RegularizeOptions());
+    final metrics = straightenMetricsOf(result);
+    if (metrics == null) {
+      setState(() => _busy = false);
+      return; // not qualified after all — nothing changed
+    }
+
+    // Archive the pre-straightening mesh in the scan directory BEFORE the
+    // re-save replaces mesh.stm1 — the reversible half of the action.
+    try {
+      await ScanStore.saveStraightenBackup(
+        _scan,
+        planes: backup.planes,
+        processMetricsJson: backup.processMetricsJson,
+      );
+    } catch (_) {
+      // Unsaved/undirectory'd scan: the in-memory backup still allows undo.
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _preStraighten = backup;
+      _scan.mesh = result.mesh;
+      _scan.planes = List.of(result.planes);
+      _scan.pointCloud = result.pointCloud;
+      _scan.processMetricsJson = result.processMetricsJson;
+      _drift = DeDrift.analyze(result.mesh);
+      _busy = false;
+    });
+    _refreshArAvailability(); // mesh changed → AR availability may flip on
+    _refreshStraightenBackup();
+    // Re-save so the stored scan is the straightened one (processing
+    // replaces the saved scan — same contract as Optimize).
+    try {
+      await ScanStore.save(_scan);
+    } catch (_) {
+      // Simulated/unsaved: in-memory only is fine.
+    }
+    _toast(
+      'Straightened ${metrics.movedVertices} points, '
+      'max shift ${(metrics.maxDisplacementMeters * 100).toStringAsFixed(1)} cm',
+    );
+  }
+
+  /// "Undo straighten": restore the archived pre-straightening mesh, planes
+  /// and processing metrics — from this session's memory, or from the scan
+  /// directory when the straighten happened in an earlier session.
+  Future<void> _undoStraighten() async {
+    var backup = _preStraighten;
+    if (backup == null) {
+      try {
+        backup = await ScanStore.loadStraightenBackup(_scan.id);
+      } catch (_) {
+        backup = null;
+      }
+    }
+    if (backup == null || backup.mesh.isEmpty) {
+      _toast('No straighten backup found');
+      return;
+    }
+    setState(() => _busy = true);
+    await Future<void>.delayed(Duration.zero);
+    if (!mounted) return;
+    final restored = backup;
+    setState(() {
+      _scan.mesh = restored.mesh;
+      if (restored.planes.isNotEmpty) {
+        _scan.planes = List.of(restored.planes);
+      }
+      _scan.pointCloud = cloudFromMesh(restored.mesh);
+      _scan.processMetricsJson = restored.processMetricsJson;
+      _drift = DeDrift.analyze(restored.mesh);
+      _preStraighten = null;
+      _busy = false;
+    });
+    _refreshArAvailability();
+    try {
+      await ScanStore.deleteStraightenBackup(_scan.id);
+      await ScanStore.save(_scan);
+    } catch (_) {
+      // Simulated/unsaved: in-memory restore is the whole story.
+    }
+    _refreshStraightenBackup();
+    _toast('Straighten undone — original mesh restored');
   }
 
   /// Place/walk the scan at real scale via AR Quick Look. Honest failure messages

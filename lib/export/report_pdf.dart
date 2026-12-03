@@ -26,9 +26,9 @@ String captureReportPdfFileName(String scanName) {
 /// Builds the shareable PDF report for one scan: A4 portrait, the 3D preview
 /// image at the top when [previewPng] is provided, then the SAME measured
 /// sections the Report tab shows (Capture, Session, Frames, Geometry, Depth,
-/// Dimensions, Geotagging, Recommendations) with "—" for never-measured
-/// values. Only facts already present in the [CaptureReport] are printed —
-/// never invented values, never a coverage percentage.
+/// Dimensions, Accuracy, Geotagging, Recommendations) with "—" for
+/// never-measured values. Only facts already present in the [CaptureReport]
+/// are printed — never invented values, never a coverage percentage.
 ///
 /// [compress] exists so tests can serialize the document uncompressed and
 /// assert on its text content; production keeps the (smaller) default.
@@ -206,7 +206,6 @@ List<pw.Widget> _reportWidgets(
     ('Technology', r.technologyLabel),
     ('Preset', r.presetCaption ?? CaptureReport.unavailable),
     ('Camera', r.camera?.summary ?? CaptureReport.unavailable),
-    ('Keyframes', CaptureReport.formatCount(r.keyframeCount)),
   ]);
 
   section('Session', [
@@ -218,15 +217,21 @@ List<pw.Widget> _reportWidgets(
     ),
   ]);
 
-  section('Frames', [
-    ('Acquired', CaptureReport.formatCount(frames?.acquired)),
-    ('Fresh depth', CaptureReport.formatCount(frames?.fresh)),
-    ('Submitted', CaptureReport.formatCount(frames?.submitted)),
-    ('Integrated', CaptureReport.formatCount(frames?.integrated)),
-    ('Dropped (queue full)', CaptureReport.formatCount(frames?.droppedQueueFull)),
-    ('Dropped (no buffer)', CaptureReport.formatCount(frames?.droppedNoBuffer)),
-    ('Failed', CaptureReport.formatCount(frames?.failedFrames)),
-  ]);
+  section(
+    'Frames',
+    [
+      ('Acquired', CaptureReport.formatCount(frames?.acquired)),
+      ('Fresh depth', CaptureReport.formatCount(frames?.fresh)),
+      ('Submitted', CaptureReport.formatCount(frames?.submitted)),
+      ('Integrated', CaptureReport.formatCount(frames?.integrated)),
+      ('Dropped (queue full)', CaptureReport.formatCount(frames?.droppedQueueFull)),
+      ('Dropped (no buffer)', CaptureReport.formatCount(frames?.droppedNoBuffer)),
+      ('Failed', CaptureReport.formatCount(frames?.failedFrames)),
+    ],
+    // Counters are an Android plugin feature — on iOS (and old files) the
+    // section is dashes, and the report says why.
+    note: frames == null ? CaptureReport.androidCountersNote : null,
+  );
 
   section('Geometry', [
     ('Points', CaptureReport.formatCount(r.pointCount)),
@@ -255,11 +260,39 @@ List<pw.Widget> _reportWidgets(
 
   section(
     'Dimensions',
-    [('Bounding box', CaptureReport.formatDimensions(r.dimensionsMeters))],
+    [
+      (
+        'Bounding box (all points)',
+        CaptureReport.formatDimensions(r.dimensionsMeters),
+      ),
+    ],
     note: r.dimensionsMeters != null && r.approximateDimensions
         ? 'approximate — measured from depth-from-motion capture'
         : null,
   );
+
+  // The SAME accuracy rows the Report tab shows, in the same order —
+  // per-plane flatness, tilt, squareness, wall-to-wall dimensions, loop
+  // closure, scale status and depth availability.
+  section('Accuracy', [
+    ('Wall flatness', r.wallFlatnessSummary ?? CaptureReport.unavailable),
+    (
+      'Floor tilt',
+      CaptureReport.formatDegrees(r.roomMeasurements?.floorTiltDeg),
+    ),
+    (
+      'Ceiling tilt',
+      CaptureReport.formatDegrees(r.roomMeasurements?.ceilingTiltDeg),
+    ),
+    ('Right angles', r.rightAngleSummary ?? CaptureReport.unavailable),
+    for (final span in r.wallSpanSummaries) ('Wall to wall', span),
+    ('Loop check', r.loopSummary),
+    ('Scale', r.scaleStatus),
+    (
+      'Depth usable (share of tracked time)',
+      CaptureReport.formatRatio01(r.depthAvailability),
+    ),
+  ]);
 
   section('Geotagging', [
     ('Position', r.geoSummary),

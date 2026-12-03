@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:vector_math/vector_math_64.dart' show Vector3;
 
+import '../mesh/regularize.dart'
+    show RoomMeasurements, WallSpan, measureRoom;
 import 'scan.dart';
 
 /// The typed, honest post-capture report behind the review screen's Report
@@ -29,6 +31,11 @@ class CaptureReport {
     this.geoAccuracyMeters,
     this.voxelFill,
     this.voxelCapReached,
+    this.roomMeasurements,
+    this.loopDriftMeters,
+    this.loopPathMeters,
+    this.calibration,
+    this.depthAvailability,
     this.recommendations = const <String>[],
   });
 
@@ -94,10 +101,65 @@ class CaptureReport {
   /// new geometry stopped being added. Null when the build didn't report it.
   final bool? voxelCapReached;
 
+  /// Room-accuracy measurements of the CURRENT mesh against the tracked
+  /// structural planes (per-plane inliers/RMS/max residual, floor & ceiling
+  /// tilt, right-angle errors, wall-to-wall spans) — via `measureRoom` when
+  /// there is geometry AND at least one plane. Null when not computable —
+  /// never invented.
+  final RoomMeasurements? roomMeasurements;
+
+  /// How far apart the walk's two ends were when the tracker closed the loop
+  /// (metres), and the distance walked before closure. Non-null ONLY when a
+  /// loop was actually closed — an open scan was never loop-checked.
+  final double? loopDriftMeters;
+  final double? loopPathMeters;
+
+  /// The provable-scale calibration record, when the user measured a known
+  /// length in the viewer. Null until then — the scale status says so.
+  final ScanCalibration? calibration;
+
+  /// Depth-available time as a share of tracked time (depthMs / trackingMs,
+  /// both > 0) — a MEASURED ratio, labelled as such, never a coverage score.
+  /// Null when either side was not reported.
+  final double? depthAvailability;
+
   /// Actionable advice derived from the measured facts — never invented
   /// scores. Exactly one of: at least one triggered recommendation, or the
-  /// single all-clear line [allClearMessage].
+  /// single honest all-clear line [noProblemsMessage] /
+  /// [noSessionStatsMessage] (see [recommendationsFor]).
   final List<String> recommendations;
+
+  /// The one line shown when no measured trigger fired AND the session
+  /// reported statistics — a calm statement about what was checked, not a
+  /// claim that everything is perfect.
+  static const String noProblemsMessage =
+      'No tracking or grid problems recorded.';
+
+  /// The one line shown when the scan carries no session statistics at all
+  /// (old files, iOS diagnostics without counters): nothing was measured, so
+  /// no all-clear may be claimed.
+  static const String noSessionStatsMessage =
+      'No session statistics recorded for this scan.';
+
+  /// The loop line for a scan whose walk never closed a circuit (or that
+  /// carries no loop record at all).
+  static const String noLoopCheckMessage =
+      'No loop check performed (scan did not return to its start).';
+
+  /// The scale line when no reference calibration was measured.
+  static const String scaleNotCheckedMessage =
+      'Scale not checked — measure a known length in the viewer to verify.';
+
+  /// Footnote for the Frames section when the diagnostics carry no pipeline
+  /// counters (iOS records session stats but not the per-frame counters).
+  static const String androidCountersNote =
+      'Some pipeline counters are only recorded on Android.';
+
+  /// True for the calm check-mark lines (never rendered as a warning).
+  static bool isCalmLine(String line) =>
+      line == allClearMessage ||
+      line == noProblemsMessage ||
+      line == noSessionStatsMessage;
 
   /// The one line shown when no measured trigger fired.
   static const String allClearMessage =
@@ -157,6 +219,20 @@ class CaptureReport {
     final base = CaptureReport.fromJson(diag ?? const {});
     final m = scan.mesh;
     final cloud = scan.pointCloud;
+    // Room-accuracy measurements run over the CURRENT mesh and planes —
+    // exactly what the straightened scan ships. Not computable (null) when
+    // there is no geometry or no plane to measure against.
+    final room = !m.isEmpty && scan.planes.isNotEmpty
+        ? measureRoom(m, scan.planes, gravityAligned: scan.gravityAligned)
+        : null;
+    final loop = scan.loop;
+    final loopClosed = loop != null && loop.closed;
+    final trackingMs = base.session?.trackingMs;
+    final depthMs = base.session?.depthMs;
+    final depthUsable =
+        trackingMs != null && trackingMs > 0 && depthMs != null && depthMs > 0
+            ? depthMs / trackingMs
+            : null;
     return CaptureReport(
       quality: scan.quality,
       simulated: scan.id.startsWith('sim-'),
@@ -176,11 +252,19 @@ class CaptureReport {
       geoAccuracyMeters: scan.geo?.horizontalAccuracy,
       voxelFill: base.voxelFill,
       voxelCapReached: base.voxelCapReached,
+      roomMeasurements: room,
+      loopDriftMeters: loopClosed ? loop.driftMeters : null,
+      loopPathMeters: loopClosed ? loop.pathMeters : null,
+      calibration: scan.calibration,
+      depthAvailability: depthUsable,
       recommendations: recommendationsFor(
         session: base.session,
         frames: base.frames,
         meshPresent: !m.isEmpty,
         voxelCapReached: base.voxelCapReached ?? false,
+        roomMeasurements: room,
+        loop: loop,
+        calibration: scan.calibration,
       ),
     );
   }
@@ -223,12 +307,17 @@ class CaptureReport {
 
   /// Pure function: advice derived strictly from measured values. Each rule
   /// fires exactly when its trigger is present in the data — no scores, no
-  /// invented percentages.
+  /// invented percentages. The new accuracy rules (loop drift, floor tilt,
+  /// off-square corner, unchecked scale) fire only from measured room
+  /// values; the all-clear fallback names what was actually checked.
   static List<String> recommendationsFor({
     required CaptureSessionStats? session,
     required CaptureFrameCounters? frames,
     required bool meshPresent,
     bool voxelCapReached = false,
+    RoomMeasurements? roomMeasurements,
+    ScanLoopInfo? loop,
+    ScanCalibration? calibration,
   }) {
     final out = <String>[];
 
@@ -280,8 +369,111 @@ class CaptureReport {
       );
     }
 
-    return out.isEmpty ? <String>[allClearMessage] : out;
+    // ── accuracy triggers, each tied to one measured value ─────────────────
+    if (loop != null && loop.closed && loop.driftMeters > 0.10) {
+      out.add(loopDriftRecommendation(loop.driftMeters));
+    }
+    final floorTilt = roomMeasurements?.floorTiltDeg;
+    if (floorTilt != null && floorTilt > 2) {
+      out.add(floorTiltRecommendation(floorTilt));
+    }
+    final angleErrors = roomMeasurements?.rightAngleErrorsDeg ?? const [];
+    if (angleErrors.isNotEmpty) {
+      var worst = 0.0;
+      for (final e in angleErrors) {
+        if (e > worst) worst = e;
+      }
+      if (worst > 5) out.add(rightAngleRecommendation(worst));
+    }
+    if (calibration == null && meshPresent) {
+      out.add(scaleNotCheckedMessage);
+    }
+
+    if (out.isNotEmpty) return out;
+    // The honest fallback: a calm all-clear only where something was actually
+    // measured — never a blanket "no issues" over an unmeasured session.
+    return <String>[
+      session == null ? noSessionStatsMessage : noProblemsMessage,
+    ];
   }
+
+  // ── accuracy wording (shared by the Report tab, the PDF and the tests) ────
+
+  /// Loop closure: the seam offset in context of the walk length.
+  static String loopDriftRecommendation(double driftMeters) =>
+      'The scan’s ends were ${(driftMeters * 100).round()} cm apart after a '
+      'full loop — walls near the start/end seam may be doubled.';
+
+  /// A floor recorded measurably off level.
+  static String floorTiltRecommendation(double tiltDeg) =>
+      'The floor plane is ${tiltDeg.toStringAsFixed(1)}° off level — check '
+      'that the scan is upright.';
+
+  /// A wall corner measurably off square.
+  static String rightAngleRecommendation(double errorDeg) =>
+      'One wall corner is ${errorDeg.toStringAsFixed(1)}° off square.';
+
+  /// "Returned to start: ends were X cm apart after Y m walked." for a closed
+  /// loop, or the honest no-check line for an open scan.
+  String get loopSummary => loopDriftMeters == null
+      ? noLoopCheckMessage
+      : 'Returned to start: ends were ${(loopDriftMeters! * 100).toStringAsFixed(0)} cm '
+          'apart after ${(loopPathMeters ?? 0).toStringAsFixed(1)} m walked.';
+
+  /// The scale status: the real measured error from the calibration record,
+  /// or the explicit "not checked" line — never an invented number.
+  String get scaleStatus {
+    final c = calibration;
+    if (c == null) return scaleNotCheckedMessage;
+    final ref = c.referenceMeters;
+    final meas = c.measuredMeters;
+    final errPct = ref > 0 && meas > 0
+        ? (meas / ref - 1) * 100
+        : (c.factor > 0 ? (1 / c.factor - 1) * 100 : 0.0);
+    final sign = errPct >= 0 ? '+' : '';
+    return 'Scale checked against your reference: '
+        'measured error $sign${errPct.toStringAsFixed(1)}% (corrected)';
+  }
+
+  /// "Walls flat within X mm RMS (N planes, M points)" — the worst per-plane
+  /// RMS residual across all measured structural planes, with the plane and
+  /// inlier counts. Null when no plane was measurable.
+  String? get wallFlatnessSummary {
+    final m = roomMeasurements;
+    if (m == null || m.planes.isEmpty) return null;
+    var worst = 0.0;
+    var points = 0;
+    for (final p in m.planes) {
+      points += p.inliers;
+      if (p.rmsResidualMeters > worst) worst = p.rmsResidualMeters;
+    }
+    return 'Walls flat within ${(worst * 1000).toStringAsFixed(1)} mm RMS '
+        '(${m.planes.length} planes, ${CaptureReport.formatCount(points)} points)';
+  }
+
+  /// "worst X° over N corner pairs", or "no near-square corner pairs found"
+  /// when no vertical pair landed within the squareness tolerance. Null when
+  /// rooms were not measured at all.
+  String? get rightAngleSummary {
+    final m = roomMeasurements;
+    if (m == null) return null;
+    final errs = m.rightAngleErrorsDeg;
+    if (errs.isEmpty) return 'no near-square corner pairs found';
+    var worst = 0.0;
+    for (final e in errs) {
+      if (e > worst) worst = e;
+    }
+    return 'worst ${worst.toStringAsFixed(1)}° over ${errs.length} '
+        '${errs.length == 1 ? 'corner pair' : 'corner pairs'}';
+  }
+
+  /// One entry per opposing wall pair: "2.00 m ± 9 mm" — the plane-to-plane
+  /// distance with the fit uncertainty of the two planes it came from.
+  List<String> get wallSpanSummaries => [
+        for (final s in roomMeasurements?.wallToWall ?? const <WallSpan>[])
+          '${s.meters.toStringAsFixed(2)} m ± '
+              '${(s.fitUncertaintyMeters * 1000).toStringAsFixed(0)} mm',
+      ];
 
   // ── formatting (shared by the Report tab and its tests) ───────────────────
 
@@ -331,6 +523,10 @@ class CaptureReport {
   /// A 0..1 ratio → whole percent ("82%"); null → "—".
   static String formatRatio01(double? ratio) =>
       ratio == null ? unavailable : '${(ratio * 100).round()}%';
+
+  /// Degrees → one decimal + "°" ("2.0°"); null → "—".
+  static String formatDegrees(double? deg) =>
+      deg == null ? unavailable : '${deg.toStringAsFixed(1)}°';
 }
 
 /// The camera configuration the native side reported applying at start.

@@ -317,11 +317,16 @@ void main() {
     final omitted = (manifest['omitted'] as List).cast<String>();
     expect(omitted.join(' '), contains('corrupt'));
     expect(entryOf(archive, 'diagnostics.json'), isNull);
-    // The report still renders from the geometry alone.
+    // The report still renders from the geometry alone — with the honest
+    // fallback line (nothing was measured), never a blanket all-clear.
     final report = json.decode(textOf(archive, 'report.json')) as Map;
     expect(
       report['recommendations'],
-      contains(CaptureReport.allClearMessage),
+      contains(CaptureReport.noSessionStatsMessage),
+    );
+    expect(
+      report['recommendations'],
+      isNot(contains(CaptureReport.allClearMessage)),
     );
   });
 

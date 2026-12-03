@@ -121,6 +121,10 @@ class CaptureChannel {
   /// made before capture starts (the native side logs the values it actually
   /// applies and echoes them as a `startInfo` event). [record] opts into the
   /// STR1 frame recording under [recordDir] for deterministic replay.
+  /// [flatWalls] opts a Room scan into the experimental flatter-walls
+  /// integration (native VOXEL_CENTER); sent ONLY when non-null so existing
+  /// callers keep an unchanged wire format, and the native side honours it
+  /// for Room alone.
   Future<void> start({
     required CaptureMode mode,
     double? voxelSizeMeters,
@@ -128,6 +132,7 @@ class CaptureChannel {
     double? maxDepthMeters,
     bool record = false,
     String? recordDir,
+    bool? flatWalls,
   }) {
     if (simulate) return Future<void>.value();
     return _method.invokeMethod('start', {
@@ -137,6 +142,7 @@ class CaptureChannel {
       if (maxDepthMeters != null) 'maxDepth': maxDepthMeters,
       'record': record,
       if (recordDir != null) 'recordDir': recordDir,
+      if (flatWalls != null) 'flatWalls': flatWalls,
     });
   }
 
@@ -512,6 +518,7 @@ class CaptureEvent {
     this.recordMs,
     this.depthIntervalMs,
     this.startInfo,
+    this.integrationMode,
     this.appliedConfig,
     this.sectorCoverage,
     this.floorCoverage,
@@ -593,6 +600,12 @@ class CaptureEvent {
   /// shown once by the HUD so the session config is never assumed.
   final Map<Object?, Object?>? startInfo;
 
+  /// The TSDF integration strategy the native side actually started with (the
+  /// `IntegrationMode` name: "RAY_BAND", or "VOXEL_CENTER" for the opt-in
+  /// experimental flatter-walls Room integration). Null when the build
+  /// doesn't send it (iOS, older Android) — the HUD then stays quiet.
+  final String? integrationMode;
+
   /// One-line summary of the applied capture config, emitted right after start.
   final String? appliedConfig;
 
@@ -623,6 +636,7 @@ class CaptureEvent {
 
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
+    final startInfo = m['startInfo'] as Map<Object?, Object?>?;
     return CaptureEvent(
       coverage: (m['coverage'] as num?)?.toDouble() ?? 0,
       frameCount: (m['frameCount'] as num?)?.toInt() ?? 0,
@@ -649,7 +663,8 @@ class CaptureEvent {
       copyMs: (m['copyMs'] as num?)?.toDouble(),
       recordMs: (m['recordMs'] as num?)?.toDouble(),
       depthIntervalMs: (m['depthIntervalMs'] as num?)?.toDouble(),
-      startInfo: m['startInfo'] as Map<Object?, Object?>?,
+      startInfo: startInfo,
+      integrationMode: startInfo?['integrationMode'] as String?,
       appliedConfig: m['appliedConfig'] as String?,
       sectorCoverage: (m['sectorCoverage'] as List<Object?>?)
           ?.map((v) => (v as num).toDouble())

@@ -408,6 +408,12 @@ class _CaptureScreenState extends State<CaptureScreen>
   String? _statusState;
   String? _appliedConfig;
 
+  /// The TSDF integration strategy the native side actually started with
+  /// (from the echoed `startInfo`): "VOXEL_CENTER" means the opt-in
+  /// experimental flatter-walls integration is live and the Details panel
+  /// says so. Null when the build doesn't report it.
+  String? _integrationMode;
+
   /// Spatial coverage for the compass: eight relative wall-sector scores in
   /// the world frame, floor/ceiling scores, and where the camera points.
   List<double> _sectors = const [];
@@ -449,6 +455,11 @@ class _CaptureScreenState extends State<CaptureScreen>
   CapturePhase _phase = CapturePhase.preparing;
   CaptureMode _mode = CaptureMode.room;
   bool _record = false;
+
+  /// Opt-in experimental flatter-walls integration, decided on the setup
+  /// sheet (Room + Android only) and carried into the native `start` call.
+  /// The inline chooser (no preset) never sets it — default OFF there.
+  bool _flatWalls = false;
   ProcessStage? _processStage;
   ProcessMetrics? _processMetrics;
   ScanGeo? _scanGeo;
@@ -553,6 +564,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       // opened. Same start path, just without the second question.
       _mode = preset.mode;
       _record = preset.record;
+      _flatWalls = preset.flatWalls;
       await _startCapture();
     } else {
       _dispatch(CaptureAction.choose);
@@ -567,6 +579,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     _status = null;
     _statusState = null;
     _appliedConfig = null;
+    _integrationMode = null;
     _counters = null;
     _loopDrift = null;
     _processStage = null;
@@ -616,6 +629,9 @@ class _CaptureScreenState extends State<CaptureScreen>
         mode: _mode,
         record: _record && recordDir != null,
         recordDir: recordDir,
+        // Decided on the setup sheet (Room + Android only); false for every
+        // other path — the native side honours it for Room alone.
+        flatWalls: _flatWalls,
       );
     } catch (e) {
       if (!mounted) return;
@@ -684,6 +700,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (e.status != null) _status = e.status;
       if (e.state != null) _statusState = e.state;
       if (e.appliedConfig != null) _appliedConfig = e.appliedConfig;
+      if (e.integrationMode != null) _integrationMode = e.integrationMode;
       if (e.sectorCoverage != null) _sectors = e.sectorCoverage!;
       if (e.floorCoverage != null) _floorCoverage = e.floorCoverage!;
       if (e.ceilingCoverage != null) _ceilingCoverage = e.ceilingCoverage!;
@@ -1482,6 +1499,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                         mode: _mode,
                         record: _record,
                         appliedConfig: _appliedConfig,
+                        integrationMode: _integrationMode,
                         rawStatus: _status,
                         counters: _counters,
                         loopDrift: _loopDrift,
@@ -1897,6 +1915,7 @@ class _DetailsPanel extends StatelessWidget {
     required this.mode,
     required this.record,
     this.appliedConfig,
+    this.integrationMode,
     this.rawStatus,
     this.counters,
     this.loopDrift,
@@ -1907,6 +1926,12 @@ class _DetailsPanel extends StatelessWidget {
 
   /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
   final String? appliedConfig;
+
+  /// The TSDF integration strategy the native side actually started with
+  /// (from the echoed `startInfo`). "VOXEL_CENTER" is the opt-in experimental
+  /// flatter-walls integration and gets its own honest line; the default
+  /// (RAY_BAND, or a build that sends nothing) stays quiet.
+  final String? integrationMode;
 
   /// The raw native status string, verbatim.
   final String? rawStatus;
@@ -1934,6 +1959,12 @@ class _DetailsPanel extends StatelessWidget {
           children: [
             _detailLine('Mode', captureModeLabel(mode)),
             if (record) _detailLine('Frames', 'recording for diagnostics'),
+            if (integrationMode == 'VOXEL_CENTER')
+              _detailLine(
+                'Integration',
+                'flatter walls (experimental)',
+                color: _hudBlue,
+              ),
             if (appliedConfig != null)
               _detailLine('Config', appliedConfig!, color: _hudBlue),
             if (rawStatus != null)

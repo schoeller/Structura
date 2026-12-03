@@ -18,6 +18,9 @@ void main() {
     CaptureQuality quality = CaptureQuality.lidar,
     ScanPreset? preset,
     String? diagnosticsJson,
+    bool gravityAligned = false,
+    ScanLoopInfo? loop,
+    ScanCalibration? calibration,
   }) =>
       Scan(
         id: 'report-test-1',
@@ -25,6 +28,9 @@ void main() {
         quality: quality,
         name: 'Review test scan',
         preset: preset,
+        gravityAligned: gravityAligned,
+        loop: loop,
+        calibration: calibration,
         mesh: MeshData(
           positions: Float32List.fromList(const [
             0, 0, 0, //
@@ -266,6 +272,73 @@ void main() {
       captureReportPdfFileName('///'),
       'structura-report-scan.pdf',
     );
+  });
+
+  test(
+      'the Accuracy section prints the measured room values and drops '
+      'Keyframes', () async {
+    final scan = makeScan(
+      diagnosticsJson: '''
+{
+  "sessionStats": {"durationMs": 65000, "trackingMs": 10000, "depthMs": 2000},
+  "counters": {"acquired": 100, "integrated": 90}
+}
+''',
+      gravityAligned: true,
+      loop: const ScanLoopInfo(
+        closed: true,
+        driftMeters: 0.11,
+        pathMeters: 21.3,
+      ),
+      calibration: ScanCalibration(
+        referenceMeters: 0.9,
+        measuredMeters: 0.92,
+        factor: 0.9 / 0.92,
+        createdAt: DateTime(2026, 1, 1),
+      ),
+    );
+    final words = pdfWords(await buildUncompressed(scan));
+
+    // The section exists (same title the Report tab shows)…
+    expect(words, contains('Accuracy'));
+    // …wall flatness from the plane measurements…
+    expect(words, contains('flatness'));
+    expect(words, contains('RMS'));
+    // …loop closure in context of the walk…
+    expect(words, contains('Returned'));
+    expect(words, contains('11'));
+    expect(words, contains('21.3'));
+    // …the real calibration error (0.92 m measured against 0.90 m)…
+    expect(words, contains('+2.2%'));
+    // …and the measured depth share (2000 ms of 10000 ms).
+    expect(words, contains('20%'));
+
+    // Keyframes are gone from the PDF for good.
+    expect(words, isNot(contains('Keyframes')));
+  });
+
+  test(
+      'the Accuracy section degrades honestly when nothing was measured, '
+      'and frames without counters carry the Android footnote', () async {
+    final scan = makeScan(diagnosticsJson: '{}');
+    final words = pdfWords(await buildUncompressed(scan));
+
+    expect(
+      words.contains('Accuracy'),
+      isTrue,
+      reason: 'the section exists even when the values are dashes',
+    );
+    expect(words, contains('Loop'));
+    expect(words, contains('checked'));
+    expect(
+      words.contains('performed'),
+      isTrue,
+      reason: 'open scans say the loop was never checked',
+    );
+    expect(words, contains('Scale'));
+    expect(words, contains('verify.'));
+    // Android footnote: the diagnostics carry no counters.
+    expect(words, contains('Android.'));
   });
 }
 

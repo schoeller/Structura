@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -73,6 +74,9 @@ void main() {
     ScanGeo? geo,
     String id = 'scan-1',
     ScanPreset? preset,
+    ScanLoopInfo? loop,
+    ScanCalibration? calibration,
+    bool gravityAligned = false,
   }) =>
       Scan(
         id: id,
@@ -82,6 +86,9 @@ void main() {
         planes: planes,
         geo: geo,
         preset: preset,
+        loop: loop,
+        calibration: calibration,
+        gravityAligned: gravityAligned,
         diagnosticsJson:
             diagnostics == null ? null : jsonEncode(diagnostics),
       );
@@ -169,8 +176,9 @@ void main() {
     });
 
     test('every triggered recommendation fires', () {
-      // triggers: 2 tracking losses, depth 20% of tracked, 15 dropped, 5 failed
-      expect(report.recommendations, hasLength(4));
+      // triggers: 2 tracking losses, depth 20% of tracked, 15 dropped, 5
+      // failed — plus the scale hint (the scan carries no calibration).
+      expect(report.recommendations, hasLength(5));
       expect(
         report.recommendations.any(
           (r) => r.contains('Tracking was lost 2 times'),
@@ -192,6 +200,11 @@ void main() {
           (r) => r.contains('5 frames failed to integrate'),
         ),
         isTrue,
+      );
+      expect(
+        report.recommendations,
+        contains(CaptureReport.scaleNotCheckedMessage),
+        reason: 'no calibration was measured — the scale-check hint fires',
       );
       expect(
         report.recommendations.contains(CaptureReport.allClearMessage),
@@ -218,7 +231,15 @@ void main() {
       expect(report.planeCount, 0);
       expect(report.approximateDimensions, isTrue);
       expect(report.geoSummary, 'No geotag');
-      expect(report.recommendations, [CaptureReport.allClearMessage]);
+      // The one real finding is the unchecked scale; no all-clear is claimed
+      // over a session whose statistics were never recorded.
+      expect(report.recommendations, [
+        CaptureReport.scaleNotCheckedMessage,
+      ]);
+      expect(
+        report.recommendations.contains(CaptureReport.allClearMessage),
+        isFalse,
+      );
     });
 
     test('corrupt diagnostics JSON degrades to a geometry-only report', () {
@@ -226,7 +247,9 @@ void main() {
       final report = CaptureReport.fromScan(scan);
       expect(report.frames, isNull);
       expect(report.triangleCount, 12);
-      expect(report.recommendations, [CaptureReport.allClearMessage]);
+      expect(report.recommendations, [
+        CaptureReport.scaleNotCheckedMessage,
+      ]);
     });
 
     test('wrong-typed fields become null instead of throwing', () {
@@ -269,10 +292,20 @@ void main() {
   });
 
   group('recommendations fire exactly when their trigger is measured', () {
+    // Every scan built here has a mesh and no calibration, so the honest
+    // scale hint fires alongside (or instead of) any tested trigger; only a
+    // scan with NOTHING to report falls back to a calm line — and even then
+    // the fallback names what was actually checked, never a blanket
+    // all-clear.
+    const scaleHint = CaptureReport.scaleNotCheckedMessage;
+    const calm = CaptureReport.noProblemsMessage;
+    const noStats = CaptureReport.noSessionStatsMessage;
+
     CaptureReport reportWith({
       Map<String, dynamic>? sessionStats,
       Map<String, dynamic>? counters,
       bool emptyMesh = false,
+      bool calibrated = false,
     }) {
       final diag = <String, dynamic>{
         if (sessionStats != null) 'sessionStats': sessionStats,
@@ -287,6 +320,14 @@ void main() {
                   indices: Uint32List(0),
                 )
               : null,
+          calibration: calibrated
+              ? ScanCalibration(
+                  referenceMeters: 1,
+                  measuredMeters: 1,
+                  factor: 1,
+                  createdAt: DateTime(2026, 1, 1),
+                )
+              : null,
         ),
       );
     }
@@ -295,20 +336,20 @@ void main() {
       expect(
         reportWith(
           sessionStats: {'trackingLostTransitions': 3},
-        ).recommendations.single,
+        ).recommendations.first,
         contains('Tracking was lost 3 times'),
       );
       expect(
         reportWith(
           sessionStats: {'trackingLostTransitions': 0},
         ).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
       expect(
         reportWith(
           sessionStats: {'durationMs': 1000},
         ).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
     });
 
@@ -316,7 +357,7 @@ void main() {
       expect(
         reportWith(
           sessionStats: {'trackingMs': 10000, 'depthMs': 2000},
-        ).recommendations.single,
+        ).recommendations.first,
         contains('Depth was available for only 20%'),
       );
       // Depth for most of the tracked time — no complaint.
@@ -324,12 +365,12 @@ void main() {
         reportWith(
           sessionStats: {'trackingMs': 10000, 'depthMs': 8000},
         ).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
       // Tracked time unknown — the ratio is not measured, so no claim.
       expect(
         reportWith(sessionStats: {'depthMs': 2000}).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
     });
 
@@ -337,7 +378,7 @@ void main() {
       expect(
         reportWith(
           counters: {'droppedQueueFull': 2, 'droppedNoBuffer': 3},
-        ).recommendations.single,
+        ).recommendations.first,
         contains('The device dropped 5 frames'),
       );
       expect(
@@ -347,30 +388,31 @@ void main() {
             'droppedNoBuffer': 0,
           },
         ).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
     });
 
     test('failed frames', () {
       expect(
-        reportWith(counters: {'failedFrames': 1}).recommendations.single,
+        reportWith(counters: {'failedFrames': 1}).recommendations.first,
         contains('1 frame failed to integrate'),
       );
       expect(
         reportWith(counters: {'failedFrames': 0}).recommendations,
-        [CaptureReport.allClearMessage],
+        [scaleHint],
       );
     });
 
     test('empty mesh (no surface produced)', () {
-      expect(
-        reportWith(emptyMesh: true).recommendations.single,
-        contains('produced no surface'),
-      );
+      final report = reportWith(emptyMesh: true);
+      // No mesh → no scale hint (there is nothing to measure a length on);
+      // the one finding is the missing surface.
+      expect(report.recommendations, [contains('produced no surface')]);
     });
 
-    test('clean session yields exactly the all-clear line', () {
+    test('a fully clean, calibrated session yields the calm line', () {
       final report = reportWith(
+        calibrated: true,
         sessionStats: {'durationMs': 30000, 'depthMs': 9000},
         counters: {
           'acquired': 500,
@@ -379,7 +421,29 @@ void main() {
           'integrated': 400,
         },
       );
-      expect(report.recommendations, [CaptureReport.allClearMessage]);
+      expect(report.recommendations, [calm]);
+      expect(
+        report.recommendations.contains(CaptureReport.allClearMessage),
+        isFalse,
+        reason: 'the blanket all-clear is retired',
+      );
+    });
+
+    test('a clean session with nothing else recorded says so', () {
+      // Session statistics present → the calm line names what was checked.
+      expect(
+        reportWith(
+          calibrated: true,
+          sessionStats: {'durationMs': 30000},
+        ).recommendations,
+        [calm],
+      );
+      // No session statistics at all → the report says nothing was recorded
+      // instead of implying a check happened.
+      expect(
+        reportWith(calibrated: true, counters: {'acquired': 10}).recommendations,
+        [noStats],
+      );
     });
   });
 
@@ -581,6 +645,367 @@ void main() {
           'settings': {'voxelCap': 5},
         }).voxelFill,
         1.0,
+      );
+    });
+  });
+
+  group('room accuracy measurements', () {
+    const deg = math.pi / 180.0;
+
+    ScanPlaneInfo plane(
+      String type,
+      List<double> c,
+      List<double> n,
+    ) =>
+        ScanPlaneInfo(
+          type: type,
+          cx: c[0],
+          cy: c[1],
+          cz: c[2],
+          nx: n[0],
+          ny: n[1],
+          nz: n[2],
+          extentX: 4,
+          extentZ: 4,
+          polygonVertices: 4,
+        );
+
+    /// A tilted floor (3°) plus four walls: A/B opposing (2.00 m apart),
+    /// A⊥C and B⊥C square, C/D 96° apart (6° off square).
+    List<ScanPlaneInfo> roomPlanes() {
+      final s3 = math.sin(3 * deg), c3 = math.cos(3 * deg);
+      final s96 = math.sin(96 * deg), c96 = math.cos(96 * deg);
+      return [
+        plane('HORIZONTAL_UPWARD', [0, 0, 0], [s3, c3, 0]),
+        plane('VERTICAL', [-1, 1, 0], [1, 0, 0]), // A
+        plane('VERTICAL', [1, 1, 0], [-1, 0, 0]), // B — opposes A
+        plane('VERTICAL', [0, 1, -1], [0, 0, 1]), // C — ⊥ A and B
+        plane('VERTICAL', [0, 1, 1], [s96, 0, c96]), // D — 96° off C
+      ];
+    }
+
+    test('null when there are no planes or no mesh — never invented', () {
+      expect(CaptureReport.fromScan(makeScan()).roomMeasurements, isNull);
+      expect(
+        CaptureReport.fromScan(
+          makeScan(
+            planes: [plane('VERTICAL', [0, 1, 0], [0, 0, 1])],
+            mesh: MeshData(positions: Float32List(0), indices: Uint32List(0)),
+          ),
+        ).roomMeasurements,
+        isNull,
+      );
+    });
+
+    test('floor tilt, squareness and wall-to-wall spans are measured', () {
+      final r = CaptureReport.fromScan(
+        makeScan(planes: roomPlanes(), gravityAligned: true),
+      );
+      final m = r.roomMeasurements!;
+      expect(m.floorTiltDeg!, closeTo(3, 0.01));
+      expect(m.ceilingTiltDeg, isNull);
+      expect(m.rightAngleErrorsDeg, hasLength(3));
+      expect(m.rightAngleErrorsDeg.last, closeTo(6, 0.01));
+      expect(m.wallToWall, hasLength(2));
+      expect(m.wallToWall.first.meters, closeTo(2.0, 1e-9));
+      expect(m.planes, hasLength(5));
+      // Per-plane rows: every non-degenerate plane reports its type.
+      expect(m.planes.first.type, 'HORIZONTAL_UPWARD');
+      expect(m.planes[1].type, 'VERTICAL');
+    });
+
+    test('tilt needs gravity alignment — otherwise null, never a guess', () {
+      final r = CaptureReport.fromScan(
+        makeScan(planes: roomPlanes(), gravityAligned: false),
+      );
+      expect(r.roomMeasurements!.floorTiltDeg, isNull);
+      expect(r.roomMeasurements!.ceilingTiltDeg, isNull);
+    });
+
+    test('wall flatness summary aggregates worst RMS over planes/points', () {
+      // A floor the unit cube actually lies on: 4 vertices at y=0.
+      final r = CaptureReport.fromScan(
+        makeScan(
+          planes: [plane('HORIZONTAL_UPWARD', [0.5, 0, 0.5], [0, 1, 0])],
+        ),
+      );
+      expect(
+        r.wallFlatnessSummary,
+        'Walls flat within 0.0 mm RMS (1 planes, 4 points)',
+      );
+    });
+
+    test('right-angle summary counts pairs and names the worst', () {
+      final r = CaptureReport.fromScan(
+        makeScan(planes: roomPlanes(), gravityAligned: true),
+      );
+      expect(r.rightAngleSummary, contains('worst 6.0° over 3 corner pairs'));
+
+      final none = CaptureReport.fromScan(
+        makeScan(
+          planes: [plane('VERTICAL', [0, 1, 0], [0, 0, 1])],
+        ),
+      );
+      expect(none.rightAngleSummary, 'no near-square corner pairs found');
+    });
+
+    test('wall-to-wall summaries show metres with fit uncertainty', () {
+      final r = CaptureReport.fromScan(
+        makeScan(planes: roomPlanes(), gravityAligned: true),
+      );
+      expect(r.wallSpanSummaries.first, '2.00 m ± 0 mm');
+    });
+
+    test('loop summary: closed reports the seam; open says not checked', () {
+      final closed = CaptureReport.fromScan(
+        makeScan(
+          loop: const ScanLoopInfo(
+            closed: true,
+            driftMeters: 0.123,
+            pathMeters: 24.56,
+          ),
+        ),
+      );
+      expect(closed.loopDriftMeters, closeTo(0.123, 1e-9));
+      expect(closed.loopPathMeters, closeTo(24.56, 1e-9));
+      expect(
+        closed.loopSummary,
+        'Returned to start: ends were 12 cm apart after 24.6 m walked.',
+      );
+
+      final open = CaptureReport.fromScan(
+        makeScan(
+          loop: const ScanLoopInfo(closed: false, driftMeters: 0, pathMeters: 5),
+        ),
+      );
+      expect(open.loopDriftMeters, isNull);
+      expect(open.loopSummary, CaptureReport.noLoopCheckMessage);
+
+      expect(
+        CaptureReport.fromScan(makeScan()).loopSummary,
+        CaptureReport.noLoopCheckMessage,
+      );
+    });
+
+    test('scale status shows the real measured error when calibrated', () {
+      final checked = CaptureReport.fromScan(
+        makeScan(
+          calibration: ScanCalibration(
+            referenceMeters: 0.9,
+            measuredMeters: 0.92,
+            factor: 0.9 / 0.92,
+            createdAt: DateTime(2026, 1, 1),
+          ),
+        ),
+      );
+      expect(
+        checked.scaleStatus,
+        'Scale checked against your reference: '
+        'measured error +2.2% (corrected)',
+      );
+      // Measured shorter than reality: the error keeps its sign.
+      final short = CaptureReport.fromScan(
+        makeScan(
+          calibration: ScanCalibration(
+            referenceMeters: 0.9,
+            measuredMeters: 0.88,
+            factor: 0.9 / 0.88,
+            createdAt: DateTime(2026, 1, 1),
+          ),
+        ),
+      );
+      expect(short.scaleStatus, contains('measured error -2.2%'));
+    });
+
+    test('depth usable is the measured depth/tracked ratio', () {
+      final r = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: {
+            'sessionStats': {'trackingMs': 10000, 'depthMs': 2500},
+          },
+        ),
+      );
+      expect(r.depthAvailability, closeTo(0.25, 1e-9));
+      expect(CaptureReport.formatRatio01(r.depthAvailability), '25%');
+
+      // Either side missing or zero → not measured.
+      expect(
+        CaptureReport.fromScan(
+          makeScan(
+            diagnostics: {
+              'sessionStats': {'trackingMs': 10000},
+            },
+          ),
+        ).depthAvailability,
+        isNull,
+      );
+      expect(
+        CaptureReport.fromScan(
+          makeScan(
+            diagnostics: {
+              'sessionStats': {'trackingMs': 0, 'depthMs': 100},
+            },
+          ),
+        ).depthAvailability,
+        isNull,
+      );
+    });
+  });
+
+  group('accuracy recommendations fire exactly on their measured trigger', () {
+    const deg = math.pi / 180.0;
+
+    ScanPlaneInfo plane(String type, List<double> c, List<double> n) =>
+        ScanPlaneInfo(
+          type: type,
+          cx: c[0],
+          cy: c[1],
+          cz: c[2],
+          nx: n[0],
+          ny: n[1],
+          nz: n[2],
+          extentX: 4,
+          extentZ: 4,
+          polygonVertices: 4,
+        );
+
+    test('loop drift > 0.10 m warns about the start/end seam', () {
+      final drifted = CaptureReport.fromScan(
+        makeScan(
+          loop: const ScanLoopInfo(
+            closed: true,
+            driftMeters: 0.123,
+            pathMeters: 24,
+          ),
+        ),
+      );
+      expect(
+        drifted.recommendations,
+        contains(
+          'The scan’s ends were 12 cm apart after a full loop — walls near '
+          'the start/end seam may be doubled.',
+        ),
+      );
+
+      final tight = CaptureReport.fromScan(
+        makeScan(
+          loop: const ScanLoopInfo(
+            closed: true,
+            driftMeters: 0.08,
+            pathMeters: 24,
+          ),
+        ),
+      );
+      expect(
+        tight.recommendations.any((r) => r.contains('full loop')),
+        isFalse,
+      );
+
+      // An open scan was never loop-checked: no drift claim either way.
+      final open = CaptureReport.fromScan(
+        makeScan(
+          loop: const ScanLoopInfo(
+            closed: false,
+            driftMeters: 0.5,
+            pathMeters: 24,
+          ),
+        ),
+      );
+      expect(
+        open.recommendations.any((r) => r.contains('full loop')),
+        isFalse,
+      );
+    });
+
+    test('floor tilt > 2° asks to check the scan is upright', () {
+      final s3 = math.sin(3 * deg), c3 = math.cos(3 * deg);
+      final tilted = CaptureReport.fromScan(
+        makeScan(
+          gravityAligned: true,
+          planes: [plane('HORIZONTAL_UPWARD', [0, 0, 0], [s3, c3, 0])],
+        ),
+      );
+      expect(
+        tilted.recommendations,
+        contains(
+          'The floor plane is 3.0° off level — check that the scan is upright.',
+        ),
+      );
+
+      final s1 = math.sin(1 * deg), c1 = math.cos(1 * deg);
+      final level = CaptureReport.fromScan(
+        makeScan(
+          gravityAligned: true,
+          planes: [plane('HORIZONTAL_UPWARD', [0, 0, 0], [s1, c1, 0])],
+        ),
+      );
+      expect(
+        level.recommendations.any((r) => r.contains('off level')),
+        isFalse,
+      );
+    });
+
+    test('a corner > 5° off square is called out', () {
+      final s96 = math.sin(96 * deg), c96 = math.cos(96 * deg);
+      final offSquare = CaptureReport.fromScan(
+        makeScan(
+          planes: [
+            plane('VERTICAL', [0, 1, -1], [0, 0, 1]),
+            plane('VERTICAL', [0, 1, 1], [s96, 0, c96]),
+          ],
+        ),
+      );
+      expect(
+        offSquare.recommendations,
+        contains('One wall corner is 6.0° off square.'),
+      );
+
+      final square = CaptureReport.fromScan(
+        makeScan(
+          planes: [
+            plane('VERTICAL', [0, 1, -1], [0, 0, 1]),
+            plane('VERTICAL', [0, 1, 1], [-1, 0, 0]),
+          ],
+        ),
+      );
+      expect(
+        square.recommendations.any((r) => r.contains('off square')),
+        isFalse,
+      );
+    });
+
+    test('no calibration → the scale hint; calibrated → no hint', () {
+      final unchecked = CaptureReport.fromScan(makeScan());
+      expect(
+        unchecked.recommendations,
+        contains(CaptureReport.scaleNotCheckedMessage),
+      );
+
+      final checked = CaptureReport.fromScan(
+        makeScan(
+          calibration: ScanCalibration(
+            referenceMeters: 1,
+            measuredMeters: 1,
+            factor: 1,
+            createdAt: DateTime(2026, 1, 1),
+          ),
+        ),
+      );
+      expect(
+        checked.recommendations.contains(CaptureReport.scaleNotCheckedMessage),
+        isFalse,
+      );
+
+      // No mesh → nothing to measure a length on, no hint.
+      final noMesh = CaptureReport.fromScan(
+        makeScan(
+          mesh: MeshData(positions: Float32List(0), indices: Uint32List(0)),
+        ),
+      );
+      expect(
+        noMesh.recommendations
+            .contains(CaptureReport.scaleNotCheckedMessage),
+        isFalse,
       );
     });
   });

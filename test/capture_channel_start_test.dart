@@ -64,4 +64,25 @@ void main() {
     expect(args.containsKey('minDepth'), isFalse);
     expect(args.containsKey('maxDepth'), isFalse);
   });
+
+  test('flatWalls travels only when the caller passes it', () async {
+    // Default: the key is ABSENT — existing callers keep the exact wire.
+    await CaptureChannel.instance.start(mode: CaptureMode.room);
+    var args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args.containsKey('flatWalls'), isFalse);
+
+    calls.clear();
+    await CaptureChannel.instance.start(mode: CaptureMode.room, flatWalls: true);
+    args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args['flatWalls'], isTrue);
+
+    calls.clear();
+    await CaptureChannel.instance.start(
+      mode: CaptureMode.room,
+      flatWalls: false,
+    );
+    args = calls.single.arguments! as Map<Object?, Object?>;
+    // An explicit false still travels (the native side treats it like off).
+    expect(args['flatWalls'], isFalse);
+  });
 }

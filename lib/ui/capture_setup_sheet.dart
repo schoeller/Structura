@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 
@@ -80,6 +82,17 @@ const String captureOutdoorCaveat =
 const String captureOutdoorGeotagHint =
     'Tip: turn on geotagging to record where an outdoor scan was taken.';
 
+/// The opt-in experimental flatter-walls switch, shown ONLY while Room is
+/// selected on Android: title and honest caveat. ON asks the native scan
+/// engine to integrate with the slower VOXEL_CENTER TSDF strategy instead of
+/// the default RAY_BAND — straighter walls at a higher per-frame cost, so it
+/// may drop frames on slower phones. Default OFF; default captures are
+/// byte-identical to before.
+const String captureFlatWallsTitle = 'Flatter walls (experimental)';
+const String captureFlatWallsSubtitle =
+    'Uses a slower scan-engine method that gives straighter walls. May drop '
+    'frames on slower phones.';
+
 /// The honest capability line from the SAME source as the home screen's device
 /// card: what `querySupport()` measured, never a dressed-up claim.
 String captureCapabilityLabel(CaptureQuality quality) => switch (quality) {
@@ -129,6 +142,7 @@ class CaptureSetupSheet extends StatefulWidget {
 class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   CaptureMode _mode = CaptureMode.room;
   bool _record = false;
+  bool _flatWalls = false;
   bool _detailsOpen = false;
   bool _geotag = false;
 
@@ -196,6 +210,12 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
     return 'Capability unknown';
   }
 
+  /// The flatter-walls switch is an Android scan-engine strategy — the
+  /// control exists only there (never web, never iOS where the engine is a
+  /// different native implementation).
+  bool get _flatWallsAvailable =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -258,7 +278,13 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                         ChoiceChip(
                           label: Text(captureModeLabel(mode)),
                           selected: _mode == mode,
-                          onSelected: (_) => setState(() => _mode = mode),
+                          onSelected: (_) => setState(() {
+                            _mode = mode;
+                            // The flatter-walls switch is Room-only: leaving
+                            // Room resets it, so a stale opt-in can never ride
+                            // into an Object/Outdoor scan.
+                            if (mode != CaptureMode.room) _flatWalls = false;
+                          }),
                           avatar: Icon(
                             switch (mode) {
                               CaptureMode.room => Icons.meeting_room_outlined,
@@ -443,12 +469,34 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                     style: TextStyle(color: cs.onSurfaceVariant),
                   ),
                 ),
+
+                // e2. Opt-in experimental flatter-walls integration — ONLY
+                // while Room is selected on Android: it switches the native
+                // scan engine to the slower VOXEL_CENTER strategy, which is
+                // meaningless (and unavailable) for other modes/platforms.
+                // Default OFF; leaving Room resets it (see the chips above).
+                if (_mode == CaptureMode.room && _flatWallsAvailable)
+                  SwitchListTile(
+                    value: _flatWalls,
+                    onChanged: (v) => setState(() => _flatWalls = v),
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.straighten_outlined),
+                    title: const Text(captureFlatWallsTitle),
+                    subtitle: Text(
+                      captureFlatWallsSubtitle,
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                  ),
                 const SizedBox(height: Insets.m),
 
                 // f. Start — pops the preset; close/dismiss pops null.
                 FilledButton.icon(
                   onPressed: () => Navigator.of(context).pop(
-                    CapturePreset(mode: _mode, record: _record),
+                    CapturePreset(
+                      mode: _mode,
+                      record: _record,
+                      flatWalls: _flatWalls,
+                    ),
                   ),
                   icon: const Icon(Icons.view_in_ar_outlined),
                   label: const Text('Start Scan'),
