@@ -183,16 +183,12 @@ Done gate: on a device, a room scan shows the verdict line updating within
 2 s of the geometry appearing.
 
 ### Phase 3 — V3 live overlay drawing + drift handling (required, Android only)
-### Phase 3 — V3 live overlay + drift handling (required)
 Files named by the session when it starts. Native: the Android capture view
-renderer and capture plugin. Shared: the existing event channel. iOS: see
-step 7.
-1. Snapshot path: REUSE the existing decimated point snapshot that already
-   feeds the native inset view. Cap each update at a bounded number of points
-   (a named constant of a few tens of thousands). No GL-thread allocation
-   beyond pool reuse; drop an update when busy, never queue it.
-2. Dart VectorizeWorker isolate: warm-started incremental fitting from the
-   previous objects; publishes an immutable PrimitiveSnapshot of a few kB.
+renderer. Shared: the Phase 2 live stream and worker. iOS: deferred (step 7).
+1. Input: the provisional objects published by the Phase 2 worker. No second
+   snapshot path and no second worker.
+2. Object geometry for drawing: each provisional object's outline in the scan
+   frame, bounded to the extent actually captured.
 3. Native overlay in the capture view: translucent per-class colours, opacity
    following confidence, drawn above the camera image. The 1-2 s trailing
    appearance is intended.
