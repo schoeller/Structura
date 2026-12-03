@@ -25,6 +25,12 @@ as PARAMETRIC primitives (planes, cylinders, plane-intersection profiles) with
 per-object fit residual, rendered live in the scan scene as translucent
 overlays and exported through the existing IFC 4x3 / DXF exporters.
 
+Every fitted object is a VECTOR: a parametric primitive plus its outline, in the
+scan's coordinate frame. A sheet-pile wall is recognized and exported as a
+sheet-pile object, a column as a column, and so on. A plane that cannot be
+classed is still exported as an "unclassified plane"; nothing detected is
+dropped for lack of a class.
+
 ## Accepted behaviors (decided by owner, do not revisit)
 - Overlay lag of ~1-2 s is accepted and intended; not a defect.
 - Live re-fitting (objects changing while more data arrives) is expected
@@ -53,7 +59,8 @@ overlays and exported through the existing IFC 4x3 / DXF exporters.
 - Fresh session per phase. One phase per session. Update DECISIONS.md (beside
   ROADMAP.md; create if absent) and append one section to
   docs/ARCHITECTURE.md per phase. Never modify ROADMAP.md ownership sections.
-- All work is for both platforms unless a phase explicitly states otherwise.
+- All work is for both platforms unless the owner has explicitly deferred a
+  part (the live overlay on iOS is deferred).
 
 ## Object model (define in Phase 1, all later phases build on it)
 PrimitiveObject {
@@ -94,23 +101,34 @@ untouched.
    - Near-horizontal and below the scan's mid-height → ground.
    - Near-vertical → wall.
    - Near-vertical, tall and narrow, with a periodic ripple across its width
-     → sheet-pile candidate at reduced confidence. (Unvalidated: real sheet
-     piles are corrugated; if the ripple test is unreliable, report it.)
+     → sheet-pile candidate at reduced confidence. Its vector form is the
+     plane plus the ripple parameters (period, amplitude) when the ripple is
+     measurable, otherwise the plane alone with class sheet-pile candidate.
+     (Unvalidated: real sheet piles are corrugated; if the ripple test is
+     unreliable, report it.)
+   - Every other plane → "unclassified plane", still a vector object.
    - Road is NOT assigned by geometry. Roads lie at ground level, so height
      cannot separate them from ground. Road is a user tag in the review until
      Phase 4.
 3. Flag `vectorizePlanes` (default OFF) in ScanProcessor after the existing
    operations.
-4. Fit on the mesh as it is after the existing processing steps, and record
-   `fittedMesh`. If the user later runs "Straighten walls", state in the report
-   that the objects were fitted before straightening (or re-fit on demand —
-   pick one and log it in DECISIONS.md).
+4. Fitting objects IS straightening (owner's decision). One set of fitted
+   planes drives both:
+   - fit the objects on the mesh as it is after the existing processing steps;
+   - "Straighten walls" snaps the mesh to THOSE fitted planes (today it snaps
+     to the phone's detected planes; with `vectorizePlanes` ON it uses the
+     fitted objects instead — generalise lib/mesh/regularize.dart to accept
+     them, and keep its current behaviour byte-identical when the flag is OFF);
+   - because the mesh is snapped to the same planes the objects were fitted
+     to, the objects and the straightened mesh agree by construction. The
+     report states the residual as scanned ("as scanned") and after snapping
+     ("after straightening").
 5. Persistence: write a versioned `primitives.json` beside the scan (schema
    version field; unknown or newer versions load as "no objects", never throw).
    Include it in the review bundle. Old scans without the file load unchanged.
 6. Report Accuracy section: one row per object (class, provisional or final,
-   inliers and extent covered, RMS mm). Exports: DXF through the existing
-   outline path; IFC — ground → IfcSlab, wall → IfcWall, sheet pile → IfcPile
+   inliers and extent covered, RMS mm). Exports: DXF — one closed outline
+   per object; IFC — ground → IfcSlab, wall → IfcWall, sheet pile → IfcPile
    with the sheet-pile type (check the exact entity and type names against the
    IFC 4x3 schema before using them; IFC 4x3 also has road and trench entities
    for later phases). Flag OFF → exports and all other output byte-identical.
@@ -172,10 +190,9 @@ step 7.
    converges to the post-capture objects within a named tolerance.
 6. Tests: synthetic scenes with an injected tracking loss and an injected seam
    offset → re-fit occurs, no crash, staleness reported honestly.
-7. iOS: the capture view on iOS needs an equivalent overlay. Implement it in
-   this phase, or — only if the owner agrees — record in DECISIONS.md that the
-   live overlay is Android-only for now. Post-capture fitting and export work
-   on iOS regardless.
+7. iOS: the live overlay is Android-only for now (owner's decision). Record
+   this in DECISIONS.md as a deferred item. Post-capture fitting, the vector
+   objects and export work on iOS regardless.
 Non-goals: no pose-graph or SLAM, no mid-session re-warping, no image
 re-localization.
 Done gate: on a device, a scan of a wall-floor corner shows the overlay within
@@ -208,7 +225,8 @@ finalizing any threshold that affects shipped output)
 - D2: road vs ground without ML — user tag at review time (default);
   automatic classification deferred to Phase 4.
 - D3: which live drift variant shipped in Phase 3 (4b).
-- D4: fit before or after "Straighten walls" (Phase 1, step 4).
+- D4 (decided by owner): fitting objects and straightening share one set of
+  fitted planes (Phase 1, step 4).
 
 ## Changes from v1
 - Drift is now defined as detect + disclose during the scan, and a re-fit at
@@ -217,8 +235,11 @@ finalizing any threshold that affects shipped output)
 - Anchor binding and "relocalization event" removed from Phase 3: ARCore has
   no such callback, and objects fitted from the live grid already live in the
   session's coordinate frame.
-- iOS: v1 excluded iOS overlay work; the standing rule is both platforms, so
-  Phase 3 now requires an iOS overlay or an explicit owner decision.
+- iOS overlay: deferred by the owner's decision; post-capture work is for both
+  platforms.
+- Fitting and "Straighten walls" are one operation sharing the same fitted
+  planes (owner's decision).
+- Every detected plane is exported as a vector object, classed or not.
 - Plane seeding now starts from the planes every scan already records, on both
   platforms; the histogram is the fallback.
 - The distance band is tied to the voxel size instead of a fixed 2 cm.
