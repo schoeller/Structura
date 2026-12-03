@@ -32,6 +32,26 @@ const Color _hudRed = Color(0xFFFF5D5D);
 /// Opaque-dark panel colour for cards floating over the camera feed.
 const Color _hudPanel = Color(0xF00A0C10);
 
+/// Voxel-grid headroom warnings, shown on the HUD (above the controls) while
+/// the native grid fills up. One message at a time — the full-cap message
+/// wins when both conditions hold. Fixed strings, so the line never flickers
+/// between wordings while a condition persists.
+const String _voxelAlmostFullWarning =
+    'Scan almost full — distant or new areas may be missed. '
+    'Finish soon or scan a smaller area.';
+const String _voxelFullWarning =
+    'Scan is full — new geometry is no longer being added. Finish the scan.';
+
+/// The warning line for the current grid state: [_voxelFullWarning] once the
+/// cap was hit, [_voxelAlmostFullWarning] from 80% fill, null below the
+/// threshold (and always null when the build reports no fill at all).
+String? voxelGridWarning({double? voxelFill, required bool voxelCapReached}) {
+  if (voxelCapReached) return _voxelFullWarning;
+  final fill = voxelFill;
+  if (fill == null || fill < 0.8) return null;
+  return _voxelAlmostFullWarning;
+}
+
 /// The capture session state machine. Every UI transition goes through
 /// [capturePhaseTransition] — the single legal-transition table — and every
 /// control's enabled/visible state derives from the phase:
@@ -395,6 +415,13 @@ class _CaptureScreenState extends State<CaptureScreen>
   double _ceilingCoverage = 0;
   double _cameraYawDeg = 0;
 
+  /// Native voxel-grid headroom, from the latest event: fill (0..1) and
+  /// whether the hard cap was hit. Null/false when the build doesn't report
+  /// them (iOS, older Android) — the HUD then simply never warns. Drives the
+  /// one-line grid warning via [voxelGridWarning].
+  double? _voxelFill;
+  bool _voxelCapReached = false;
+
   /// The directory this session's opt-in frame recording is written to
   /// (`<docs>/recordings/<ts>/`, chosen in [_startCapture]) — needed at
   /// cancel/discard time so a recording no saved scan links to can be
@@ -550,6 +577,8 @@ class _CaptureScreenState extends State<CaptureScreen>
     _floorCoverage = 0;
     _ceilingCoverage = 0;
     _cameraYawDeg = 0;
+    _voxelFill = null;
+    _voxelCapReached = false;
     _guidanceStabilizer.reset();
     _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
@@ -597,6 +626,12 @@ class _CaptureScreenState extends State<CaptureScreen>
       return;
     }
     // (Geotag fix is already in _scanGeo — see above, before start.)
+    // A retry starts a fresh generation on the SAME screen: the previous
+    // subscription (if any) must be cancelled BEFORE re-subscribing, or it
+    // lingers as an orphaned listener on the underlying broadcast stream —
+    // events would flow into a dead state, and a 0→1 re-activation (and its
+    // native `listen`) would never fire again for this session.
+    await _sub?.cancel();
     _sub = _channel.events().listen(_onEvent);
     if (!mounted) return;
     setState(() {
@@ -653,6 +688,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (e.floorCoverage != null) _floorCoverage = e.floorCoverage!;
       if (e.ceilingCoverage != null) _ceilingCoverage = e.ceilingCoverage!;
       if (e.cameraYawDeg != null) _cameraYawDeg = e.cameraYawDeg!;
+      // Voxel-grid headroom: kept only when reported (keys are absent on
+      // iOS / older builds) so the last known state stays honest otherwise.
+      if (e.voxelFill != null) _voxelFill = e.voxelFill!;
+      if (e.voxelCapReached != null) _voxelCapReached = e.voxelCapReached!;
       if (e.loopClosed) _loopDrift = e.driftMeters;
       // live acquisition counters — drops and failures are visible, not hidden
       if (e.acquired != null) {
@@ -789,10 +828,15 @@ class _CaptureScreenState extends State<CaptureScreen>
       //    A continued scan must REPLACE its previous checkpoint's library
       //    entry, not sit next to it: re-attach the first checkpoint's id
       //    (ScanStore.save derives the scan directory from it) before
-      //    processing copies the scan.
+      //    processing copies the scan. The capture preset rides along — the
+      //    same `_mode` that was sent to native `start` — so per-preset
+      //    processing (ScanProcessor) and the report reflect the real choice.
       final previous = _checkpointScan;
-      final rawScan =
-          previous == null ? raw.scan : _withId(raw.scan, previous.id);
+      final rawScan = _withPreset(
+        raw.scan,
+        _mode.asScanPreset,
+        id: previous?.id,
+      );
       // 2. Process it — raw depth fusion is dense and noisy; ScanProcessor
       //    welds, de-speckles, decimates, and rebuilds normals on a background
       //    isolate before review sees it. Automatic de-drift merging stays
@@ -869,6 +913,9 @@ class _CaptureScreenState extends State<CaptureScreen>
         'decimated': m.decimated,
         'componentsBefore': m.componentsBefore,
         'componentsAfter': m.componentsAfter,
+        // The preset the processing was tuned for — the metrics are only
+        // interpretable next to the parameters that produced them.
+        if (scan.preset != null) 'preset': scan.preset!.name,
       });
     }
     if (!_channel.simulate) {
@@ -1036,15 +1083,19 @@ class _CaptureScreenState extends State<CaptureScreen>
     _startElapsedTicker();
   }
 
-  /// A copy of [s] carrying [id] — everything else identical. `Scan.id` is
-  /// final, and this is the one place that needs to vary it: a continued
-  /// scan's next checkpoint must overwrite the previous checkpoint's library
-  /// entry ([ScanStore.save] derives the scan directory from the id), so the
-  /// first checkpoint's id is re-attached before processing copies the scan.
-  static Scan _withId(Scan s, String id) => Scan(
-        id: id,
+  /// A copy of [s] carrying [preset] — everything else identical, except the
+  /// id when [id] is given. `Scan.id` and `Scan.preset` are final, and this
+  /// is the place that needs to vary them: a continued scan's next checkpoint
+  /// must overwrite the previous checkpoint's library entry ([ScanStore.save]
+  /// derives the scan directory from the id), so the first checkpoint's id is
+  /// re-attached before processing copies the scan — and the preset chosen
+  /// for the capture (the same `_mode` sent to native `start`) rides along so
+  /// processing, the report and exports know how the scan was made.
+  static Scan _withPreset(Scan s, ScanPreset preset, {String? id}) => Scan(
+        id: id ?? s.id,
         createdAt: s.createdAt,
         quality: s.quality,
+        preset: preset,
         mesh: s.mesh,
         pointCloud: s.pointCloud,
         name: s.name,
@@ -1481,6 +1532,8 @@ class _CaptureScreenState extends State<CaptureScreen>
                     floorCoverage: _floorCoverage,
                     ceilingCoverage: _ceilingCoverage,
                     cameraYawDeg: _cameraYawDeg,
+                    voxelFill: _voxelFill,
+                    voxelCapReached: _voxelCapReached,
                     stableCoverageGuidance: _stableGuidance,
                     processStage: _processStage,
                     errorDetail: _errorDetail,
@@ -1522,6 +1575,8 @@ class _BottomHud extends StatelessWidget {
     this.floorCoverage = 0,
     this.ceilingCoverage = 0,
     this.cameraYawDeg = 0,
+    this.voxelFill,
+    this.voxelCapReached = false,
     this.stableCoverageGuidance,
     this.processStage,
     this.errorDetail,
@@ -1549,6 +1604,13 @@ class _BottomHud extends StatelessWidget {
   final double ceilingCoverage;
   final double cameraYawDeg;
 
+  /// Native voxel-grid fill (0..1) and hard-cap state (see
+  /// [CaptureEvent.voxelFill]). While a grid warning is active it REPLACES
+  /// the coverage guidance line — one message at a time — because "finish
+  /// soon" outranks "keep covering sectors".
+  final double? voxelFill;
+  final bool voxelCapReached;
+
   /// The hysteresis-stabilized coverage guidance (see [GuidanceStabilizer]),
   /// computed by the screen's state per event — NOT re-derived here per
   /// build, or the raw per-event flip would read as flicker.
@@ -1574,9 +1636,16 @@ class _BottomHud extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final guidance = phase == CapturePhase.recording
-        ? stableCoverageGuidance ?? captureGuidance(kind)
-        : captureGuidance(kind);
+    // One guidance line, priority-ordered: an active voxel-grid warning
+    // replaces the coverage guidance (one message at a time) — the grid
+    // filling up is the most urgent thing the user can act on.
+    final guidance = voxelGridWarning(
+          voxelFill: voxelFill,
+          voxelCapReached: voxelCapReached,
+        ) ??
+        (phase == CapturePhase.recording
+            ? stableCoverageGuidance ?? captureGuidance(kind)
+            : captureGuidance(kind));
     final sessionActive =
         phase == CapturePhase.recording || phase == CapturePhase.paused;
     return Column(

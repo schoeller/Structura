@@ -53,11 +53,16 @@ class ScanProcessor {
       return scan;
     }
 
-    // Parameters scale with how trustworthy the sensor was. LiDAR is clean, so we
-    // weld tight and keep small features; depth-from-motion is noisy, so we weld
-    // looser and cull more aggressively. This is the "knows what to process" part
-    // — the decision the raw hand-off never made.
-    final params = _ProcessParams.forQuality(scan.quality);
+    // Parameters scale with how trustworthy the sensor was, and — for the
+    // noisier depth-from-motion path — with the capture preset: a small
+    // Object scan must not lose its fine detail to Room-tuned culling, and
+    // an Outdoor scan's coarser, noisier surface wants a looser weld. This
+    // is the "knows what to process" part — the decision the raw hand-off
+    // never made.
+    final params = _ProcessParams.forQuality(
+      scan.quality,
+      preset: scan.preset,
+    );
 
     onStage?.call(ProcessStage.preparing);
     final request = _ProcessRequest(
@@ -87,6 +92,7 @@ class ScanProcessor {
       id: scan.id,
       createdAt: scan.createdAt,
       quality: scan.quality,
+      preset: scan.preset,
       name: scan.name,
       gravityAligned: scan.gravityAligned,
       pointCloud: cloudFromMesh(resultMesh),
@@ -139,7 +145,8 @@ extension ProcessStageLabel on ProcessStage {
       };
 }
 
-/// Cleanup parameters chosen from the capture quality.
+/// Cleanup parameters chosen from the capture quality AND, for the tunable
+/// depth-from-motion path, the capture preset.
 class _ProcessParams {
   const _ProcessParams({
     required this.weldEpsilon,
@@ -156,19 +163,49 @@ class _ProcessParams {
   /// Decimate down to (at most) this many triangles for a phone-friendly result.
   final int triangleBudget;
 
-  factory _ProcessParams.forQuality(CaptureQuality q) => switch (q) {
+  /// Depth-from-motion values per preset. Room (and unknown/absent presets)
+  /// keeps the historical defaults; Object relaxes every threshold so a small
+  /// subject keeps its fine parts (nothing welds away, no speckle culling of
+  /// real detail, and the budget is high enough that small objects are never
+  /// decimated at all); Outdoor welds and culls harder because distant
+  /// depth-from-motion surfaces are noisier and sparser.
+  static const _depthFromMotionRoom = _ProcessParams(
+    weldEpsilon: 0.004,
+    minIslandTriangles: 80,
+    triangleBudget: 120000,
+  );
+  static const _depthFromMotionObject = _ProcessParams(
+    weldEpsilon: 0.001,
+    minIslandTriangles: 20,
+    triangleBudget: 400000,
+  );
+  static const _depthFromMotionOutdoor = _ProcessParams(
+    weldEpsilon: 0.006,
+    minIslandTriangles: 200,
+    triangleBudget: 200000,
+  );
+
+  /// [preset] only tunes the depth-from-motion path: LiDAR and unknown
+  /// qualities keep their fixed parameters regardless of preset.
+  ///
+  /// The "never process a non-empty mesh to empty" safety net is structural,
+  /// not numeric: [MeshOptimizer.removeSmallIslands] caps its cutoff at 10%
+  /// of the largest component, so the largest island always survives any of
+  /// these thresholds — only the tuning below changes.
+  factory _ProcessParams.forQuality(CaptureQuality q, {ScanPreset? preset}) =>
+      switch (q) {
         // LiDAR: trustworthy geometry — weld tight, keep detail, cull light.
         CaptureQuality.lidar => const _ProcessParams(
             weldEpsilon: 0.0015,
             minIslandTriangles: 30,
             triangleBudget: 200000,
           ),
-        // Depth-from-motion: noisy — weld looser, cull harder, smaller budget.
-        CaptureQuality.depthFromMotion => const _ProcessParams(
-            weldEpsilon: 0.004,
-            minIslandTriangles: 80,
-            triangleBudget: 120000,
-          ),
+        // Depth-from-motion: noisy — the preset decides how hard to clean.
+        CaptureQuality.depthFromMotion => switch (preset) {
+            ScanPreset.object => _depthFromMotionObject,
+            ScanPreset.outdoor => _depthFromMotionOutdoor,
+            ScanPreset.room || null => _depthFromMotionRoom,
+          },
         CaptureQuality.unknown => const _ProcessParams(
             weldEpsilon: 0.003,
             minIslandTriangles: 60,

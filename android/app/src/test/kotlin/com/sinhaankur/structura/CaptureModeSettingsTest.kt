@@ -33,27 +33,38 @@ class CaptureModeSettingsTest {
         assertEquals(0.15f, s.minIncidenceCos)
         assertEquals(DepthEdgePolicy.KEEP, s.edgePolicy)
         assertEquals(0.5f, s.edgeWeight)
+        assertEquals(0.02f, s.edgeThresholdRelative)
+        assertEquals(0.006f, s.edgeThresholdMinMeters)
+        assertEquals(0.5f, s.missingConfidenceWeight)
+        assertEquals(true, s.rejectStalePoseDepthPairs)
         assertEquals(IntegrationMode.RAY_BAND, s.integrationMode)
     }
 
-    // ── object: byte-identical to the legacy inline mapping ──────────────────
+    // ── object: legacy depth range, full pixel density (review E) ────────────
 
     @Test
-    fun objectMappingIsByteIdenticalToTheLegacyPreset() {
+    fun objectMappingKeepsTheLegacyDepthRangeAndUsesEveryDepthPixel() {
         val s = CaptureSettings.forMode("object")
         assertEquals("object", s.modeLabel)
         assertEquals(0.005f, s.voxelSizeMeters)
         assertEquals(0.15f, s.minDepthMeters)
         assertEquals(2.5f, s.maxDepthMeters)
-        // Same contract as room: only voxel/depth differ from the defaults.
+        // Same contract as room: only voxel/depth/step differ from the
+        // defaults. The step was measured (synthetic fixture + self-test
+        // scene, review E): step 2 leaves ≈49% of the mesh boundary open at
+        // Object scale; step 1 closes it for ≈3× integration cost.
+        assertEquals(1, s.depthStepPixels)
         assertEquals(25f, s.maxWeight)
         assertEquals(1_500_000, s.hardVoxelCap)
-        assertEquals(2, s.depthStepPixels)
         assertEquals(128, s.minConfidence)
         assertEquals(true, s.incidenceEnabled)
         assertEquals(0.15f, s.minIncidenceCos)
         assertEquals(DepthEdgePolicy.KEEP, s.edgePolicy)
         assertEquals(0.5f, s.edgeWeight)
+        assertEquals(0.02f, s.edgeThresholdRelative)
+        assertEquals(0.006f, s.edgeThresholdMinMeters)
+        assertEquals(0.5f, s.missingConfidenceWeight)
+        assertEquals(true, s.rejectStalePoseDepthPairs)
         assertEquals(IntegrationMode.RAY_BAND, s.integrationMode)
     }
 
@@ -77,6 +88,12 @@ class CaptureModeSettingsTest {
             "outdoor voxels must be coarser than room",
             outdoor.voxelSizeMeters > room.voxelSizeMeters,
         )
+        // Everything else stays at the shared defaults — exactly how room and
+        // object differ from each other (outdoor keeps the room step of 2).
+        assertEquals(2, outdoor.depthStepPixels)
+        assertEquals(128, outdoor.minConfidence)
+        assertEquals(DepthEdgePolicy.KEEP, outdoor.edgePolicy)
+        assertEquals(IntegrationMode.RAY_BAND, outdoor.integrationMode)
     }
 
     // ── unknown modes are rejected, never silently room-scanned ──────────────

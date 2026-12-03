@@ -112,6 +112,10 @@ class SyntheticScan {
       createdAt: DateTime.now(),
       quality: CaptureQuality.lidar, // labelled honestly by the caller as simulated
       name: 'Simulated room',
+      // The synthetic capture IS a room (walls + floor + ceiling at real
+      // metric scale), so its preset is Room — post-processing then treats
+      // the simulation exactly like a real Room capture.
+      preset: ScanPreset.room,
       gravityAligned: true,
       mesh: MeshData(
         positions: Float32List.fromList(positions),

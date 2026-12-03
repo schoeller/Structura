@@ -165,6 +165,8 @@ class ScanFusion(
             maxIntegrateMs = 0f
             lastExtractMs = 0f
             lastPackMs = 0f
+            lastVoxelFill = 0.0
+            lastVoxelCapReached = false
         }
     }
 
@@ -400,6 +402,19 @@ class ScanFusion(
     @Volatile var lastCameraYawDeg: Double = 0.0
         private set
 
+    /**
+     * Hard-voxel-cap visibility, published by the worker in
+     * [maybeEmitProgress]: [lastVoxelFill] is voxels / hardVoxelCap in 0..1
+     * (capped at 1.0) and [lastVoxelCapReached] mirrors the grid's
+     * cap-refusal state. Purely diagnostic — the grid's behaviour at the cap
+     * is unchanged. The plugin's progress event surfaces both so a full grid
+     * is VISIBLE instead of silently refusing new voxels.
+     */
+    @Volatile var lastVoxelFill: Double = 0.0
+        private set
+    @Volatile var lastVoxelCapReached: Boolean = false
+        private set
+
     /** World-space forward of the most recently integrated packet's camera,
      *  captured in [process] right after integration (the packet's buffers are
      *  released before [maybeEmitProgress] runs, so the pose must be copied
@@ -418,8 +433,13 @@ class ScanFusion(
         // live for a human steering the scan.
         if (++framesSinceProgress < 36) return
         framesSinceProgress = 0
-        val l = listener ?: return
         val n = grid.voxels.size
+        // Voxel-cap fill level: published from the worker even when no
+        // progress listener is attached (the plugin reads these volatiles on
+        // the main thread whenever it does emit).
+        lastVoxelFill = voxelFillRatio(n, grid.settings.hardVoxelCap)
+        lastVoxelCapReached = grid.capReached
+        val l = listener ?: return
         // Spatial coverage is computed HERE on the worker (the grid is
         // thread-confined) from a cheap band sample — never Surface-Nets — and
         // published through the volatile fields the plugin's progress event
@@ -528,6 +548,8 @@ class ScanFusion(
             maxIntegrateMs = 0f
             lastExtractMs = 0f
             lastPackMs = 0f
+            lastVoxelFill = 0.0
+            lastVoxelCapReached = false
         }
     }
 
@@ -552,5 +574,14 @@ class ScanFusion(
         /** Depth (2 B/px) + confidence (1 B/px) + YUV (≈1.5 B/px at 1080p) for a
          *  few frames in flight. The GL thread DROPS when this is exhausted. */
         const val DEFAULT_POOL_BUFFERS = 12
+
+        /**
+         * Voxel-cap fill ratio for the progress event: voxels / hardVoxelCap
+         * clamped into 0..1. A non-positive cap maps to 0 (nothing can fill).
+         * JVM-tested — [maybeEmitProgress] cannot run without android.os.
+         */
+        internal fun voxelFillRatio(voxelCount: Int, hardVoxelCap: Int): Double =
+            if (hardVoxelCap <= 0) 0.0
+            else (voxelCount.toDouble() / hardVoxelCap).coerceIn(0.0, 1.0)
     }
 }

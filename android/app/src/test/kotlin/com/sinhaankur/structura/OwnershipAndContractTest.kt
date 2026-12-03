@@ -185,6 +185,11 @@ class OwnershipAndContractTest {
             // 0.2 discriminates the old behaviour: the shipped 0.5 FLOOR would
             // make even a single edge observation weigh 0.5.
             edgeWeight = 0.2f,
+            // This packet carries NO confidence image, so the missing-
+            // confidence discount (precision review A) would multiply every
+            // observation by 0.5. The property under test here is EDGE
+            // weighting only — restore full trust to isolate it.
+            missingConfidenceWeight = 1f,
         )
         // a depth-edge pixel (valid centre, missing neighbours) must weigh 0.5
         val grid = TsdfGrid(s)

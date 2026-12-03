@@ -14,11 +14,17 @@ void main() {
   /// A small scan with a KNOWN diagnostics payload: unit-cube mesh (8 points,
   /// 4 triangles, 1.00 × 1.00 × 1.00 m), one plane, a geotag (±3 m), full
   /// session stats, frame counters and depth stats.
-  Scan makeScan({CaptureQuality quality = CaptureQuality.lidar}) => Scan(
+  Scan makeScan({
+    CaptureQuality quality = CaptureQuality.lidar,
+    ScanPreset? preset,
+    String? diagnosticsJson,
+  }) =>
+      Scan(
         id: 'report-test-1',
         createdAt: DateTime(2026, 1, 1, 12, 30),
         quality: quality,
         name: 'Review test scan',
+        preset: preset,
         mesh: MeshData(
           positions: Float32List.fromList(const [
             0, 0, 0, //
@@ -60,7 +66,8 @@ void main() {
           worldYawOffsetDegrees: 90,
           capturedAt: DateTime(2026, 1, 1, 12, 30),
         ),
-        diagnosticsJson: '''
+        diagnosticsJson: diagnosticsJson ??
+            '''
 {
   "sessionStats": {"durationMs": 65000, "trackingMs": 10000,
     "trackingLostTransitions": 0, "depthMs": 2000, "freshDepthFrames": 123},
@@ -216,6 +223,34 @@ void main() {
     expect(words, contains('approximate'));
     // The em dash itself can never reach the file: it is replaced with "-".
     expect(latin1.decode(bytes), isNot(contains('\u2014')));
+  });
+
+  test('the preset line ("Captured as …") and voxel fill print when measured',
+      () async {
+    final scan = makeScan(
+      preset: ScanPreset.object,
+      diagnosticsJson: '{"voxels": 720000, '
+          '"settings": {"mode": "object", "voxelCap": 900000}, '
+          '"voxelCapReached": false}',
+    );
+    final words = pdfWords(await buildUncompressed(scan));
+
+    // The preset line — the SAME "Captured as Object" value the Report tab
+    // shows (both print report.presetCaption).
+    for (final w in ['Preset', 'Captured', 'as', 'Object']) {
+      expect(words, contains(w), reason: 'missing preset word "$w"');
+    }
+    // The measured voxel-grid fill row, same value as the tab.
+    expect(words, contains('Voxel'));
+    expect(words, contains('80%'));
+  });
+
+  test('a scan without a preset prints "-" there, never an invented label',
+      () async {
+    final words = pdfWords(await buildUncompressed(makeScan()));
+    expect(words, contains('Preset'));
+    expect(words, isNot(contains('Captured')));
+    expect(words, isNot(contains('Room')));
   });
 
   test('captureReportPdfFileName sanitizes the scan name', () {
