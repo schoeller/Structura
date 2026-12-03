@@ -116,6 +116,47 @@ void main() {
       );
       expect(objects, isEmpty);
     });
+
+    test('a room ABOVE world zero still classes its floor as ground', () {
+      // Regression: the live mesh is positions-only (no indices), and the
+      // ground test's mid-height once came from a bounds() that returned
+      // zero vectors for such meshes — so every floor at or above world
+      // Y = 0 failed the "below mid-height" check and the verdict kept
+      // saying the floor was missing.
+      final parts = <Float32List>[
+        surface(12, (u, v) => Vector3(u * 2 - 1, 1, v * 2 - 1)), // floor y=1
+        surface(12, (u, v) => Vector3(2, u + 1, v * 2 - 1)), // wall x=2
+        surface(12, (u, v) => Vector3(u * 2 - 1, 3, v * 2 - 1)), // ceiling y=3
+      ];
+      final total = parts.fold<int>(0, (n, p) => n + p.length);
+      final positions = Float32List(total);
+      var o = 0;
+      for (final part in parts) {
+        positions.setAll(o, part);
+        o += part.length;
+      }
+      final objects = fitLivePlanes(
+        LiveFitInput(
+          seq: 1,
+          positions: positions,
+          planes: [
+            seed(Vector3(0, 1, 0), Vector3(0, 1, 0)), // floor
+            seed(Vector3(1, 0, 0), Vector3(2, 1, 0)), // wall
+            seed(Vector3(0, 1, 0), Vector3(0, 3, 0)), // ceiling
+          ],
+        ),
+        voxelSizeMeters: 0.03,
+      );
+      expect(objects, hasLength(3));
+      final floor = objects.firstWhere(
+        (o) => o.normal.y.abs() > 0.9 && o.frame.centroid.y < 2,
+      );
+      expect(
+        floor.cls,
+        VectorClass.ground,
+        reason: 'floor y=1 is below the room mid-height y=2',
+      );
+    });
   });
 
   group('warm start', () {
@@ -144,8 +185,11 @@ void main() {
     test('a live plane beyond the offset tolerance of every previous object '
         'joins as a NEW seed (a second parallel floor is a second plane)',
         () {
+      // Full room (ceiling included) so BOTH floors sit below the fit's
+      // mid-height and class ground: with the bounds fix the mid-height is
+      // the real midpoint of the point cloud, not a degenerate 0.
       final positions = Float32List.fromList([
-        ...roomPoints(withCeiling: false),
+        ...roomPoints(),
         ...surface(12, (u, v) => Vector3(u * 2 - 1, -2, v * 2 - 1)), // y=-2
       ]);
       final objects = fitLivePlanes(

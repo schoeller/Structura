@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 
 import 'package:structura/model/capture_report.dart';
 import 'package:structura/model/scan.dart';
@@ -611,7 +612,8 @@ void main() {
   });
 
   testWidgets(
-      'PDF export: tapping the action builds a PDF and hands a .pdf file '
+      'PDF export: tapping the action asks about GPS location first (the '
+      'bundle sheet\'s opt-in), then builds a PDF and hands a .pdf file '
       'to the save channel, then reports the Saved snackbar', (tester) async {
     final calls = <MethodCall>[];
     const channel = MethodChannel('structura/review_bundle');
@@ -631,6 +633,22 @@ void main() {
     await pumpHost(tester, theme: lightTheme, scan: makeScan());
 
     await tester.tap(find.byTooltip('Export PDF report'));
+    // The busy spinner is up while the ask sheet shows — it animates
+    // forever, so settle with fixed pumps, never pumpAndSettle.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400)); // sheet fully up
+    // The location ask comes first, before anything is built or handed to
+    // the native saver — and the switch is the bundle sheet's: present,
+    // off by default (this scan HAS a geotag, so it is enabled).
+    expect(find.text('Export PDF report'), findsOneWidget); // sheet title
+    expect(find.text('Include GPS location'), findsOneWidget);
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isFalse,
+    );
+    expect(calls, isEmpty); // nothing exported yet
+
+    await tester.tap(find.text('Build PDF'));
     await tester.runAsync(() async {
       var waited = 0;
       while (calls.isEmpty && waited < 120) {
@@ -656,21 +674,123 @@ void main() {
   });
 
   testWidgets(
+      'PDF export: the location switch toggles on with a geotag '
+      '(off by default)', (tester) async {
+    mockBundleChannel();
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.pump(); // ask sheet pushes (spinner animates above it)
+    await tester.pump(const Duration(milliseconds: 400)); // sheet fully up
+
+    // With a geotag: enabled, off by default, and it toggles.
+    final withGeo = find.byType(SwitchListTile);
+    expect(tester.widget<SwitchListTile>(withGeo).onChanged, isNotNull);
+    expect(tester.widget<SwitchListTile>(withGeo).value, isFalse);
+    await tester.tap(withGeo);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.widget<SwitchListTile>(withGeo).value, isTrue);
+
+    // Confirming with the switch ON builds and saves the PDF as usual.
+    await tester.tap(find.text('Build PDF'));
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (find.textContaining('Saved').evaluate().isEmpty && waited < 120) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Saved'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PDF export: the location switch is off and disabled without a '
+      'geotag, and the export still goes through', (tester) async {
+    mockBundleChannel();
+    final bare = makeScan();
+    bare.geo = null;
+    await pumpHost(tester, theme: lightTheme, scan: bare);
+
+    await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.pump(); // ask sheet pushes
+    await tester.pump(const Duration(milliseconds: 400)); // sheet fully up
+
+    // The honest "No location recorded" — never a control that promises
+    // something the scan does not have.
+    final disabled = tester.widget<SwitchListTile>(find.byType(SwitchListTile));
+    expect(disabled.value, isFalse);
+    expect(disabled.onChanged, isNull);
+    expect(find.text('No location recorded'), findsOneWidget);
+
+    // The export still goes through without the location.
+    await tester.tap(find.text('Build PDF'));
+    await tester.runAsync(() async {
+      var waited = 0;
+      while (find.textContaining('Saved').evaluate().isEmpty && waited < 120) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Saved'), findsOneWidget);
+  });
+
+  testWidgets(
+      'PDF export: dismissing the location ask exports nothing and leaves '
+      'the screen usable', (tester) async {
+    var exportCalls = 0;
+    const channel = MethodChannel('structura/review_bundle');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'exportReviewBundle') exportCalls++;
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    await pumpHost(tester, theme: lightTheme, scan: makeScan());
+    await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.pump(); // ask sheet pushes (spinner above it)
+    await tester.pump(const Duration(milliseconds: 400)); // sheet fully up
+    expect(find.text('Include GPS location'), findsOneWidget);
+
+    // Close affordance on the ask sheet: pop null, nothing built.
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pump(); // sheet pop begins; the busy flag clears with it
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(find.textContaining('Saved'), findsNothing);
+    expect(exportCalls, 0);
+    expect(find.byTooltip('Export PDF report'), findsOneWidget);
+  });
+
+  testWidgets(
       'PDF export: a build failure reports "Could not export PDF" and '
       'does not navigate', (tester) async {
     final host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
 
     // Swap in a failing builder — no native code involved in the failure.
+    // The stub must accept the location opt-in the screen now passes.
     final state = tester.state(find.byType(ReviewScreen));
     (state as dynamic).pdfBuilder =
         (CaptureReport report, {
           Uint8List? previewPng,
           String? scanName,
           DateTime? createdAt,
+          bool includeLocation = false,
         }) =>
             throw StateError('boom');
 
     await tester.tap(find.byTooltip('Export PDF report'));
+    await tester.pump(); // ask sheet pushes
+    await tester.pump(const Duration(milliseconds: 400)); // sheet fully up
+    await tester.tap(find.text('Build PDF'));
     await tester.runAsync(() async {
       var waited = 0;
       while (find.textContaining('Could not export PDF').evaluate().isEmpty &&
@@ -686,6 +806,123 @@ void main() {
     expect(find.byType(ReviewScreen), findsOneWidget);
     expect(host.result, isNull);
     expect(find.byTooltip('Export PDF report'), findsOneWidget);
+  });
+
+  testWidgets(
+      'a double tap on the outcome buttons pops exactly one route — '
+      'Done, Scan Again and Continue scanning are one-shot', (tester) async {
+    // Scan Again, tapped twice in the same frame: the review pops with its
+    // result ONCE — the base route underneath must survive.
+    var host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+    await tester.tap(find.text('Scan Again'));
+    await tester.tap(find.text('Scan Again'));
+    await tester.pumpAndSettle();
+    expect(host.result, ReviewResult.scanAgain);
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+
+    // Done, tapped twice.
+    host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(host.result, ReviewResult.done);
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+
+    // Continue scanning, tapped twice (a live-checkpoint review).
+    host = await pumpHost(
+      tester,
+      theme: lightTheme,
+      scan: makeScan(),
+      canContinue: true,
+    );
+    await tester.tap(find.text('Continue scanning'));
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pumpAndSettle();
+    expect(host.result, ReviewResult.continueScanning);
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Discard of a SAVED scan whose delete fails shows the error and does '
+      'NOT pop discarded (no deletion promised)', (tester) async {
+    final scan = makeScan();
+    await tester.runAsync(() async {
+      await ScanStore.save(scan);
+      expect(await ScanStore.list(), hasLength(1));
+    });
+    final scanDir = Directory(p.join(tmp.path, scan.id));
+
+    final host = await pumpHost(tester, theme: lightTheme, scan: scan);
+
+    // Make the saved scan's directory undeletable for real: without write
+    // permission on the directory, removing its children fails with a
+    // genuine FileSystemException (Linux). Restored in a finally so the
+    // suite's teardown can still clean up.
+    await tester.runAsync(() => Process.run('chmod', <String>['500', scanDir.path]));
+    var restored = false;
+    Future<void> restore() async {
+      if (restored) return;
+      restored = true;
+      await tester.runAsync(
+        () => Process.run('chmod', <String>['755', scanDir.path]),
+      );
+    }
+
+    await tester.tap(find.byTooltip('Discard scan'));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard this scan?'), findsOneWidget);
+
+    try {
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Discard'));
+        var waited = 0;
+        while (find.textContaining('Could not delete').evaluate().isEmpty &&
+            waited < 120) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      // The failure is surfaced, the review STAYS UP, nothing was popped —
+      // `discarded` would have promised a deletion that never happened.
+      expect(find.textContaining('Could not delete'), findsOneWidget);
+      expect(find.byType(ReviewScreen), findsOneWidget);
+      expect(host.result, isNull);
+      await tester.runAsync(() async {
+        expect(await ScanStore.list(), hasLength(1)); // still saved
+      });
+    } finally {
+      await restore();
+    }
+  });
+
+  testWidgets(
+      'Discard of an UNSAVED scan (nothing on disk) still pops discarded',
+      (tester) async {
+    final host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    await tester.tap(find.byTooltip('Discard scan'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Discard'));
+      var waited = 0;
+      while (host.result == null && waited < 60) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        waited++;
+      }
+    });
+    await tester.pumpAndSettle();
+
+    // ScanStore.delete no-ops for a scan that was never saved — "nothing
+    // to delete" — so the discard still completes.
+    expect(host.result, ReviewResult.discarded);
+    expect(find.byType(ReviewScreen), findsNothing);
   });
 }
 

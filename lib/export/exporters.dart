@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../model/scan.dart';
@@ -95,15 +96,30 @@ class MeshExporters {
   }
 
   /// Shared R12 prologue for both DXF encoders: a minimal HEADER (units =
-  /// metres, metric measurement) and a TABLES section whose LAYER table
-  /// defines every layer the entities reference — entities on undefined
-  /// layers are dropped or misplaced by some CAD importers.
+  /// metres, metric measurement) and a TABLES section whose LTYPE table
+  /// defines CONTINUOUS and whose LAYER table defines every layer the
+  /// entities reference — entities on undefined layers are dropped or
+  /// misplaced by some CAD importers, and layers referencing a linetype the
+  /// file never defines are rejected by strict R12 readers (ezdxf audit,
+  /// some AutoCAD import paths).
   static void _writeDxfPreamble(StringBuffer b, Iterable<String> layers) {
     b.writeln('0\nSECTION\n2\nHEADER');
     b.writeln('9\n\$INSUNITS\n70\n6'); // 6 = metres
     b.writeln('9\n\$MEASUREMENT\n70\n1'); // 1 = metric
     b.writeln('0\nENDSEC');
     b.writeln('0\nSECTION\n2\nTABLES');
+    // LTYPE table first — every LAYER entry below references CONTINUOUS, so
+    // the linetype must be defined before the layers that use it.
+    b.writeln('0\nTABLE\n2\nLTYPE');
+    b.writeln('70\n1'); // number of table entries
+    b.writeln('0\nLTYPE');
+    b.writeln('2\nCONTINUOUS');
+    b.writeln('70\n0'); // no flags
+    b.writeln('3\nSolid line'); // descriptive text
+    b.writeln('72\n65'); // alignment: 'A'
+    b.writeln('73\n0'); // zero dash-length items: one solid line
+    b.writeln('40\n0.0'); // total pattern length
+    b.writeln('0\nENDTAB');
     b.writeln('0\nTABLE\n2\nLAYER');
     b.writeln('70\n${layers.length}'); // number of table entries
     for (final name in layers) {
@@ -135,7 +151,9 @@ class MeshExporters {
           '30\n${flatXyz[i + 2].toStringAsFixed(4)}\n');
       b.writeln('70\n32');
     }
-    b.writeln('0\nSEQEND');
+    // SEQEND carries the polyline's layer (group 8) — strict R12 readers
+    // expect the same layer reference the POLYLINE and VERTEX records use.
+    b.writeln('0\nSEQEND\n8\n$layer');
   }
 
   /// ACI colour per layer — deterministic, purely to separate the
@@ -358,7 +376,7 @@ class MeshExporters {
       var nz = ux * vy - uy * vx;
       final len = (nx * nx + ny * ny + nz * nz);
       if (len > 1e-20) {
-        final l = 1.0 / _sqrt(len);
+        final l = 1.0 / math.sqrt(len);
         nx *= l;
         ny *= l;
         nz *= l;
@@ -466,15 +484,6 @@ class MeshExporters {
       }
     }
     return Uint8List.fromList([...headBytes, ...body]);
-  }
-
-  static double _sqrt(double x) => x <= 0 ? 0 : _newtonSqrt(x);
-  static double _newtonSqrt(double x) {
-    var g = x;
-    for (var i = 0; i < 20; i++) {
-      g = 0.5 * (g + x / g);
-    }
-    return g;
   }
 
   static String _f(num v) => v.toStringAsFixed(6);

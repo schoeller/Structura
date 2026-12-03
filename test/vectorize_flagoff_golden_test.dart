@@ -131,9 +131,10 @@ void main() {
     expect(
       _sha(utf8.encode(dxf)),
       // Digest updated by the DXF R12 correctness fix (3D polylines, plane-
-      // basis 3DFACE rectangles, HEADER units + LAYER table): the file format
-      // itself changed, not the vectorize flag's behaviour.
-      'a6066ed9ce5f05505a5ac0597056c51d7f82b7d16e773fe43c571ea4a772a9c7',
+      // basis 3DFACE rectangles, HEADER units + LAYER table) and again by the
+      // strict-R12 fix (LTYPE table defining CONTINUOUS, SEQEND layer code):
+      // the file format itself changed, not the vectorize flag's behaviour.
+      'a0f912f3d8bdbaa51151b2f3869a0c519d49751723daf534afce51f3158019fb',
       reason: 'the DXF plane deliverable is untouched by the vectorize flag',
     );
   });

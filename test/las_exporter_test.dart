@@ -80,12 +80,21 @@ void main() {
       expect(bytes.sublist(8, 24), isNot(other.sublist(8, 24)));
     });
 
-    test('point format 6, record length 34, counts, scale and offset', () {
-      expect(bd.getUint8(104), 6, reason: 'point data record format');
-      expect(bd.getUint16(105, Endian.little), 34, reason: 'record length');
+    test('point format 10, record length 67, counts, scale and offset', () {
+      expect(bd.getUint8(104), 10, reason: 'point data record format');
+      expect(bd.getUint16(105, Endian.little), 67, reason: 'record length');
       expect(bd.getUint64(247, Endian.little), 3, reason: 'point count');
-      expect(bd.getUint32(107, Endian.little), 3, reason: 'legacy point count');
       expect(bd.getUint64(255, Endian.little), 3, reason: 'all on return 1');
+      expect(
+        bd.getUint32(107, Endian.little),
+        0,
+        reason: 'legacy point count must be 0 for formats 6–10',
+      );
+      expect(
+        bd.getUint32(111, Endian.little),
+        0,
+        reason: 'legacy by-return counts must be 0 for formats 6–10',
+      );
       expect(bd.getFloat64(131, Endian.little), 0.001, reason: 'mm scale');
       expect(
         bd.getFloat64(155, Endian.little),
@@ -99,10 +108,10 @@ void main() {
     final bytes = encodeLasPointCloud(_scan(cloud: _cloud()));
     final bd = ByteData.sublistView(bytes);
 
-    test('total length == offset to point data + count * 34', () {
+    test('total length == offset to point data + count * 67', () {
       final off = bd.getUint32(96, Endian.little);
       expect(off, 375, reason: 'no VLRs on an untagged scan');
-      expect(bytes.length, off + 3 * 34);
+      expect(bytes.length, off + 3 * 67);
     });
 
     test('XYZ decode back within 1 mm of the source points', () {
@@ -113,7 +122,7 @@ void main() {
       final oz = bd.getFloat64(171, Endian.little);
       final src = _cloud();
       for (var i = 0; i < 3; i++) {
-        final o = off + i * 34;
+        final o = off + i * 67;
         final x = bd.getInt32(o, Endian.little) * s + ox;
         final y = bd.getInt32(o + 4, Endian.little) * s + oy;
         final z = bd.getInt32(o + 8, Endian.little) * s + oz;
@@ -127,7 +136,7 @@ void main() {
       final off = bd.getUint32(96, Endian.little);
       final src = _cloud();
       for (var i = 0; i < 3; i++) {
-        final o = off + i * 34 + 26;
+        final o = off + i * 67 + 30;
         expect(
           (bd.getUint16(o, Endian.little) / 257).round(),
           src.colors[i * 4],
@@ -150,9 +159,26 @@ void main() {
         () {
       final off = bd.getUint32(96, Endian.little);
       expect(bd.getUint16(off + 12, Endian.little), (0.5 * 65535).round());
-      expect(bd.getUint8(off + 14), 0x09, reason: 'return 1 of 1');
+      final ret = bd.getUint8(off + 14);
+      expect(ret & 0x0F, 1, reason: 'return number in the low nibble');
+      expect(ret >> 4, 1, reason: 'number of returns in the high nibble');
+      expect(ret, 0x11, reason: '"1 of 1" with the 4+4-bit split');
+      expect(bd.getUint8(off + 15), 0, reason: 'flags + scanner channel 0');
       expect(bd.getUint8(off + 16), 1, reason: 'unclassified');
-      expect(bd.getUint16(off + 32, Endian.little), 0, reason: 'no NIR sensor');
+      expect(bd.getUint8(off + 17), 0, reason: 'user data');
+      expect(bd.getInt16(off + 18, Endian.little), 0, reason: 'scan angle');
+      expect(
+        bd.getUint16(off + 20, Endian.little),
+        0,
+        reason: 'point source id',
+      );
+      expect(bd.getFloat64(off + 22, Endian.little), 0.0, reason: 'GPS time');
+      expect(bd.getUint16(off + 36, Endian.little), 0, reason: 'no NIR sensor');
+      expect(
+        bytes.sublist(off + 38, off + 67).every((b) => b == 0),
+        true,
+        reason: 'waveform packet descriptor stays zero',
+      );
     });
 
     test('no point cloud → mesh vertices, missing colours → white', () {
@@ -164,9 +190,9 @@ void main() {
       final bd = ByteData.sublistView(bytes);
       expect(bd.getUint64(247, Endian.little), 2, reason: 'mesh vertex count');
       final off = bd.getUint32(96, Endian.little);
-      expect(bytes.length, off + 2 * 34);
+      expect(bytes.length, off + 2 * 67);
       for (var i = 0; i < 2; i++) {
-        final o = off + i * 34 + 26;
+        final o = off + i * 67 + 30;
         expect(bd.getUint16(o, Endian.little), 65535, reason: 'white');
         expect(bd.getUint16(o + 2, Endian.little), 65535, reason: 'white');
         expect(bd.getUint16(o + 4, Endian.little), 65535, reason: 'white');
@@ -178,8 +204,8 @@ void main() {
       final bd = ByteData.sublistView(bytes);
       expect(bd.getUint64(247, Endian.little), 0);
       expect(bytes.length, 375);
-      expect(bd.getUint8(104), 6);
-      expect(bd.getUint16(105, Endian.little), 34);
+      expect(bd.getUint8(104), 10);
+      expect(bd.getUint16(105, Endian.little), 67);
     });
   });
 
@@ -192,6 +218,11 @@ void main() {
         1,
         reason: 'exactly the CRS VLR',
       );
+      expect(
+        bd.getUint16(6, Endian.little) & 0x10,
+        0x10,
+        reason: 'global encoding bit 4: CRS is WKT',
+      );
       expect(ascii.decode(bytes.sublist(377, 392)), 'LASF_Projection');
       expect(bd.getUint16(393, Endian.little), 2112);
       final len = bd.getUint16(395, Endian.little);
@@ -200,13 +231,18 @@ void main() {
       expect(payload, contains('"EPSG","4979"'));
       final off = bd.getUint32(96, Endian.little);
       expect(off, 375 + 54 + len, reason: 'offset to point data skips the VLR');
-      expect(bytes.length, off + 3 * 34);
+      expect(bytes.length, off + 3 * 67);
     });
 
     test('untagged scan has no CRS VLR and stays in the local frame', () {
       final bytes = encodeLasPointCloud(_scan(cloud: _cloud()));
       final bd = ByteData.sublistView(bytes);
       expect(bd.getUint32(100, Endian.little), 0, reason: 'no VLRs');
+      expect(
+        bd.getUint16(6, Endian.little) & 0x10,
+        0,
+        reason: 'WKT flag unset without a CRS VLR',
+      );
       final off = bd.getUint32(96, Endian.little);
       expect(off, 375, reason: 'point data starts right after the header');
       // first record's X: (10.125 − 10.125) / 0.001 = 0

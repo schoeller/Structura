@@ -211,6 +211,21 @@ class ScanStore {
         ),
         flush: true,
       );
+    } else {
+      // No objects this save → no sidecar may survive either: a stale
+      // primitives.json from an earlier save would resurrect deleted
+      // objects on the next load (the sidecar is the object model's single
+      // source of truth). Best-effort delete, like every other cleanup.
+      final stale = File(p.join(dir.path, primitivesFileName));
+      if (await stale.exists()) {
+        try {
+          await stale.delete();
+        } catch (e) {
+          if (kDebugMode) {
+            debugPrint('StructuraStore: stale sidecar delete failed: $e');
+          }
+        }
+      }
     }
     return dir.path;
   }
@@ -342,16 +357,43 @@ class ScanStore {
     return summaries;
   }
 
+  /// Load a saved scan by id. A scan that is LISTED must always OPEN, so
+  /// [load] honours a never-throw contract: every field decodes behind its
+  /// own guard ([_field]/[_loadMesh]/[_loadCloud]/[_loadPlanes]) and a corrupt
+  /// field degrades to null/empty with a debug-mode log instead of crashing
+  /// the open —
+  ///   • unreadable or non-object `scan.json` → an identity stub (id from the
+  ///     directory name, epoch timestamp, empty geometry). Such a scan is
+  ///     never listed anyway ([list] skips corrupt metadata), so this only
+  ///     covers files half-written by a crash;
+  ///   • truncated / wrong-magic `mesh.stm1` → empty mesh; `cloud.stc1` →
+  ///     null — the scan still opens with whatever geometry is intact;
+  ///   • corrupt geo / loop / calibration → dropped (null);
+  ///   • corrupt plane entries → dropped one-by-one, good entries kept.
+  /// Deliberately NOT nullable: callers (home grid, viewer) and existing
+  /// tests treat [load] as total — degradation, not a null/error path, is
+  /// the contract.
   static Future<Scan> load(String id) async {
     final base = await root();
     final dir = _scanDir(base, id);
-    final j =
-        json.decode(await File(p.join(dir.path, 'scan.json')).readAsString())
-            as Map<String, dynamic>;
-    final meshBlob = await File(p.join(dir.path, 'mesh.stm1')).readAsBytes();
-    final cloudFile = File(p.join(dir.path, 'cloud.stc1'));
-    final cloudBlob =
-        await cloudFile.exists() ? await cloudFile.readAsBytes() : null;
+    Map<String, dynamic> j;
+    try {
+      final raw = await File(p.join(dir.path, 'scan.json')).readAsString();
+      final decoded = json.decode(raw);
+      if (decoded is! Map) {
+        throw const FormatException('scan.json is not a JSON object');
+      }
+      j = Map<String, dynamic>.from(decoded);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('StructuraStore: unreadable scan.json for $id: $e');
+      }
+      j = const {};
+    }
+    final scanId = j['id'] is String ? j['id'] as String : id;
+
+    final mesh = await _loadMesh(dir, scanId);
+    final cloud = await _loadCloud(dir, scanId);
 
     // Vectorize sidecar: null when absent/corrupt/newer — old scans and
     // unknown schema versions load as "no objects", never throw.
@@ -361,47 +403,172 @@ class ScanStore {
       try {
         primitives =
             decodePrimitivesJson(await primitivesFile.readAsString())?.objects;
-      } catch (_) {
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('StructuraStore: corrupt $primitivesFileName for '
+              '$scanId dropped: $e');
+        }
         primitives = null;
       }
     }
 
     return Scan(
-      id: j['id'] as String,
-      name: j['name'] as String,
-      createdAt: DateTime.parse(j['createdAt'] as String),
-      quality: CaptureQuality.values.firstWhere(
-        (q) => q.name == j['quality'],
-        orElse: () => CaptureQuality.unknown,
+      id: scanId,
+      name: _field('name', scanId, () => j['name'] as String, scanId),
+      createdAt: _field(
+        'createdAt',
+        scanId,
+        () => DateTime.tryParse(j['createdAt'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0),
+        DateTime.fromMillisecondsSinceEpoch(0),
       ),
-      gravityAligned: j['gravityAligned'] as bool? ?? false,
-      preset: _presetFromMeta(j),
+      quality: _field(
+        'quality',
+        scanId,
+        () => CaptureQuality.values.firstWhere(
+          (q) => q.name == j['quality'],
+          orElse: () => CaptureQuality.unknown,
+        ),
+        CaptureQuality.unknown,
+      ),
+      gravityAligned: _field(
+        'gravityAligned',
+        scanId,
+        () => j['gravityAligned'] as bool? ?? false,
+        false,
+      ),
+      preset: _field('preset', scanId, () => _presetFromMeta(j), null),
       geo: j['geo'] == null
           ? null
-          : ScanGeo.fromJson(j['geo'] as Map<String, dynamic>),
+          : _field(
+              'geo',
+              scanId,
+              () => ScanGeo.fromJson(Map<String, dynamic>.from(j['geo'] as Map)),
+              null,
+            ),
       loop: j['loop'] == null
           ? null
-          : ScanLoopInfo.fromJson(j['loop'] as Map<String, dynamic>),
+          : _field(
+              'loop',
+              scanId,
+              () =>
+                  ScanLoopInfo.fromJson(Map<String, dynamic>.from(j['loop'] as Map)),
+              null,
+            ),
       calibration: j['calibration'] == null
           ? null
-          : ScanCalibration.fromJson(j['calibration'] as Map<String, dynamic>),
-      planes: j['planes'] == null
-          ? const <ScanPlaneInfo>[]
-          : (j['planes'] as List)
-              .map(
-                (e) => ScanPlaneInfo.fromJson((e as Map).cast<String, dynamic>()),
-              )
-              .toList(),
+          : _field(
+              'calibration',
+              scanId,
+              () => ScanCalibration.fromJson(
+                Map<String, dynamic>.from(j['calibration'] as Map),
+              ),
+              null,
+            ),
+      planes:
+          _field('planes', scanId, () => _loadPlanes(j, scanId), const []),
       // diagnostics evidence survives the round-trip
-      diagnosticsJson:
-          j['diagnostics'] == null ? null : json.encode(j['diagnostics']),
-      recordingPath: j['recordingPath'] as String?,
-      processMetricsJson:
-          j['processMetrics'] == null ? null : json.encode(j['processMetrics']),
-      mesh: MeshCodec.decodeMesh(meshBlob),
-      pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
+      diagnosticsJson: j['diagnostics'] == null
+          ? null
+          : _field(
+              'diagnostics',
+              scanId,
+              () => json.encode(j['diagnostics']),
+              null,
+            ),
+      recordingPath: _field(
+        'recordingPath',
+        scanId,
+        () => j['recordingPath'] as String?,
+        null,
+      ),
+      processMetricsJson: j['processMetrics'] == null
+          ? null
+          : _field(
+              'processMetrics',
+              scanId,
+              () => json.encode(j['processMetrics']),
+              null,
+            ),
+      mesh: mesh,
+      pointCloud: cloud,
       primitives: primitives,
     );
+  }
+
+  /// Decodes one scan.json field, degrading a corrupt value to [fallback]: a
+  /// single bad field must never block opening the scan. Logged in debug
+  /// builds so corruption stays visible during development.
+  static T _field<T>(
+    String name,
+    String scanId,
+    T Function() decode,
+    T fallback,
+  ) {
+    try {
+      return decode();
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('StructuraStore: corrupt $name in scan $scanId dropped: $e');
+      }
+      return fallback;
+    }
+  }
+
+  /// `mesh.stm1` decoded — or an empty mesh when the blob is missing,
+  /// truncated or not an STM1 stream at all.
+  static Future<MeshData> _loadMesh(Directory dir, String scanId) async {
+    try {
+      return MeshCodec.decodeMesh(
+        await File(p.join(dir.path, 'mesh.stm1')).readAsBytes(),
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('StructuraStore: unreadable mesh.stm1 for $scanId: $e');
+      }
+      return MeshData(positions: Float32List(0), indices: Uint32List(0));
+    }
+  }
+
+  /// `cloud.stc1` decoded — or null when the blob is missing, truncated or
+  /// not an STC1 stream at all.
+  static Future<PointCloud?> _loadCloud(Directory dir, String scanId) async {
+    final f = File(p.join(dir.path, 'cloud.stc1'));
+    if (!await f.exists()) return null;
+    try {
+      return MeshCodec.decodeCloud(await f.readAsBytes());
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('StructuraStore: unreadable cloud.stc1 for $scanId: $e');
+      }
+      return null;
+    }
+  }
+
+  /// The saved structural planes, corrupt entries dropped one-by-one so a
+  /// single malformed record cannot take the (intact) siblings down.
+  static List<ScanPlaneInfo> _loadPlanes(Map<String, dynamic> j, String scanId) {
+    final raw = j['planes'];
+    if (raw is! List) return const <ScanPlaneInfo>[];
+    final out = <ScanPlaneInfo>[];
+    for (var i = 0; i < raw.length; i++) {
+      final entry = raw[i];
+      if (entry is! Map) {
+        if (kDebugMode) {
+          debugPrint('StructuraStore: plane $i in scan $scanId is not an '
+              'object — dropped');
+        }
+        continue;
+      }
+      try {
+        out.add(ScanPlaneInfo.fromJson(Map<String, dynamic>.from(entry)));
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('StructuraStore: plane $i in scan $scanId dropped: $e');
+        }
+      }
+    }
+    return out;
   }
 
   /// Delete a scan AND, per the visible retention policy, its linked STR1
@@ -420,6 +587,17 @@ class ScanStore {
       // recording goes only because the scan that linked it just went too.
       await deleteOrphanRecording(recordingPath);
     }
+  }
+
+  /// Whether a scan with [id] exists on disk (its directory holds a
+  /// `scan.json`). Used to tell "nothing to delete" (an unsaved / simulated
+  /// scan) apart from a real delete failure. A broken store root reads as
+  /// `false` — same tolerance as [delete] for a missing directory.
+  static Future<bool> scanExists(String id) async {
+    final base = await root();
+    if (!await base.exists()) return false;
+    final metaFile = File(p.join(_scanDir(base, id).path, 'scan.json'));
+    return metaFile.exists();
   }
 
   /// The linked recording path recorded in a scan directory's `recording.json`

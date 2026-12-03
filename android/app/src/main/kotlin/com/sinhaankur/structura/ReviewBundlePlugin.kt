@@ -152,9 +152,14 @@ class ReviewBundlePlugin(private val activity: Activity) : MethodChannel.MethodC
         }
         return try {
             val session = Session(activity)
-            val depthSupported = session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
-            session.close()
-            if (depthSupported) "depthFromMotion" else "unsupported"
+            try {
+                val depthSupported = session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                if (depthSupported) "depthFromMotion" else "unsupported"
+            } finally {
+                // One-shot probe session: closed on EVERY path out of the
+                // query — a throw here used to leak it.
+                try { session.close() } catch (_: Throwable) {}
+            }
         } catch (t: Throwable) {
             "unknown"
         }

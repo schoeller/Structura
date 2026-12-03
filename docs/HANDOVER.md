@@ -1,7 +1,8 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.10.0** (vectorize Phase 2 — live fit during the scan; not yet device-validated)
-Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
+Date: 2026-12-02 · Release: **v0.10.0** (vectorize Phase 2 — live fit during the scan; not yet device-validated).
+Development happens on feature branches; releases are tagged (`v*`).
+Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
 
@@ -79,11 +80,11 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ## 4. Verification commands
 
 ```bash
-flutter analyze   # 0 errors; issue count at baseline parity (68)
-flutter test      # 268 passing (invariants, store, capture UX, native→Dart fixtures, recording UX)
+flutter analyze   # 0 errors; issue count at baseline parity (65)
+flutter test      # about 573 test cases (invariants, store, capture UX, native→Dart fixtures, recording UX)
 # Gradle needs the toolchain env vars from §3:
 export JAVA_HOME=$PWD/.toolchains/jdk17 ANDROID_HOME=$PWD/.toolchains/android-sdk
-(cd android && ./gradlew :app:testDebugUnitTest)  # 75 passing: geometry/DDA/projective,
+(cd android && ./gradlew :app:testDebugUnitTest)  # about 187 tests: geometry/DDA/projective,
 #   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
@@ -143,8 +144,8 @@ and the JVM suite run before the APK build on every push/PR/tag).
    Phase 2 shipped in v0.5.0: post-capture 3D/Report review screen, saved/
    unsaved state (Done / Scan Again / Discard), Android session statistics
    (duration, tracking time, tracking losses, depth availability), iOS status
-   events (not compiled or device-tested). Phase 3 is implemented on branch
-   v0.6.0 (not device-validated): spatial
+   events (not compiled or device-tested). Phase 3 shipped in the v0.6.0
+   release (not device-validated): spatial
    coverage instead of the voxel-count budget (coverage compass + gap
    direction in the camera frame), native checkpoint/resume behind
    "Continue scanning". Still open from Phase 3: expandable live preview
@@ -169,8 +170,22 @@ and the JVM suite run before the APK build on every push/PR/tag).
 8. **Geospatial/VPS outdoor module** — Streetscape building meshes + terrain
    (LOD1/LOD2), opt-in network. Design settled, not started.
 9. **Minors** — viewer/home `TextEditingController` disposal; temp export
-   filename collisions; `provider` dep unused; ARCore `required` meta-data vs
+   filename collisions; ARCore `required` meta-data vs
    "simulated scan everywhere" story.
+
+### Known issues from the code review
+
+- **Large scans can run out of memory during meshing.** At the voxel cap the
+  fusion grid + extraction transiently allocate about 96 MB; low-RAM devices
+  may not survive the peak.
+- **The four newest scan settings are not stored in recordings**
+  (`edgeThresholdRelative`, `edgeThresholdMinMeters`,
+  `missingConfidenceWeight`, `rejectStalePoseDepthPairs` — absent from the
+  STR1 settings block in `Recording.kt`), so replays of such sessions run
+  with the defaults, not the values the live capture used.
+- **iOS cannot be built from this repository** — there is no
+  `ios/Runner.xcodeproj` / `project.pbxproj`, so all Swift code is
+  uncompiled until an Xcode project is restored or regenerated.
 
 ## 7. Honest limits (do not regress these expectations)
 

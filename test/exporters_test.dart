@@ -128,6 +128,45 @@ void main() {
       );
     });
 
+    test('R12 strictness: LTYPE table defines CONTINUOUS; SEQEND names its '
+        'layer', () {
+      final dxf = MeshExporters.encodeDxfPlanes([wall]);
+      final records = _dxfRecords(dxf);
+
+      // Tables in order: LTYPE before LAYER — layers reference CONTINUOUS,
+      // so the linetype must exist first, and strict R12 readers reject
+      // undefined linetype references.
+      final tables = [
+        for (final r in records)
+          if (r.$1 == 'TABLE') _group(r.$2, 2),
+      ];
+      expect(tables, ['LTYPE', 'LAYER']);
+
+      final ltypes = [
+        for (final r in records)
+          if (r.$1 == 'LTYPE') r.$2,
+      ];
+      expect(ltypes, hasLength(1), reason: 'one CONTINUOUS entry');
+      expect(_group(ltypes.first, 2), 'CONTINUOUS');
+      expect(_group(ltypes.first, 72), '65', reason: "alignment 'A'");
+      expect(_group(ltypes.first, 73), '0', reason: 'solid, no dashes');
+      expect(_group(ltypes.first, 40), '0.0');
+
+      // Every layer entry still references the (now defined) linetype.
+      for (final r in records) {
+        if (r.$1 != 'LAYER') continue;
+        expect(_group(r.$2, 6), 'CONTINUOUS');
+      }
+
+      // SEQEND records carry the polyline's layer (group 8).
+      final seqendLayers = [
+        for (final r in records)
+          if (r.$1 == 'SEQEND') _group(r.$2, 8),
+      ];
+      expect(seqendLayers, isNotEmpty);
+      expect(seqendLayers, everyElement('STRUCTURAOutline'));
+    });
+
     test('the 3DFACE extent rectangle follows the plane basis', () {
       const floor = ScanPlaneInfo(
         type: 'HORIZONTAL_UPWARD',

@@ -649,6 +649,374 @@ void main() {
   });
 
   testWidgets(
+      'REGRESSION: checkpoint saved → Continue → second checkpoint fails → '
+      'Retry starts a FRESH generation — the next saved scan gets a NEW id '
+      'and the first checkpoint\'s directory is untouched', (tester) async {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{
+      'start': 0,
+      'checkpoint': 0,
+      'resume': 0,
+      'finish': 0,
+      'cancel': 0,
+    };
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      switch (call.method) {
+        case 'checkpoint':
+          // The SECOND checkpoint fails (the native session is torn down),
+          // the first and third succeed with DIFFERENT ids.
+          if (calls['checkpoint'] == 2) {
+            throw PlatformException(code: 'extract-failed', message: 'boom');
+          }
+          final raw = SyntheticScan.room();
+          return <Object?, Object?>{
+            'id': calls['checkpoint'] == 1 ? 'cp-first' : 'cp-second',
+            'quality': raw.quality.name,
+            'mesh': MeshCodec.encodeMesh(raw.mesh),
+          };
+        case 'resume':
+          // Live only while exactly one (successful) checkpoint is the
+          // latest state: after the failed second one the session is gone.
+          return (calls['checkpoint'] ?? 0) <= 1;
+        case 'finish':
+          final raw = SyntheticScan.room();
+          return <Object?, Object?>{
+            'id': 'cp-final',
+            'quality': raw.quality.name,
+            'mesh': MeshCodec.encodeMesh(raw.mesh),
+          };
+      }
+      return null; // start / cancel succeed
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) => sink.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+        }),
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget);
+    expect(calls['start'], 1);
+
+    // Checkpoint #1 → saved as cp-first, reviewed with the Continue offer.
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Continue scanning'), findsOneWidget);
+    final cpFirstJson = <String>[];
+    await tester.runAsync(() async {
+      cpFirstJson.add(
+        await File(p.join(tmp.path, 'cp-first', 'scan.json')).readAsString(),
+      );
+      expect(await ScanStore.list(), hasLength(1));
+    });
+
+    // Continue → back to recording on the SAME session.
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // pop finishes
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('Recording'), findsOneWidget);
+    expect(calls['start'], 1); // still no new start generation
+
+    // Checkpoint #2 FAILS → the error panel (the native session is gone).
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    for (var i = 0;
+        i < 40 && find.text('Capture failed').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Capture failed'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+
+    // Retry → a fresh generation. The stale checkpoint identity (cp-first)
+    // must be cleared here: the resume probe answers false (session gone),
+    // so only the identity is dropped — no orphaned session to cancel.
+    await tester.tap(find.text('Retry'));
+    for (var i = 0;
+        i < 16 && find.text('Recording').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(find.text('900 pts'), findsOneWidget); // a fresh event arrived
+    expect(calls['start'], 2); // the fresh generation really restarted
+    expect(calls['cancel'], 0); // nothing live was left to cancel
+
+    // Finish #2 → checkpoint #3 → saved under its OWN new id.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    await tester.runAsync(() async {
+      final scans = await ScanStore.list();
+      expect(scans.map((s) => s.id).toSet(), {'cp-first', 'cp-second'});
+      expect(scans, hasLength(2));
+      // The first checkpoint's directory is byte-for-byte untouched: the
+      // fresh generation did NOT re-attach cp-first's id and overwrite it.
+      expect(
+        await File(p.join(tmp.path, 'cp-first', 'scan.json')).readAsString(),
+        cpFirstJson.single,
+      );
+      expect(
+        File(p.join(tmp.path, 'cp-second', 'scan.json')).existsSync(),
+        isTrue,
+      );
+    });
+
+    // Done → the finalizing finish runs exactly once; back at the library.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['finish'], 1);
+  });
+
+  testWidgets(
+      'a failed finalizing finish (Done) still pops, and the possibly-open '
+      'session is cancelled by the dispose guard', (tester) async {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{
+      'start': 0,
+      'checkpoint': 0,
+      'resume': 0,
+      'finish': 0,
+      'cancel': 0,
+    };
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      switch (call.method) {
+        case 'checkpoint':
+          final raw = SyntheticScan.room();
+          return <Object?, Object?>{
+            'id': 'cp-a',
+            'quality': raw.quality.name,
+            'mesh': MeshCodec.encodeMesh(raw.mesh),
+          };
+        case 'resume':
+          return true; // a live checkpoint session after the saved scan
+        case 'finish':
+          // The finalization fails — the session may still be open.
+          throw PlatformException(code: 'finish-failed', message: 'boom');
+      }
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) => sink.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+        }),
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget);
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+
+    // Done: finish throws, but the user's choice must still pop — reported
+    // by a snackbar, never swallowed.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    for (var i = 0;
+        i < 40 &&
+            (find.textContaining('Could not close the capture session')
+                    .evaluate()
+                    .isEmpty ||
+                find.text('open').evaluate().isEmpty);
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(
+      find.textContaining('Could not close the capture session'),
+      findsOneWidget,
+    );
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+
+    // The route popped with the flag still claiming a live session: the
+    // dispose guard cancelled the possibly-open native session exactly once.
+    for (var i = 0; i < 16 && (calls['cancel'] ?? 0) < 1; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(calls['cancel'], 1);
+  });
+
+  testWidgets(
+      'a double tap on Start (chooser) runs exactly one native start',
+      (tester) async {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{};
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      if (call.method == 'resume') return false;
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) => sink.success(<Object?, Object?>{
+          'vertexCount': 900,
+          'integrated': 12,
+        }),
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    // No preset → the inline chooser with its Start control.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Center(
+              child: FilledButton(
+                onPressed: () => Navigator.of(context).push(
+                  PageRouteBuilder<dynamic>(
+                    pageBuilder: (_, __, ___) => const CaptureScreen(),
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pump(); // route + initState; permission request in flight
+    await tester.pump(); // permission granted → chooser dispatch
+    for (var attempt = 0;
+        attempt < 8 && find.text('What are you scanning?').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Start scanning'), findsOneWidget);
+
+    // Two rapid taps in the same frame: the re-entrancy guard drops the
+    // second start.
+    await tester.tap(find.text('Start scanning'));
+    await tester.tap(find.text('Start scanning'));
+    for (var attempt = 0;
+        attempt < 16 && find.text('Recording').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(calls['start'], 1);
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 100)); // flush stream tick
+  });
+
+  testWidgets(
+      'a double tap on Finish with no geometry opens exactly ONE '
+      'empty-finish dialog (Finish is disabled while it is up)',
+      (tester) async {
+    await pumpRecording(tester); // no geometry yet — the first synthetic
+    // event (~175 ms away) has not been pumped.
+    expect(find.text('Finish'), findsOneWidget);
+
+    await tester.tap(find.text('Finish'));
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Nothing has been captured yet'), findsOneWidget);
+    expect(find.text('Keep scanning'), findsOneWidget);
+
+    // Keep scanning closes the dialog; the session stays and Finish is
+    // re-armed (the flag releases on the dialog's every exit path).
+    await tester.tap(find.text('Keep scanning'));
+    await tester.pump(const Duration(milliseconds: 400)); // dialog pop
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
+  });
+
+  testWidgets(
       'backgrounding with the discard dialog open exits capture entirely — '
       'the dialog must not eat the pop and leave a dead Recording HUD',
       (tester) async {

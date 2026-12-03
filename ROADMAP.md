@@ -7,7 +7,9 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ Capture channel contract + STM1/STC1 binary codec
 - ✅ Mesh optimization (weld · islands · vertex-cluster decimate · normals · autoClean)
 - ✅ Exporters: OBJ, glTF/GLB, PLY (mesh + cloud), STL
-- ✅ Export service (share sheet + save-to-Photos), USDZ native round-trip
+- ✅ Export service (share sheet + save-to-Photos). USDZ native round-trip is
+  **not implemented** — the `structura/export` channel has no native handler on
+  either platform (Dart degrades to a typed `ExportException`)
 - ✅ Unit tests for the pure-Dart core
 - ✅ Docs (README, ARCHITECTURE, PRIVACY), Info.plist + AndroidManifest privacy
 
@@ -61,9 +63,10 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
    fusion into STM1/STC1 at finish; keyframe-based vertex colouring), and
    `StructuraArPlugin.swift` presents scans via AR Quick Look. The plugin now
    emits coverage/frameCount/vertexCount/keyframes events plus status and
-   typed capture-state events. Honest caveats: still not device-validated,
-   and it emits no finish diagnostics — so the device-validated live capture
-   loop remains Android-only in practice.
+   typed capture-state events, and finish/checkpoint send `diagnostics`
+   (settings/counters/sessionStats) and `planes`. Honest caveat: still not
+   compiled or device-validated (no Xcode project in this repository) — so the
+   device-validated live capture loop remains Android-only in practice.
 3. ✅ **Android capture wiring** — live TSDF + Surface-Nets meshing shipped
    (v0.2.1) and user-validated on a Pixel 7a: "geometry seems usable, needs
    slow movement". v0.3.1 added camera-config and capture-throughput
@@ -92,8 +95,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
     no coverage percentage — light theme following the system) and Phase 2 in
     v0.5.0 (post-capture 3D/Report review with Done / Scan Again / Discard,
     saved/unsaved state, Android session statistics, iOS status + typed-state
-    events, local review bundles). Phase 3 is implemented on branch
-    v0.6.0 (not device-validated): spatial
+    events, local review bundles). Phase 3 shipped in the v0.6.0 release
+    (not device-validated): spatial
     coverage instead of the voxel-count budget, gap direction in the camera
     frame, native checkpoint/resume behind "Continue scanning". Still open:
     expandable live preview and scan annotations.
@@ -101,7 +104,11 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 ## Known limitations
 - iOS capture is a real ARKit implementation (`StructuraCapturePlugin.swift`,
   LiDAR Scene Reconstruction) emitting coverage/frameCount/vertexCount/
-  keyframes events plus status and typed capture-state events, but it has
-  not been device-validated yet, and it emits no finish diagnostics.
+  keyframes events plus status and typed capture-state events, and
+  finish/checkpoint send `diagnostics` (settings/counters/sessionStats) and
+  `planes` — but it has not been compiled or device-validated yet (there is
+  no Xcode project in this repository to build it from).
+- USDZ export and "View in AR" are not available on either platform (no
+  native `structura/export` handler).
 - `.gltf` currently emits a self-contained GLB under the name; split gltf+bin later.
 - Heavy ops run on the UI isolate for now (fine for small meshes).

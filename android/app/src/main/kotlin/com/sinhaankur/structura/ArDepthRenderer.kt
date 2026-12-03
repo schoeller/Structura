@@ -320,6 +320,15 @@ class ArDepthRenderer(
    */
   private var sessionPaused = false
 
+  /**
+   * The session [openSession] is constructing, for its failure path: a throw
+   * after construction (configure/setCameraTextureName/resume) must CLOSE it
+   * — the old code leaked the half-open session (and its camera) until the
+   * next successful open replaced the reference. Overwritten at the start of
+   * every open; GL-thread confined.
+   */
+  private var pendingOpenClose: Session? = null
+
   /** A paused-session frame: no ARCore update (it would block), just the
    *  frozen scan preview over a cleared background. */
   private fun drawPausedFrame() {
@@ -371,8 +380,27 @@ class ArDepthRenderer(
       // Real mesh + coherent surface cloud from ONE production finalization.
       // Extraction failures are TYPED — the plugin turns them into a
       // PlatformException with a code the Dart side maps to a CaptureFailure.
+      // The ARCore session stays OPEN until the extraction has SETTLED
+      // (success or failure): the old order closed it up front, so a slow
+      // grid that outlasted the watchdog lost the whole scan with the camera
+      // already torn away. The deferred close is guarded to the session this
+      // finish captured — a newer start (supersede) may have replaced it by
+      // the time the extraction completes, and it must survive.
+      val finishedSession = plugin.glSession
+      var sessionCloseQueued = false
+      fun closeFinishedSession() {
+        if (sessionCloseQueued) return
+        sessionCloseQueued = true
+        // Session calls are GL-thread-only: hop there. (The callbacks run on
+        // the fusion worker.) Skipped when the session was already replaced
+        // or closed — the capture it belonged to is gone either way.
+        glView.queueEvent {
+          if (plugin.glSession === finishedSession) closeSession()
+        }
+      }
       plugin.fusion.finalizeCapture(object : ScanFusion.ExtractCallback {
         override fun onReady(result: FusionResult, recordingPath: String?) {
+          closeFinishedSession()
           plugin.fusion.diagnostics { diag ->
             finishReq.recordingPath = recordingPath
             finishReq.complete(
@@ -387,16 +415,22 @@ class ArDepthRenderer(
         }
 
         override fun onFailed(code: String, message: String) {
+          closeFinishedSession()
           finishReq.fail(code, message)
         }
       })
-      // finalizeCapture closes the recording before extracting and supplies the
-      // healthy path in onReady; no independently ordered endRecording callback.
-      closeSession()
+      // finalizeCapture closes the recording before extracting and supplies
+      // the healthy path in onReady; no independently ordered endRecording
+      // callback. The ARCore session closes from onReady/onFailed — AFTER the
+      // extraction, never before it.
       return
     }
     if (plugin.glCancelRequested) {
-      plugin.fusion.reset()
+      // The worker-side reset is queued by the plugin on the platform thread
+      // (cancelCaptureInternals) — FIFO AHEAD of any configure/beginRecording
+      // a superseding start queued. Posting it HERE ran after them and closed
+      // the new session's just-opened recording; only the ARCore session
+      // teardown stays on the GL thread.
       closeSession()
       plugin.glAckCancel()
       return
@@ -468,7 +502,11 @@ class ArDepthRenderer(
     // last key.
     lastStatusKey = null
     try {
-      val s = Session(activity)
+      // Track the session for the failure path: if configure /
+      // setCameraTextureName / resume throw AFTER construction, the session
+      // must be closed — the old code leaked it (and its camera) until the
+      // next successful open replaced the reference.
+      val s = Session(activity).also { pendingOpenClose = it }
       // Depth precision: restrict camera configs to depth-capable ones
       // (REQUIRE_AND_MANDATE) — the largest-res config may otherwise be a
       // non-depth camera, leaving raw depth permanently unavailable — then
@@ -517,6 +555,10 @@ class ArDepthRenderer(
     } catch (e: Exception) {
       // Camera permission revoked mid-session, ARCore paused, etc. — the status
       // channel surfaces it on the HUD; Dart already gates on permission.
+      // Close whatever was created before the failure (Session() throwing
+      // leaves the reference null) — never leak a half-open session.
+      try { pendingOpenClose?.close() } catch (_: Throwable) {}
+      pendingOpenClose = null
       // The start request is consumed HERE: leaving it set would retry
       // Session() construction every frame forever (item: no per-frame retry
       // loop), and the failure is reported exactly once.
@@ -615,7 +657,9 @@ class ArDepthRenderer(
    * Each object's closed outline is fan-triangulated once per PUBLISHED
    * snapshot ([uploadOverlay]) into one shared world-space VBO; per frame the
    * pass only recomputes the ARCore camera matrices and issues one
-   * glDrawArrays range per object with its class colour and confidence alpha.
+   * glDrawArrays range per object with its class colour and per-object
+   * alpha (the payload's confidence alpha, globally dimmed by
+   * [LiveOverlayCodec.OVERLAY_ALPHA]).
    * Blending on; depth test OFF and depth mask OFF — the shapes paint over
    * the camera image and must never leave depth values behind for the inset.
    * Cleared by [StructuraCapturePlugin.clearLiveOverlay] on session close /
@@ -655,6 +699,9 @@ class ArDepthRenderer(
       val triVerts = snapshot.triangleCount(i) * 3
       if (triVerts <= 0) continue // degenerate outline (fewer than 3 vertices)
       val rgb = LiveOverlayCodec.classColour(snapshot.classCodes[i])
+      // OVERLAY_ALPHA is the ONE global dimmer (see its doc in
+      // LiveOverlayCodec): the payload alpha is already the raw confidence
+      // (× the stale factor when stale) — nothing else may scale it.
       val alpha = snapshot.alphas[i].coerceIn(0f, 1f) * LiveOverlayCodec.OVERLAY_ALPHA
       GLES20.glUniform4f(ovColorLoc, rgb[0], rgb[1], rgb[2], alpha)
       GLES20.glDrawArrays(GLES20.GL_TRIANGLES, vertexOffset, triVerts)

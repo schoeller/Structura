@@ -60,6 +60,12 @@ class _ReviewScreenState extends State<ReviewScreen>
   /// FOV-fit framing — the fit-to-model control.
   int _fitNonce = 0;
 
+  /// One-shot guard for leaving this route: Done, Scan Again and Continue
+  /// scanning (and the confirmed Discard) all pop through [_pop], and a
+  /// double tap must never pop TWO routes. Set by the first pop; the whole
+  /// route is going away, so the guard never needs to reset.
+  bool _popped = false;
+
   /// True while the review-bundle export is building the zip / talking to
   /// the native folder picker — the toolbar icon swaps to a spinner so the
   /// screen never looks frozen.
@@ -108,14 +114,42 @@ class _ReviewScreenState extends State<ReviewScreen>
     if (confirmed != true || !mounted) return;
     try {
       await ScanStore.delete(widget.scan.id);
-    } catch (_) {
-      // Unsaved (simulated) scan — nothing on disk to remove.
+    } catch (e) {
+      // `ScanStore.delete` no-ops for a scan that was never saved
+      // (unsaved / simulated), so a throw here is a REAL failure — the
+      // scan exists (or existed) on disk and could not be removed. Popping
+      // `discarded` then would promise a deletion that did not happen.
+      // Only a scan that is verifiably GONE counts as "nothing to delete";
+      // anything else — including an inconclusive check — shows the error
+      // and keeps the screen up.
+      var gone = false;
+      try {
+        gone = !await ScanStore.scanExists(widget.scan.id);
+      } catch (_) {
+        gone = false; // inconclusive — fail safe, do not pop
+      }
+      if (!mounted) return;
+      if (gone) {
+        _pop(ReviewResult.discarded);
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not delete the scan: $e')),
+      );
+      return;
     }
     if (!mounted) return;
-    Navigator.of(context).pop(ReviewResult.discarded);
+    _pop(ReviewResult.discarded);
   }
 
-  void _pop(ReviewResult result) => Navigator.of(context).pop(result);
+  /// Leave the review with [result] — one-shot: a double tap on Done /
+  /// Scan Again / Continue scanning pops exactly one route (the second
+  /// call is dropped once the first pop has begun).
+  void _pop(ReviewResult result) {
+    if (_popped) return;
+    _popped = true;
+    Navigator.of(context).pop(result);
+  }
 
   /// System back / the AppBar back arrow: the scan is already saved on disk,
   /// so leaving is a choice between outcomes, not a dismissal. The safer
@@ -157,16 +191,24 @@ class _ReviewScreenState extends State<ReviewScreen>
         },
       );
 
-  /// "Export PDF report" action: render the mesh preview (best-effort — a
-  /// render failure costs the image, not the report), build the PDF from the
-  /// SAME [CaptureReport] the Report tab shows, hand it to the native folder
-  /// picker like the review bundle, and report the outcome in a snackbar.
-  /// Every step is guarded: an error never leaves the screen stuck, and
-  /// nothing touches the context after an await without a [mounted] check.
+  /// "Export PDF report" action: ask whether the scan's GPS position may be
+  /// printed (the SAME opt-in switch the review bundle uses — off by
+  /// default, disabled without a geotag), then render the mesh preview
+  /// (best-effort — a render failure costs the image, not the report), build
+  /// the PDF from the SAME [CaptureReport] the Report tab shows, hand it to
+  /// the native folder picker like the review bundle, and report the outcome
+  /// in a snackbar. Every step is guarded: an error never leaves the screen
+  /// stuck, and nothing touches the context after an await without a
+  /// [mounted] check. Dismissing the ask exports nothing.
   Future<void> _exportPdfReport() async {
     if (_exportingPdf) return;
     setState(() => _exportingPdf = true);
     try {
+      // Location is opt-in for exports, exactly like the review bundle: the
+      // ask comes FIRST (a dismissal cancels the whole export, quietly).
+      final includeLocation = await _askPdfIncludeLocation();
+      if (includeLocation == null || !mounted) return;
+
       // Best-effort preview: off-screen render of the same mesh the 3D tab
       // shows. Bounded so a wedged renderer cannot hold the spinner forever;
       // any failure just means the PDF ships without the image.
@@ -187,6 +229,7 @@ class _ReviewScreenState extends State<ReviewScreen>
         previewPng: previewPng,
         scanName: widget.scan.name,
         createdAt: widget.scan.createdAt,
+        includeLocation: includeLocation,
       );
       if (!mounted) return;
 
@@ -211,6 +254,87 @@ class _ReviewScreenState extends State<ReviewScreen>
     } finally {
       if (mounted) setState(() => _exportingPdf = false);
     }
+  }
+
+  /// The PDF's location ask: the same "Include GPS location" switch the
+  /// review bundle sheet uses — off by default, disabled (with an honest
+  /// "No location recorded") when the scan carries no geotag. Resolves
+  /// true/false on confirm, null when the sheet was dismissed (nothing is
+  /// built or written).
+  Future<bool?> _askPdfIncludeLocation() {
+    final hasGeo = widget.scan.geo != null;
+    var include = false;
+    final tt = Theme.of(context).textTheme;
+    final cs = Theme.of(context).colorScheme;
+    return showModalBottomSheet<bool>(
+      context: context,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              Insets.l,
+              Insets.m,
+              Insets.l,
+              Insets.l,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Export PDF report',
+                        style: tt.titleLarge
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    // Close affordance: pops null — nothing is built or
+                    // written (same as the review bundle's sheet).
+                    IconButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
+                ),
+                Text(
+                  'Choose whether the report includes the scan’s GPS '
+                  'position.',
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                // The SAME opt-in the review bundle's sheet offers.
+                SwitchListTile(
+                  value: include,
+                  onChanged: hasGeo
+                      ? (v) => setSheetState(() => include = v)
+                      : null,
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(
+                    hasGeo ? Icons.location_on : Icons.location_off_outlined,
+                  ),
+                  title: const Text('Include GPS location'),
+                  subtitle: Text(
+                    hasGeo
+                        ? "Adds the scan's GPS position to the report"
+                        : 'No location recorded',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(sheetContext).pop(include),
+                  child: const Text(
+                    'Build PDF',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
