@@ -20,6 +20,9 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ **v0.11.0** — Vectorize Phase 3: live overlay drawing and drift
   handling (Android); fixes from a full code review, including lost
   recordings at scan start.
+- ✅ **v0.12.0** — corridor fixes measured on a real recording (Room cutoff
+  64, fitter searches unassigned points and merges surfaces, live fit from
+  the first second).
 - ✅ **v0.8.0** — scan precision fixes, per-preset processing, 'Straighten walls'
   (with undo), opt-in 'Flatter walls' switch, report Accuracy section.
   Open: seam correction from loop drift, larger voxel grid, range-limit
