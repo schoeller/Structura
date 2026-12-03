@@ -390,3 +390,73 @@ provisional objects (sourcePass: live)  ──discarded at finish──
   gate), plus the capture-screen HUD tests (flag on → verdict line + Details;
   flag off → nothing) and the setup-sheet switch tests (Room + Android
   only).
+
+## Vectorize Phase 3 — live overlay drawing + drift handling
+
+The third vectorize phase: the Phase 2 provisional objects are DRAWN in the
+capture view as translucent overlays (per-class colours, opacity following
+confidence, Android only — iOS deferred by the owner), and drift is handled
+per the brief's accepted behaviours: detected + disclosed during the scan,
+corrected at finish. Decision D3 (DECISIONS.md) records the shipped variant.
+Flag OFF / iOS / older builds stay byte-identical: nothing is sent, nothing
+changes.
+
+```
+Phase 2 worker output (lib/vectorize/live_fit.dart, immutable list)
+        │  ONE payload per fit + one per staleness transition (dim changes)
+        ▼
+lib/vectorize/live_overlay.dart   buildLiveOverlay(objects, staleIds)
+        │   — PURE DART: outlines concatenated per object in the scan world
+        │   frame (Float32List XYZ), Int32List counts, Int32List classCodes
+        │   (0 ground, 1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane),
+        │   alphas = confidence × kLiveOverlayAlphaFactor (0.6), ×
+        │   kLiveOverlayStaleAlphaFactor (0.35) when the object's id is in
+        │   staleIds; non-provisional / <3-vertex / non-finite objects are
+        │   skipped; empty payload = CLEAR the overlay; deterministic
+        ▼
+CaptureChannel.setLiveOverlay (method `setLiveOverlay` on
+        │   `structura/capture`, lib/capture/capture_channel.dart) — a no-op
+        │   in simulate mode; MissingPluginException (iOS / old builds) is
+        │   silent, PlatformException (e.g. 'invalid-overlay') is logged
+        │   ONCE per process then swallowed — the HUD never breaks
+        ▼
+native Android capture view renderer (the overlay drawing itself)
+```
+
+Drift handling (all thresholds named constants in live_overlay.dart, logged
+in DECISIONS.md D3, unvalidated until device-tested):
+
+- Tracking lost (`trackingLost`, or ARKit's `limitedTracking`, from the
+  typed event `state`): ALL live objects go stale — dimmed via
+  `_overlayStaleIds`, Details shows "provisional — tracking lost,
+  refitting". On return, the next snapshot re-fits WITHOUT the warm start
+  (`_refitWithoutWarmStart`); staleness clears when that fit lands.
+- Region change: an object whose inlierCount moved between consecutive fits
+  by more than `kLiveOverlayUpdatedRelativeChange` (0.25, relative) is
+  labelled "updated" in Details ("N of M updated since the last fit") —
+  kept, not dimmed.
+- Loop seam: a `loopClosed` event with driftMeters above
+  `kLiveOverlayLoopSeamDriftMeters` (0.10 m) marks everything stale, forces
+  one bounded clean re-fit, and shows the one-shot guidance line
+  "Loop closed: the scan’s ends are X cm apart — objects near the seam are
+  being refitted." (priority: voxel-grid warning > seam line > stabilized
+  guidance). Detect + disclose only (D3): no live duplication check; the
+  correction is the existing DeDrift path at finish. Closures at or below
+  the threshold change nothing live.
+- Finish: `ScanProcessor.process(..., vectorizePlanes: liveVectorize)` runs
+  the authoritative post-capture fit; live objects are discarded; the
+  report's Accuracy section carries `liveProvisionalSummary`
+  ("Objects shown live during capture were provisional — the vector rows
+  above are the final re-fit."), rendered by the Report tab AND the PDF.
+- The overlay is cleared (empty payload) on finish, cancel, pause, error
+  and dispose.
+
+- Tests: `test/live_overlay_test.dart` (payload building: concatenation,
+  class codes, alpha factors, skip rules, empty/clear, determinism,
+  toChannelArgs keys, the updated-ids rule), `test/capture_live_overlay_test.dart`
+  (overlay sent once per fit via the injectable sender; cleared on
+  pause/finish/dispose; tracking loss → dim + Details note + clean re-fit;
+  large seam → dim + line + clean re-fit; small seam → nothing; finish →
+  overlay cleared and the post-capture fit persisted as the authoritative
+  final objects), plus the Phase 3 report row in
+  `test/capture_report_test.dart`.

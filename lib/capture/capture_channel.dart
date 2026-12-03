@@ -8,6 +8,7 @@ import 'package:vector_math/vector_math_64.dart';
 
 import '../model/scan.dart';
 import '../vectorize/live_fit.dart' show LivePlaneSeed;
+import '../vectorize/live_overlay.dart';
 import 'self_test.dart';
 import 'synthetic_scan.dart';
 
@@ -318,6 +319,35 @@ class CaptureChannel {
   /// Discard the session entirely.
   Future<void> cancel() =>
       simulate ? Future<void>.value() : _method.invokeMethod('cancel');
+
+  /// Whether a [setLiveOverlay] failure was already logged — the log-once
+  /// guard below keeps a broken native overlay from spamming the console at
+  /// ~1 Hz (one line per fit would be noise, not diagnostics).
+  bool _liveOverlayFaultLogged = false;
+
+  /// Push one live-overlay frame (Phase 3) to the native capture view: the
+  /// provisional objects' outlines, class codes and opacities in the scan
+  /// world frame — see lib/vectorize/live_overlay.dart for the exact wire
+  /// contract. Empty points CLEARS the native overlay.
+  ///
+  /// Never throws into the UI: [MissingPluginException] (iOS, or an older
+  /// Android build without the overlay method) is silent — the HUD works
+  /// without the overlay — and a [PlatformException] (e.g.
+  /// `invalid-overlay`) is logged exactly ONCE per process, then swallowed.
+  /// A no-op in simulate mode (there is no native view to draw on).
+  Future<void> setLiveOverlay(LiveOverlayPayload payload) async {
+    if (simulate) return;
+    try {
+      await _method.invokeMethod('setLiveOverlay', payload.toChannelArgs());
+    } on MissingPluginException {
+      // iOS / old builds: no overlay method — silence is the contract.
+    } on PlatformException catch (e) {
+      if (!_liveOverlayFaultLogged) {
+        _liveOverlayFaultLogged = true;
+        debugPrint('setLiveOverlay failed (logged once): $e');
+      }
+    }
+  }
 
   /// Live events during capture (coverage %, incremental mesh, frame count). In
   /// [simulate] mode, a synthetic coverage ramp drives the progress ring so the

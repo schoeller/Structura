@@ -301,6 +301,11 @@ List<pw.Widget> _reportWidgets(
     // fitting, when it first judged the scan complete (or that it never
     // did). Same row the Report tab shows.
     if (r.liveFitSummary != null) ('Live fit', r.liveFitSummary!),
+    // Phase 3: the provisional-objects disclosure — the live drawing was
+    // provisional and discarded; the vector rows are the final re-fit.
+    // Same row the Report tab shows.
+    if (r.liveProvisionalSummary != null)
+      ('Live objects', r.liveProvisionalSummary!),
   ]);
 
   section('Geotagging', [

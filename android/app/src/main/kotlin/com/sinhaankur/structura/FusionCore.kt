@@ -305,6 +305,14 @@ class CaptureSettings(
      */
     val rejectStalePoseDepthPairs: Boolean = true,
     val integrationMode: IntegrationMode = IntegrationMode.RAY_BAND,
+    /**
+     * LIVE VECTORIZE (Phase 2/3): how many INTEGRATED frames pass between two
+     * live snapshots (the inset preview AND, flag ON, the live-fit event).
+     * Recorded in the STR1 settings block since version 3 so a replay emits
+     * the same snapshot sequence live produced; recordings older than that
+     * read as [DEFAULT_LIVE_SNAPSHOT_FRAMES].
+     */
+    val liveSnapshotFrames: Int = DEFAULT_LIVE_SNAPSHOT_FRAMES,
 ) {
     init {
         require(voxelSizeMeters > 0f) { "voxelSizeMeters must be positive" }
@@ -319,6 +327,7 @@ class CaptureSettings(
         require(edgeThresholdRelative >= 0f) { "edgeThresholdRelative must be >= 0" }
         require(edgeThresholdMinMeters >= 0f) { "edgeThresholdMinMeters must be >= 0" }
         require(missingConfidenceWeight in 0f..1f) { "missingConfidenceWeight out of range" }
+        require(liveSnapshotFrames >= 1) { "liveSnapshotFrames must be >= 1" }
     }
 
     /** Distance-scaled depth-edge threshold at depth [z] (metres). */
@@ -326,6 +335,15 @@ class CaptureSettings(
         maxOf(edgeThresholdMinMeters, edgeThresholdRelative * z)
 
     companion object {
+        /**
+         * LIVE VECTORIZE snapshot cadence — the pre-existing inset snapshot
+         * rate (every 30th INTEGRATED frame, ≈1 s at 30 fused fps), named by
+         * the Phase 2 channel contract and shared by live capture ([ScanFusion]),
+         * the STR1 recording settings and the replay. Unvalidated until
+         * device-tested.
+         */
+        const val DEFAULT_LIVE_SNAPSHOT_FRAMES = 30
+
         /**
          * The canonical mode-string → settings mapping — the single source of
          * truth behind the plugin's `start` handling (which currently builds
@@ -406,6 +424,7 @@ class CaptureSettings(
         b.append(",\"missingConfidenceWeight\":$missingConfidenceWeight")
         b.append(",\"rejectStalePoseDepthPairs\":$rejectStalePoseDepthPairs")
         b.append(",\"integrationMode\":\"$integrationMode\"")
+        b.append(",\"liveSnapshotFrames\":$liveSnapshotFrames")
         b.append("}")
         return b.toString()
     }
@@ -1753,4 +1772,159 @@ object LiveVectorizeCodec {
     /** The five live keys, for tests and flag-OFF assertions. */
     val liveKeys: Set<String> = setOf(
         "liveSeq", "livePointCount", "livePoints", "livePlaneCount", "livePlanes")
+}
+
+// ── LIVE VECTORIZE overlay (Phase 3): the provisional-object drawing pass ────
+
+/**
+ * One immutable live-overlay snapshot (Phase 3 GOAL A): the provisional plane
+ * objects the Phase 2 worker fitted, handed to the native renderer as closed
+ * world-space outlines to draw as translucent polygons anchored in the scan's
+ * (== the ARCore session's) coordinate frame. Published WHOLESALE by the
+ * platform thread via the `setLiveOverlay` channel method and read every
+ * frame by the GL thread — the arrays are never mutated after construction.
+ */
+class LiveOverlayObjects(
+    /** XYZ triples in metres, scan world frame, concatenated per object. */
+    val points: FloatArray,
+    /** Closed-outline vertex count per object (drawn in array order). */
+    val counts: IntArray,
+    /** Per-object class code — see [LiveOverlayCodec] CLASS_* constants. */
+    val classCodes: IntArray,
+    /** Per-object opacity 0..1 (derived from fit confidence by Dart). */
+    val alphas: FloatArray,
+) {
+    val objectCount: Int get() = counts.size
+
+    /** True when nothing would be drawn (no objects, or none with a drawable
+     *  outline — degenerate outlines of fewer than 3 vertices are skipped). */
+    val isBlank: Boolean
+        get() {
+            for (n in counts) if (n >= 3) return false
+            return true
+        }
+
+    /** Float offset of object [index]'s first vertex inside [points]. */
+    fun pointOffset(index: Int): Int {
+        var floats = 0
+        for (i in 0 until index) floats += counts[i]
+        return floats * 3
+    }
+
+    /** Triangles the fan triangulation yields for object [index] (n−2, 0 for
+     *  degenerate outlines). Winding: vertex 0, i, i+1 — see
+     *  [LiveOverlayCodec.fanIndices]. */
+    fun triangleCount(index: Int): Int = (counts[index] - 2).coerceAtLeast(0)
+}
+
+/**
+ * The pure pieces of the Phase 3 `setLiveOverlay` channel contract: strict
+ * payload validation (every rejection is typed, never a silent redraw), the
+ * fan-triangulation index pattern the renderer uploads, and the per-class
+ * colour table. No Android, no ARCore — fully JVM-tested.
+ */
+object LiveOverlayCodec {
+
+    /** The MethodChannel error code for any rejected overlay payload. */
+    const val ERROR_INVALID = "invalid-overlay"
+
+    /** Class codes of the channel contract. */
+    const val CLASS_GROUND = 0
+    const val CLASS_ROAD = 1
+    const val CLASS_WALL = 2
+    const val CLASS_SHEET_PILE = 3
+    const val CLASS_UNCLASSIFIED_PLANE = 4
+
+    /**
+     * Global overlay opacity multiplier — every object's own alpha (from its
+     * fit confidence) is multiplied by this so the camera image stays
+     * readable underneath. Unvalidated until device-tested.
+     */
+    const val OVERLAY_ALPHA = 0.45f
+
+    // Per-class base colours as linear sRGB floats 0..1 (shared instances —
+    // treat as read-only). The wall cyan is the brand colour 0x4CC2FF.
+    val COLOR_GROUND = floatArrayOf(0.298f, 0.686f, 0.314f)          // green-ish
+    val COLOR_ROAD = floatArrayOf(0.38f, 0.38f, 0.38f)               // dark grey
+    val COLOR_WALL = floatArrayOf(
+        0x4C / 255f, 0xC2 / 255f, 0xFF / 255f)                       // brand cyan 0x4CC2FF
+    val COLOR_SHEET_PILE = floatArrayOf(1.000f, 0.757f, 0.043f)      // amber
+    val COLOR_UNCLASSIFIED = floatArrayOf(1f, 1f, 1f)                // white
+
+    /** Colour of one class; ANY unknown code draws as unclassified white. */
+    fun classColour(classCode: Int): FloatArray = when (classCode) {
+        CLASS_GROUND -> COLOR_GROUND
+        CLASS_ROAD -> COLOR_ROAD
+        CLASS_WALL -> COLOR_WALL
+        CLASS_SHEET_PILE -> COLOR_SHEET_PILE
+        else -> COLOR_UNCLASSIFIED
+    }
+
+    /**
+     * Validate one overlay payload EXACTLY as the channel contract demands:
+     * every argument present and of the right type, per-object arrays of
+     * equal length, points a multiple of three with sum(counts)·3 == size,
+     * every count non-negative, every value finite. Any violation throws
+     * [InvalidOverlay] → the plugin answers `invalid-overlay` and does NOT
+     * touch what is currently drawn. An EMPTY payload (no points, or every
+     * count zero) is VALID and simply draws nothing (a clear).
+     */
+    fun parse(
+        points: FloatArray?,
+        counts: IntArray?,
+        classCodes: IntArray?,
+        alphas: FloatArray?,
+    ): LiveOverlayObjects {
+        if (points == null || counts == null || classCodes == null || alphas == null) {
+            throw InvalidOverlay("setLiveOverlay requires points, counts, classCodes and alphas")
+        }
+        if (counts.size != classCodes.size || counts.size != alphas.size) {
+            throw InvalidOverlay(
+                "overlay arrays disagree: ${counts.size} counts, " +
+                    "${classCodes.size} classCodes, ${alphas.size} alphas")
+        }
+        if (points.size % 3 != 0) {
+            throw InvalidOverlay("overlay points must be XYZ triples, got ${points.size} floats")
+        }
+        var vertexSum = 0L
+        for (c in counts) {
+            if (c < 0) throw InvalidOverlay("negative outline count")
+            vertexSum += c
+        }
+        if (vertexSum * 3 != points.size.toLong()) {
+            throw InvalidOverlay(
+                "sum(counts)·3 must equal points.size: ${vertexSum}·3 vs ${points.size}")
+        }
+        for (f in points) {
+            if (!f.isFinite()) throw InvalidOverlay("non-finite overlay point")
+        }
+        for (a in alphas) {
+            if (!a.isFinite()) throw InvalidOverlay("non-finite overlay alpha")
+        }
+        return LiveOverlayObjects(points, counts, classCodes, alphas)
+    }
+
+    /** The typed rejection behind `result.error("invalid-overlay")`. */
+    class InvalidOverlay(message: String) : IllegalArgumentException(message)
+
+    /**
+     * Fan-triangulation of a CLOSED outline of [n] vertices in order: the
+     * triangles (0, i, i+1) for i in 1 until n−1 — exactly n−2 triangles, the
+     * winding the renderer uploads (culling is off, so fill is winding-
+     * independent; the pattern is pinned by tests and shared by the upload
+     * loop in ArDepthRenderer). Returns 3·(n−2) vertex indices, fewer than 3
+     * vertices → an empty array.
+     */
+    fun fanIndices(n: Int): IntArray {
+        if (n < 3) return IntArray(0)
+        val out = IntArray((n - 2) * 3)
+        var o = 0
+        for (i in 1 until n - 1) {
+            out[o] = 0
+            out[o + 1] = i
+            out[o + 2] = i + 1
+            o += 3
+        }
+        return out
+    }
 }

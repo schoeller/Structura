@@ -131,7 +131,6 @@ class ScanFusion(
     @Volatile private var recordingRequested = false
 
     private val coverageBudget = 250_000
-    private val previewBudget = 300_000
     private var framesSinceProgress = 0
     private var framesSinceSnapshot = 0
 
@@ -506,13 +505,13 @@ class ScanFusion(
     }
 
     private fun maybeEmitSnapshot() {
-        if (++framesSinceSnapshot < liveSnapshotFrames) return
+        if (++framesSinceSnapshot < settings.liveSnapshotFrames) return
         framesSinceSnapshot = 0
         val l = snapshotListener
         val live = liveVectorize && liveListener != null
         if (l == null && !live) return
         if (grid.voxels.isEmpty) return
-        val (data, count) = SurfaceExtractor.snapshotSurface(grid, previewBudget)
+        val (data, count) = SurfaceExtractor.snapshotSurface(grid, SNAPSHOT_SURFACE_BUDGET)
         if (count > 0) {
             if (l != null) {
                 val payload = if (data.size == count * 6) data else data.copyOf(count * 6)
@@ -655,9 +654,20 @@ class ScanFusion(
         /**
          * LIVE VECTORIZE snapshot cadence — the pre-existing inset snapshot
          * rate (every 30th INTEGRATED frame, ≈1 s at 30 fused fps), named by
-         * the Phase 2 channel contract. Unchanged when the flag is off.
+         * the Phase 2 channel contract. The single source of truth is
+         * [CaptureSettings.DEFAULT_LIVE_SNAPSHOT_FRAMES]; the per-session
+         * cadence actually applied is `settings.liveSnapshotFrames`, which is
+         * also what the STR1 recording stores for the replay (Phase 3).
          */
-        const val liveSnapshotFrames = 30
+        const val liveSnapshotFrames = CaptureSettings.DEFAULT_LIVE_SNAPSHOT_FRAMES
+
+        /**
+         * Surface-sample budget of the shared preview snapshot (points) — the
+         * decimation input [LiveVectorizeCodec] then thins to the live point
+         * budget. Shared with [FusionReplay] so a replay builds snapshot
+         * bytes IDENTICAL to the live inset/live-event path.
+         */
+        const val SNAPSHOT_SURFACE_BUDGET = 300_000
 
         /** Worker backlog limit — accepted frames beyond this are DROPPED (and
          *  counted), matching the real-time-first contract of the capture UI. */

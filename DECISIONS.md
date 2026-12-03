@@ -156,3 +156,61 @@ discarded and the post-capture fit stays authoritative; the scan records
 only its FIRST "enough" moment (`liveFitEnoughSeconds` in
 processMetricsJson, with `liveVectorize: true`) so the report can state how
 long the scan took to reach it — or that it never did.
+
+## Vectorize Phase 3 — live overlay drawing + drift handling (this session)
+
+### D3 — which live drift variant shipped: detect + disclose live, correct at finish
+**Agent default, pending owner.** The brief (Phase 3 step 4b) allowed either
+applying the density-normalized duplication check to a live window, or
+detect + disclose with correction only at finish. The DETECT + DISCLOSE
+variant shipped: the duplication check does NOT run live in this phase. On a
+loop closure whose measured seam offset exceeds
+`kLiveOverlayLoopSeamDriftMeters` (0.10 m), ALL live objects are marked
+stale (dimmed), the next snapshot re-fits them WITHOUT the warm start (one
+bounded re-fit), and ONE guidance line names the measured seam. The
+correction itself stays where it is proven: at finish, through the existing
+DeDrift analysis/merge path and the report's loop row. Small closures (≤ the
+threshold) ride the existing Details/report rows alone.
+
+### Staleness rules (drift handling 4a) and overlay send policy
+All constants in lib/vectorize/live_overlay.dart — **unvalidated until
+device-tested**:
+
+| Constant | Value | Role |
+|---|---|---|
+| `kLiveOverlayAlphaFactor` | 0.6 | drawn alpha = object confidence × this (opacity follows confidence, never 1.0) |
+| `kLiveOverlayStaleAlphaFactor` | 0.35 | extra factor while an object is stale (tracking lost or seam re-fit pending) — dimmed, never hidden |
+| `kLiveOverlayUpdatedRelativeChange` | 0.25 | an object whose inlierCount changed between consecutive fits by MORE than this fraction is labelled "updated" in Details (region moved). Kept, not dropped, NOT dimmed |
+| `kLiveOverlayLoopSeamDriftMeters` | 0.10 m | seam offsets above this mark everything stale + one clean re-fit + the guidance line; at or below, disclosure only |
+| `kLiveOverlayMinOutlineVertices` | 3 | a drawable object needs a closed (≥ triangle) outline |
+
+- Tracking lost: the typed capture state `trackingLost` (or ARKit's
+  `limitedTracking`) marks ALL live objects stale; Details says
+  "provisional — tracking lost, refitting". When tracking RETURNS, the next
+  snapshot re-fits WITHOUT the warm start (the stale objects must not seed
+  the fit that replaces them); staleness clears only once that fresh fit
+  lands.
+- Overlay sends: at most ONE per live fit, plus one per staleness
+  TRANSITION (tracking lost / seam closed — so a dim-factor change actually
+  reaches the renderer). Cleared (empty payload) on finish, cancel, pause,
+  error, and dispose.
+- The payload (lib/vectorize/live_overlay.dart, pure Dart) carries, per
+  object in fit order: the closed outline in the scan world frame
+  (Float32List XYZ), the outline vertex count, the class code (0 ground,
+  1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane), and the alpha.
+  Non-provisional objects, outlines under three vertices and non-finite
+  coordinates are skipped — never a crash. Empty points CLEAR the native
+  overlay; mismatched lengths answer PlatformException('invalid-overlay'),
+  which the Dart side logs once and swallows (as is MissingPluginException —
+  iOS and older Android builds simply draw no overlay; the HUD is unaffected,
+  and the overlay is Android-only this phase per the owner's deferral).
+
+### Finish (drift handling 4c)
+When live fitting was on for the scan, the capture screen runs the
+post-capture plane fit (`ScanProcessor.process` with `vectorizePlanes:
+true`), so the final objects persisted beside the scan are authoritative;
+the live (provisional) objects are discarded. The report discloses the
+handover with one fixed Accuracy row —
+"Objects shown live during capture were provisional — the vector rows above
+are the final re-fit." (`CaptureReport.liveProvisionalSummary`, shown by the
+Report tab AND the PDF, `liveFitActive`-gated like the Live fit row).
