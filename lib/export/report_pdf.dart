@@ -292,6 +292,11 @@ List<pw.Widget> _reportWidgets(
       'Depth usable (share of tracked time)',
       CaptureReport.formatRatio01(r.depthAvailability),
     ),
+    // Vector objects (flag ON only): the SAME rows the Report tab shows —
+    // one per fitted plane plus the summary line. "Fit residual" wording,
+    // never "accuracy".
+    for (final v in r.vectorRows) (v.label, v.value),
+    if (r.vectorSummary != null) ('Vector objects', r.vectorSummary!),
   ]);
 
   section('Geotagging', [

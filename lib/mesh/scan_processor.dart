@@ -3,6 +3,9 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../model/scan.dart';
+import '../vectorize/plane_fit.dart';
+import '../vectorize/plane_objects.dart';
+import '../vectorize/persistence.dart';
 import 'dedrift.dart';
 import 'optimize.dart';
 
@@ -41,12 +44,22 @@ class ScanProcessor {
   ///
   /// Metadata (loop, geo, calibration, planes) is carried through UNCHANGED.
   /// Safe on an empty scan (returns it untouched).
+  ///
+  /// With [vectorizePlanes] (default OFF), ONE extra pass runs AFTER the
+  /// existing operations: [fitPlanes] fits parametric plane objects to the
+  /// PROCESSED mesh, seeded from the scan's detected planes, and the result
+  /// rides on the scan as [Scan.primitives] (persisted as the versioned
+  /// `primitives.json` sidecar at save time). The flag OFF changes nothing —
+  /// the output is byte-identical (test/vectorize_flagoff_golden_test.dart).
+  /// The scan's voxel size comes from the diagnostics'
+  /// `settings.voxelSizeMeters` when present, else the fitter's default.
   static Future<Scan> process(
     Scan scan, {
     void Function(ProcessStage stage)? onStage,
     void Function(double factor, bool merged)? onDrift,
     void Function(ProcessMetrics metrics)? onMetrics,
     bool autoDeDrift = false,
+    bool vectorizePlanes = false,
   }) async {
     if (scan.mesh.isEmpty) {
       onStage?.call(ProcessStage.done);
@@ -88,6 +101,29 @@ class ScanProcessor {
       normals: result.normals,
       colors: result.colors.isEmpty ? null : result.colors,
     );
+
+    // Vectorize pass (flag OFF → skipped entirely): fit the plane objects on
+    // the PROCESSED mesh, seeded from the scan's detected planes. Straighten
+    // shares these same fitted planes (owner decision D4 — fitting IS
+    // straightening), so the objects and the straightened mesh agree by
+    // construction. Pure Dart and deterministic; the processed mesh here is
+    // small enough that the pass runs in the order of milliseconds.
+    List<PrimitiveObject>? primitives;
+    if (vectorizePlanes && !resultMesh.isEmpty) {
+      final options = PlaneFitOptions()
+        ..voxelSizeMeters = voxelSizeFromDiagnosticsJson(scan.diagnosticsJson);
+      final fit = fitPlanes(
+        resultMesh,
+        scan.planes,
+        options: options,
+        provisional: false,
+        sourcePass: FitSource.finalPass,
+        fittedMesh: FittedMesh.processed,
+        scanId: scan.id,
+      );
+      primitives = List.unmodifiable(fit.objects);
+    }
+
     return Scan(
       id: scan.id,
       createdAt: scan.createdAt,
@@ -103,6 +139,7 @@ class ScanProcessor {
       diagnosticsJson: scan.diagnosticsJson,
       recordingPath: scan.recordingPath,
       mesh: resultMesh,
+      primitives: primitives,
     );
   }
 

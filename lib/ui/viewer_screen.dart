@@ -11,6 +11,8 @@ import '../mesh/scan_processor.dart';
 import '../mesh/straighten.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
+import '../vectorize/persistence.dart';
+import '../vectorize/plane_objects.dart';
 import 'mesh_view.dart';
 import 'theme.dart';
 
@@ -84,6 +86,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// Distance of the last completed measurement (metres) — the anchor for
   /// reference-distance scale calibration (§6.3).
   double? _lastMeasure;
+
   // Cloud-only scans (Android before meshing lands) render in points mode;
   // solid/wire/heatmap need triangles, so they start disabled.
   late ShadeMode _mode =
@@ -92,6 +95,33 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
   late DriftReport _drift = DeDrift.analyze(_scan.mesh);
+
+  /// The scan's fitted vector objects (empty when the vectorize flag was
+  /// OFF or the scan predates the sidecar).
+  List<PrimitiveObject> get _vectorObjects => _scan.primitives ?? const [];
+
+  /// The D2 road tag: mark the object at [index] as a road (or clear the
+  /// tag), then persist — the sidecar's objects are re-written and the tag
+  /// flows into the report and the DXF/IFC exports.
+  Future<void> _setRoadTag(int index, bool tagged) async {
+    final objects = List<PrimitiveObject>.of(_vectorObjects);
+    if (index < 0 || index >= objects.length) return;
+    final o = objects[index];
+    if (tagged && !canTagAsRoad(o)) return; // ground/unclassified only
+    objects[index] =
+        tagged ? withVectorClass(o, VectorClass.road) : withoutRoadTag(o);
+    setState(() => _scan.primitives = objects);
+    try {
+      await ScanStore.save(_scan);
+      _toast(
+        tagged
+            ? 'Tagged as road — the report and exports reflect it'
+            : 'Road tag removed',
+      );
+    } catch (_) {
+      // Unsaved (simulated) scan: in-memory only is fine.
+    }
+  }
 
   /// The pre-straightening state, kept in memory when this session ran
   /// "Straighten walls" — Undo's first choice. The on-disk backup
@@ -384,6 +414,81 @@ class _ViewerScreenState extends State<ViewerScreen> {
                             fontSize: 11,
                           ),
                         ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: Insets.m),
+          ],
+          // Vector objects (vectorizePlanes ON): the fitted planes with the
+          // D2 road tag — the user marks a ground/unclassified plane as
+          // "Road" (roads lie at ground level, so geometry alone cannot
+          // separate them; no auto-classification until the ML phase).
+          if (_vectorObjects.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+              child: Theme(
+                data: Theme.of(context)
+                    .copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  title: Text(
+                    'Vector objects (${_vectorObjects.length})',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Fitted planes — tag a surface as road for the report '
+                    'and exports',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 12,
+                    ),
+                  ),
+                  children: [
+                    for (var i = 0; i < _vectorObjects.length; i++)
+                      ListTile(
+                        dense: true,
+                        leading: Icon(
+                          _vectorObjects[i].cls == VectorClass.road
+                              ? Icons.route
+                              : Icons.rectangle_outlined,
+                          size: 20,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                        title: Text(
+                          '${vectorClassLabel(_vectorObjects[i].cls)} — '
+                          '${_fmt(_vectorObjects[i].inlierCount)} inliers · '
+                          'fit residual '
+                          '${_vectorObjects[i].rmsMm.toStringAsFixed(1)} mm',
+                        ),
+                        subtitle: Text(
+                          '${_vectorObjects[i].provisional ? 'provisional' : 'final'}'
+                          ' · '
+                          '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                          style: TextStyle(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                            fontSize: 11,
+                          ),
+                        ),
+                        trailing: canTagAsRoad(_vectorObjects[i])
+                            ? TextButton(
+                                onPressed:
+                                    _busy ? null : () => _setRoadTag(i, true),
+                                child: const Text('Tag as road'),
+                              )
+                            : (_vectorObjects[i].cls == VectorClass.road
+                                ? TextButton(
+                                    onPressed: _busy
+                                        ? null
+                                        : () => _setRoadTag(i, false),
+                                    child: const Text('Remove road tag'),
+                                  )
+                                : null),
                       ),
                   ],
                 ),

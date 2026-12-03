@@ -509,6 +509,11 @@ class _ReviewScreenState extends State<ReviewScreen>
                 'Depth usable (share of tracked time)',
                 CaptureReport.formatRatio01(r.depthAvailability),
               ),
+              // Vector objects (flag ON only): one honest row per fitted
+              // plane + the summary line — the same values the PDF prints.
+              for (final v in r.vectorRows) _Row(v.label, v.value),
+              if (r.vectorSummary != null)
+                _Row('Vector objects', r.vectorSummary!),
             ],
           ),
           _Section(

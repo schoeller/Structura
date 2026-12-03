@@ -67,8 +67,17 @@ void main() {
       // world vertices survive the round-trip into the entity records
       expect(dxf, contains('0.2000'));
       expect(dxf, contains('2.2000'));
-      // the closed flag (70 = 1) is set on the polyline
-      expect(RegExp(r'70\n1').hasMatch(dxf), true);
+      // R12 3D polyline: POLYLINE flag 70 = 9 (bit 1 closed + bit 8 3D) and
+      // every VERTEX flagged 32 — a 2D polyline would flatten the heights.
+      final records = _dxfRecords(dxf);
+      final poly = records.firstWhere((r) => r.$1 == 'POLYLINE').$2;
+      expect(_group(poly, 70), '9');
+      final vertexFlags = [
+        for (final r in records)
+          if (r.$1 == 'VERTEX') _group(r.$2, 70),
+      ];
+      expect(vertexFlags, everyElement('32'));
+      expect(vertexFlags, hasLength(4), reason: 'one flag per outline vertex');
     });
 
     test('a legacy plane (no polygon) still exports its extent 3DFACE', () {
@@ -84,6 +93,85 @@ void main() {
       expect(dxf, endsWith('0\nENDSEC\n0\nEOF\n'));
     });
 
+    test('header units + LAYER table: every referenced layer is defined', () {
+      final dxf = MeshExporters.encodeDxfPlanes([wall, legacy]);
+      // units: metres ($INSUNITS 6), metric measurement
+      expect(dxf, contains('\$INSUNITS\n70\n6'));
+      expect(dxf, contains('\$MEASUREMENT\n70\n1'));
+      final records = _dxfRecords(dxf);
+      // LAYER table entries (group 2 = name, 62 = colour, 6 = linetype)
+      final defined = {
+        for (final r in records)
+          if (r.$1 == 'LAYER') _group(r.$2, 2),
+      };
+      expect(defined, containsAll(['STRUCTURA', 'STRUCTURAOutline']));
+      for (final r in records) {
+        if (r.$1 != 'LAYER') continue;
+        expect(_group(r.$2, 70), '0', reason: 'R12 layer flags');
+        expect(_group(r.$2, 6), 'CONTINUOUS');
+        final colour = int.parse(_group(r.$2, 62));
+        expect(colour, inInclusiveRange(1, 255));
+      }
+      // every layer an entity references (group 8) must be defined
+      final referenced = {
+        for (final r in records)
+          if (r.$1 != 'LAYER' && r.$1 != 'TABLE')
+            for (final p in r.$2)
+              if (p.$1 == 8) p.$2,
+      };
+      expect(referenced, isNotEmpty);
+      expect(
+        defined.containsAll(referenced),
+        true,
+        reason: 'entities on undefined layers: '
+            'referenced=$referenced defined=$defined',
+      );
+    });
+
+    test('the 3DFACE extent rectangle follows the plane basis', () {
+      const floor = ScanPlaneInfo(
+        type: 'HORIZONTAL_UPWARD',
+        cx: 0, cy: 0, cz: 0,
+        nx: 0, ny: 1, nz: 0,
+        extentX: 4, extentZ: 3.2,
+        polygonVertices: 4,
+        polygon: [-2, 0, -1.6, 2, 0, -1.6, 2, 0, 1.6, -2, 0, 1.6],
+      );
+      const wall = ScanPlaneInfo(
+        type: 'VERTICAL',
+        cx: 0, cy: 1.3, cz: 1.6,
+        nx: 0, ny: 0, nz: 1,
+        extentX: 4, extentZ: 2.6,
+        polygonVertices: 4,
+        polygon: [-2, 0, 1.6, 2, 0, 1.6, 2, 2.6, 1.6, -2, 2.6, 1.6],
+      );
+      final faces = [
+        for (final r in _dxfRecords(MeshExporters.encodeDxfPlanes([floor, wall])))
+          if (r.$1 == '3DFACE') _faceCorners(r.$2),
+      ];
+      expect(faces, hasLength(2));
+
+      // The wall stands upright: four DISTINCT corners spanning y 0..2.6 at
+      // z 1.6 (the old tangent frame collapsed all four into one point).
+      final wallFace = faces[1];
+      expect(wallFace, hasLength(4), reason: 'corners must be distinct');
+      expect(wallFace, {
+        (-2.0, 0.0, 1.6),
+        (2.0, 0.0, 1.6),
+        (2.0, 2.6, 1.6),
+        (-2.0, 2.6, 1.6),
+      });
+
+      // The floor lies flat: spans world X and world Z like its outline.
+      final floorFace = faces[0];
+      expect(floorFace, {
+        (-2.0, 0.0, -1.6),
+        (2.0, 0.0, -1.6),
+        (2.0, 0.0, 1.6),
+        (-2.0, 0.0, 1.6),
+      });
+    });
+
     test('plane polygon round-trips through scan metadata json', () {
       final back = ScanPlaneInfo.fromJson(wall.toJson());
       expect(back.polygon.length, 12);
@@ -95,3 +183,43 @@ void main() {
     });
   });
 }
+
+/// Parsed group-code/value pairs of the ASCII R12 DXF the encoders write
+/// (strictly alternating `code` / `value` lines).
+List<(int, String)> _dxfPairs(String dxf) {
+  final lines = dxf.split('\n');
+  final pairs = <(int, String)>[];
+  for (var i = 0; i + 1 < lines.length; i += 2) {
+    pairs.add((int.parse(lines[i]), lines[i + 1]));
+  }
+  return pairs;
+}
+
+/// The DXF as records: each (record name, its pairs after the code-0 tag) —
+/// POLYLINE, VERTEX, 3DFACE, LAYER, …
+List<(String, List<(int, String)>)> _dxfRecords(String dxf) {
+  final records = <(String, List<(int, String)>)>[];
+  for (final p in _dxfPairs(dxf)) {
+    if (p.$1 == 0) {
+      records.add((p.$2, []));
+    } else {
+      records.last.$2.add(p);
+    }
+  }
+  return records;
+}
+
+/// The value of group [code] in a record's pairs.
+String _group(List<(int, String)> pairs, int code) =>
+    pairs.firstWhere((p) => p.$1 == code).$2;
+
+/// A 3DFACE's four corners (vtx0..vtx3 = groups 10..13 + 20/30 offsets) as
+/// world-space xyz records.
+Set<(double, double, double)> _faceCorners(List<(int, String)> face) => {
+      for (var i = 10; i <= 13; i++)
+        (
+          double.parse(_group(face, i)),
+          double.parse(_group(face, i + 10)),
+          double.parse(_group(face, i + 20)),
+        ),
+    };

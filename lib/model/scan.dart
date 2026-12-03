@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:vector_math/vector_math_64.dart';
 
+import '../vectorize/plane_objects.dart';
+
 /// The capture quality Structura actually achieved for a scan. We label this
 /// honestly and never present a depth-from-motion scan as LiDAR-clean.
 enum CaptureQuality {
@@ -363,6 +365,7 @@ class Scan {
     this.diagnosticsJson,
     this.recordingPath,
     this.processMetricsJson,
+    this.primitives,
   });
 
   final String id;
@@ -415,6 +418,18 @@ class Scan {
   /// Dart-side processing metrics (weld/islands/decimate before→after counts),
   /// JSON-encoded for persistence. Null on unprocessed scans.
   String? processMetricsJson;
+
+  /// Fitted vector objects (parametric planes) from the Phase-1 vectorize
+  /// pass (`vectorizePlanes` flag, lib/vectorize/). Null when the flag was
+  /// OFF or the scan carries no fit.
+  ///
+  /// Persisted ONLY in the versioned `primitives.json` sidecar beside the
+  /// scan — never in scan.json — so old scans load unchanged and the file is
+  /// the single source of truth for the object model (see
+  /// lib/vectorize/persistence.dart). Missing/corrupt/newer sidecars load as
+  /// null, never throw. The sidecar's header facts (fittedMesh, voxel size,
+  /// point counts) are re-derived at save time from this scan's own state.
+  List<PrimitiveObject>? primitives;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.
