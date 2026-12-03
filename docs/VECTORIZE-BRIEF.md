@@ -1,6 +1,6 @@
 # STRUCTURA VECTORIZE — Agent Master Brief
 # Semantic vectorized civil-engineering objects with live overlay
-# Status: refined direction (v3). Read this file fully before your session task.
+# Status: refined direction (v4). Read this file fully before your session task.
 
 This is the refined version of the owner's brief. Changes from v1 are listed at
 the end so they can be reviewed in one place.
@@ -237,24 +237,55 @@ Phase 1 behind flag `vectorizeCylinders` (default OFF).
    thresholds as named constants.
 Done gate: tests green; flag-OFF golden tests still green.
 
-### Phase 5 — V4 semantic labels (ML, last)
-Files: native packet worker (Android first), STR1 format, Dart VectorizeWorker.
-0. This phase needs a TensorFlow Lite dependency: get the owner's approval
-   before adding it. The model itself is out of scope, so this phase ships no
-   real labels; it delivers the interface, the recording format and the tests.
-1. Run a small quantized instance-segmentation model on the existing camera
-   image inside the native packet worker, using the existing depth-to-pixel
-   map. Store one class byte per pixel, bit-packed.
-2. Extend STR1 recording and replay with the label channel (versioned,
-   backward compatible; old recordings replay without labels).
-3. Labels replace the Phase 1 rule-based classing where they disagree; the
-   rules remain as the fallback when the model is absent or disabled (flag
-   `semanticLabels`, default OFF). Confidence merge rules as named constants.
-4. Recordings with labels double as the training dataset for the civil
-   classes; document the collection workflow in the module. Recordings contain
-   camera images: the existing opt-in and the review-bundle rule (recordings
-   are never bundled) continue to apply.
-Done gate: replay with synthetic masks classifies walls and floor correctly;
+### Phase 5 — Semantic labels from ARCore Scene Semantics (Outdoor, Android)
+Replaces the earlier plan of running a TensorFlow Lite segmentation model: no
+model to train and no new dependency. Scene Semantics is part of the ARCore SDK
+already in use. It works outdoors only, in portrait orientation, and on devices
+that support the Depth API (the Pixel 7a does). It has no iOS equivalent.
+Files named by the session when it starts: the Android capture plugin and
+packet worker, the STR1 format and replay, the Dart fitting code, the exporters.
+Flag `semanticLabels` (default OFF).
+1. Labels: ARCore gives a label and a confidence per camera pixel. The labels
+   are sky, building, tree, road, vehicle, sidewalk, terrain, structure, water,
+   object, person. Google rates sky, building, tree, road and vehicle as more
+   reliable, and sidewalk, terrain, structure, water and object as less
+   reliable.
+2. Carry the label onto geometry: each scan point takes the label of the camera
+   pixel it came from, using the existing depth-to-pixel mapping. Store the
+   per-object label counts (a vote), never the label image per frame.
+3. Classification per object:
+   - The label with a clear majority of an object's points suggests its class.
+   - Geometry overrides the label: a label that contradicts the shape (for
+     example "road" on a vertical plane) makes the object unclassified, and the
+     label is kept as a note.
+   - When no label has a clear majority, the object stays unclassified and the
+     rule-based class (if any) is kept as a note.
+   - Objects classed this way are labelled "suggested by the on-device model"
+     and remain editable by the user.
+   - Minimum majority share and minimum confidence are named constants,
+     unvalidated until device-tested.
+4. Scope: apply to the Outdoor preset only. The API is not intended for indoor
+   scenes. Indoors, and on iOS, the rule-based classification and user tags
+   remain the only source of classes.
+5. IFC mapping for labelled objects (checked against the IFC 4x3 schema):
+   | Label | IFC 4x3 entity |
+   |---|---|
+   | building | near-vertical plane: IfcWall; high near-horizontal plane: IfcRoof; otherwise IfcBuildingElementProxy |
+   | terrain | IfcGeographicElement; IfcEarthworksCut only when the shape is a sloped cut |
+   | road | IfcRoad |
+   | sidewalk | IfcPavement with the object name "Sidewalk" (IfcSidewalk does not exist) |
+   | tree | IfcGeographicElement with the object name "Tree" (IfcVegetation does not exist) |
+   | water | IfcGeographicElement with the object name "Water" (IfcWaterbody does not exist) |
+   | structure | IfcBuildingElementProxy, or IfcBridge where the geometry supports it |
+   | sky, person, vehicle, object | not exported |
+   Verify every entity and type name with an IFC reader before shipping.
+6. STR1 and replay: extend the recording with the per-object label votes and
+   the snapshot cadence (versioned, backward compatible; old recordings replay
+   unchanged).
+7. Tests: synthetic label votes → correct majority class; a contradicting label
+   → unclassified with the label as a note; no majority → rule-based class kept;
+   flag OFF → byte-identical output; IFC entity counts.
+Done gate: replay with synthetic votes classifies a road and a façade correctly;
 old recordings replay unchanged; golden tests green.
 
 ## Future primitives (preview only — not in any current phase)
@@ -311,6 +342,9 @@ finalizing any threshold that affects shipped output)
 - Fitting and "Straighten walls" are one operation sharing the same fitted
   planes (owner's decision).
 - Every detected plane is exported as a vector object, classed or not.
+- Phase 5 now uses ARCore Scene Semantics (Outdoor, Android) instead of a
+  TensorFlow Lite model. The IFC mapping was corrected: IfcSidewalk,
+  IfcVegetation and IfcWaterbody do not exist in IFC 4x3.
 - Live fitting moved ahead of cylinders: it is now Phase 2, so the user can
   judge during a scan whether more scanning is needed. Drawing translucent
   overlays and drift handling follow in Phase 3; cylinders and trenches moved
@@ -324,4 +358,5 @@ finalizing any threshold that affects shipped output)
   for IFC 4x3, to be verified against the schema.
 - Added: persistence of objects, inclusion in the review bundle, which mesh is
   fitted, a cap on live snapshot size, reuse of the existing snapshot path,
-  the TensorFlow Lite dependency approval, and the current file list.
+  and the current file list (the TensorFlow Lite approval was later dropped
+  when Phase 5 moved to ARCore Scene Semantics).
