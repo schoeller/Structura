@@ -359,10 +359,15 @@ void main() {
     // The default sheetPileMinAspectRatio (3.0) targets real device walls;
     // the 4 × 2.5 m synthetic panel is squat (aspect ≈ 1.6), so these runs
     // lower the option to exercise the ripple gate itself. The distance band
-    // is widened to 4.5 cm so the full ±3 cm ripple fits inside it.
+    // is widened to 4.5 cm so the full ±3 cm ripple fits inside it. The
+    // normal gate relaxes to ≈ 45°: the synthetic ripple tilts the grid's
+    // face normals by up to ±43°, so the default 11.5° gate starves the fit
+    // down to a tenth of the wall — and the fitted object would never clear
+    // the fitter's 0.2 sheet-pile confidence floor.
     final opts = PlaneFitOptions()
       ..sheetPileMinAspectRatio = 1.5
-      ..distanceBandVoxels = 1.5;
+      ..distanceBandVoxels = 1.5
+      ..normalDotThreshold = 0.7;
 
     test('rippled 4 × 2.5 m wall → sheetPile with measured ripple', () {
       final r = fitPlanes(
@@ -403,9 +408,14 @@ void main() {
 
     test('default options: 6 × 1.5 m rippled wall → sheetPile, flat → wall',
         () {
+      // Same relaxed normal gate as the group comment above: without it the
+      // rippled grid's ±43° face normals starve the fit below the fitter's
+      // 0.2 sheet-pile confidence floor.
+      final gate = PlaneFitOptions()..normalDotThreshold = 0.7;
       final rippled = fitPlanes(
         _wallScene(6.0, 1.5, rippled: true),
         [_verticalPlaneAt(3, 0.75)],
+        options: gate,
         scanId: 'c3',
       );
       expect(rippled.objects.single.cls, VectorClass.sheetPile);
@@ -415,6 +425,7 @@ void main() {
       final flat = fitPlanes(
         _wallScene(6.0, 1.5, rippled: false),
         [_verticalPlaneAt(3, 0.75)],
+        options: gate,
         scanId: 'c4',
       );
       expect(flat.objects.single.cls, VectorClass.wall);
@@ -565,7 +576,7 @@ void main() {
     test('option defaults match the named constants', () {
       final o = PlaneFitOptions();
       expect(o.normalDotThreshold, 0.98);
-      expect(o.distanceBandVoxels, 1.0);
+      expect(o.distanceBandVoxels, 2.0);
       expect(o.distanceBandMinMeters, 0.02);
       expect(o.voxelSizeMeters, 0.03);
       expect(o.minRegionPoints, 50);
@@ -573,8 +584,8 @@ void main() {
       expect(o.wallMaxTiltDeg, 15.0);
       expect(o.sheetPileMinAspectRatio, 3.0);
       expect(o.sheetPileMinAreaM2, 1.0);
-      expect(o.rippleMinAmplitudeMeters, 0.01);
-      expect(o.rippleMinPeriodMeters, 0.05);
+      expect(o.rippleMinAmplitudeMeters, 0.015);
+      expect(o.rippleMinPeriodMeters, 0.10);
       expect(o.rippleMaxPeriodMeters, 1.0);
       expect(o.histogramBins, 24);
     });

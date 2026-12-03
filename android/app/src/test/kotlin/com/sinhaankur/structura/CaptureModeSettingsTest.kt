@@ -28,7 +28,7 @@ class CaptureModeSettingsTest {
         assertEquals(25f, s.maxWeight)
         assertEquals(1_500_000, s.hardVoxelCap)
         assertEquals(2, s.depthStepPixels)
-        assertEquals(128, s.minConfidence)
+        assertEquals(64, s.minConfidence)
         assertEquals(true, s.incidenceEnabled)
         assertEquals(0.15f, s.minIncidenceCos)
         assertEquals(DepthEdgePolicy.KEEP, s.edgePolicy)

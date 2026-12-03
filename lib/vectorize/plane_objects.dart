@@ -328,9 +328,12 @@ class PlaneFitOptions {
   /// Unvalidated until device-tested.
   static const double defaultNormalDotThreshold = 0.98;
 
-  /// Distance band in voxels: band = max(this × voxelSize, minimum below) —
-  /// at least one voxel, per the brief. Unvalidated until device-tested.
-  static const double defaultDistanceBandVoxels = 1.0;
+  /// Distance band in voxels: band = max(this × voxelSize, minimum below).
+  /// Two voxels: on a real 20 m corridor recording (depth from motion,
+  /// 30 mm voxels) a one-voxel band left most wall points unassigned, while
+  /// two voxels roughly doubled the points fitted into the wall and floor
+  /// planes. Still a single recording: unvalidated beyond it.
+  static const double defaultDistanceBandVoxels = 2.0;
 
   /// Floor for the distance band (metres); a fixed 2 cm band is finer than
   /// the Room preset's 3 cm voxels. Unvalidated until device-tested.
@@ -361,12 +364,16 @@ class PlaneFitOptions {
   static const double defaultSheetPileMinAreaM2 = 1.0;
 
   /// A ripple is only reported when its amplitude estimate reaches this
-  /// (metres). Unvalidated until device-tested.
-  static const double defaultRippleMinAmplitudeMeters = 0.01;
+  /// (metres). 1.5 cm: with a 1 cm minimum, a flat wall carrying 1 cm of
+  /// sensor noise produced a spurious ripple once the fitting band was
+  /// widened to two voxels. Unvalidated until device-tested.
+  static const double defaultRippleMinAmplitudeMeters = 0.015;
 
-  /// Ripple periods below this are not searched (metres). Unvalidated until
-  /// device-tested.
-  static const double defaultRippleMinPeriodMeters = 0.05;
+  /// Ripple periods below this are not searched (metres). 10 cm: real
+  /// sheet-pile corrugation is coarser (roughly 20-50 cm), while the spacing
+  /// of scan points (3-5 cm) can otherwise read as a ripple of its own.
+  /// Unvalidated until device-tested.
+  static const double defaultRippleMinPeriodMeters = 0.10;
 
   /// Ripple periods at or above this are not reported (metres). Unvalidated
   /// until device-tested.

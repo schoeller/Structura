@@ -214,3 +214,61 @@ handover with one fixed Accuracy row —
 "Objects shown live during capture were provisional — the vector rows above
 are the final re-fit." (`CaptureReport.liveProvisionalSummary`, shown by the
 Report tab AND the PDF, `liveFitActive`-gated like the Live fit row).
+
+## Corridor fixes — measured on a real recording (this session)
+
+Evidence: one real scan of a 20 × 3 × 2.5 m corridor (white walls and ceiling,
+dark floor; ARCore depth from motion on a Pixel 7a; 418 frames, 69 s). The
+recording was replayed offline with different settings and the fitter was run
+on each result. This is one recording: every value below is validated on it
+and unvalidated beyond it.
+
+### D6 — Room confidence cutoff: 128 → 64
+- With the cutoff at 128 the scan discarded 69% of all depth points for low
+  confidence; most of the discarded depth was on the plain white walls.
+- Replaying with cutoff 64 doubled the wall surface in the mesh (6 → 15 m²)
+  with a modest increase in roughness (typical wall patch 29 → 35 mm thick).
+- Object and Outdoor presets keep 128 (close-range noise matters for Object;
+  no outdoor recording has been measured).
+
+### D7 — Soft confidence weighting: NOT adopted as a default
+- A new `ConfidenceMode.SOFT` counts each depth point in proportion to its
+  confidence instead of discarding it below the cutoff. It is available for
+  replay experiments and for future presets.
+- On the corridor recording it kept seven times more points, but the walls
+  came out rougher (typical patch 40 mm thick, only 47% of patches under
+  4 cm) and the plane fitter could assign almost none of the extra points
+  (about 95% unassigned). The exponent, floor and weight cap made no
+  measurable difference.
+
+### D8 — Plane fitter: distance band of two voxels; residual seeding; merging
+- With a one-voxel band most wall points of the corridor stayed unassigned.
+  With two voxels the largest wall gained 7,542 points and the floor 5,982
+  (against 3,445 and 3,340 at the previous settings).
+- The fitter always searches the points not claimed by a found plane (up to
+  four rounds), because ARCore reported no planes at all in this scan and the
+  previous logic only searched on its own when no planes had been detected.
+- Neighbouring planes that lie in one surface are merged, so a floor that the
+  phone reports as several pieces becomes one object.
+- Objects made of noise are not shown; a weak sheet-pile candidate is
+  classed as a wall.
+
+### Thresholds changed in this session (all unvalidated beyond the one recording)
+- `PlaneFitOptions.defaultDistanceBandVoxels`: 1.0 → 2.0
+- `PlaneFitOptions.defaultRippleMinAmplitudeMeters`: 0.01 → 0.015
+- `PlaneFitOptions.defaultRippleMinPeriodMeters`: 0.05 → 0.10 (real sheet-pile
+  corrugation is coarser than the spacing of scan points)
+- Ripple sampling guard: a ripple is only searched when at least 80% of the
+  bins hold points and every populated bin holds at least 3 points
+- Room preset `minConfidence`: 128 → 64
+
+
+### D9 — Live fit no longer waits for detected planes
+- While scanning, the live fit returned nothing as long as ARCore had
+  detected no planes and no earlier objects existed (the start of every scan
+  in a scene without detectable planes, such as this corridor).
+- It now searches the snapshot on its own from the first second, using the
+  same fallback as the fit after the scan.
+- On the real corridor points (4,795-point slice) the live fit now finds the
+  floor and the 11 m wall (499 and 463 points) in under 50 ms on a desktop;
+  the opposite wall and the ceiling are not in the data and cannot be found.

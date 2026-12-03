@@ -109,7 +109,42 @@ void main() {
       }
     });
 
-    test('no seeds at all → empty list (the fitter needs a seed)', () {
+    test('no ARCore planes and no previous objects → the fit seeds itself '
+        'from the point normals', () {
+      // A snapshot dense relative to the Room band (3 cm voxels → 6 cm band;
+      // 5 cm grid spacing keeps the normal-estimation neighbourhoods
+      // populated) — the first ticks of a scan have no warm start, and a
+      // room without ARCore planes has no live seeds either; the fitter's
+      // own dominant-normal histogram over the estimated point normals must
+      // still surface the room.
+      final dense = <Float32List>[
+        surface(41, (u, v) => Vector3(u * 2 - 1, -1, v * 2 - 1)), // floor
+        surface(41, (u, v) => Vector3(2, u - 1, v * 2 - 1)), // wall x=2
+        surface(41, (u, v) => Vector3(u * 2 - 1, 1, v * 2 - 1)), // ceiling
+      ];
+      final total = dense.fold<int>(0, (n, p) => n + p.length);
+      final positions = Float32List(total);
+      var o = 0;
+      for (final part in dense) {
+        positions.setAll(o, part);
+        o += part.length;
+      }
+      final objects = fitLivePlanes(
+        LiveFitInput(seq: 1, positions: positions),
+        voxelSizeMeters: 0.03,
+      );
+      expect(
+        objects.map((o) => o.cls),
+        containsAll([VectorClass.ground, VectorClass.wall]),
+        reason: 'the self-seeded fit still sees the room',
+      );
+    });
+
+    test('a snapshot sparser than the normal-estimation neighbourhood → '
+        'empty list (isolated points carry no normal, nothing seeds)', () {
+      // The 12-point grid spans 2 m at ≈ 18 cm spacing — beyond the reach
+      // of the 3 × 3 × 3 block of 6 cm band cells, so no point gets a
+      // usable normal and the histogram finds no dominant orientation.
       final objects = fitLivePlanes(
         LiveFitInput(seq: 1, positions: roomPoints()),
         voxelSizeMeters: 0.03,

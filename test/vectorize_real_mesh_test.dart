@@ -117,13 +117,14 @@ void main() {
       options: fitterOptions(scan),
       scanId: scan.id,
     );
-    expect(result.objects, hasLength(1), reason: 'the floor seed must fit');
-    final floor = result.objects.single;
-    expect(
-      floor.cls,
-      VectorClass.ground,
-      reason: 'near-horizontal below mid-height',
-    );
+
+    // Residual seeding (corridor fix): the faces the single seed never
+    // looked at are searched after the fit, so the whole room resolves —
+    // but the seed's own surface must still be EXACTLY ONE ground object.
+    final grounds =
+        result.objects.where((o) => o.cls == VectorClass.ground).toList();
+    expect(grounds, hasLength(1), reason: 'exactly the floor is ground');
+    final floor = grounds.single;
 
     // The seed's band also grazes the four walls' bottom rows; the normal
     // gate keeps them out, so the region is the floor face itself.
@@ -136,9 +137,21 @@ void main() {
     for (final p in floor.outline) {
       expect(p.y.abs(), lessThan(0.05), reason: 'outline stays at y ≈ 0');
     }
+
+    // …and the residual search completed the room: floor + 4 walls +
+    // ceiling, each a full face, nothing left unclaimed.
+    expect(result.objects, hasLength(6), reason: 'floor + 4 walls + ceiling');
+    for (final o in result.objects) {
+      expect(
+        o.inlierCount,
+        greaterThanOrEqualTo(vertsPerFace - maxSeedMiss),
+        reason: '${o.id} holds ${o.inlierCount} of $vertsPerFace',
+      );
+    }
+    expect(result.unclaimedPointCount, 0);
   });
 
-  test('floor + ceiling + wall seeds: three planes, floor classed ground',
+  test('floor + ceiling + wall seeds: the full room, floor classed ground',
       () async {
     final scan = await processedRoom();
     final result = fitPlanes(
@@ -148,11 +161,19 @@ void main() {
       scanId: scan.id,
     );
 
-    expect(result.objects, hasLength(3));
+    // Residual seeding (corridor fix): the three seeded faces fit first,
+    // then the histogram search over the unclaimed points finds the three
+    // walls no seed covered — the full room, each face one object.
+    expect(result.objects, hasLength(6), reason: 'floor + ceiling + 4 walls');
     final ground =
         result.objects.where((o) => o.cls == VectorClass.ground).toList();
     expect(ground, hasLength(1), reason: 'exactly the floor is ground');
     expect(ground.single.inlierCount, greaterThanOrEqualTo(minInliersPerFace));
+    expect(
+      result.objects.where((o) => o.cls == VectorClass.wall),
+      hasLength(4),
+      reason: 'the seeded wall plus the three residual walls',
+    );
     for (final o in result.objects) {
       expect(
         o.inlierCount,
