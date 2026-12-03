@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Branch: `main` · Release: **v0.7.0** (export formats, Outdoor preset, iOS parity batch 1 — iOS code not compiled)
+Date: 2026-12-02 · Branch: `main` · Release: **v0.8.0** (scan precision work — not yet device-validated)
 Test device: Pixel 7a, Android 17 (ARCore depth-from-motion; no ToF/LiDAR)
 
 ---
@@ -110,6 +110,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.5.0 | capture UX Phase 2: post-capture 3D/Report review screen with Done / Scan Again / Discard, unsaved-scan state with Retry / Export / Discard, Android session statistics (duration, tracking, depth availability), iOS status events (uncompiled), local review bundle export (folder picker each time; no camera recordings; GPS only by opt-in) |
 | v0.6.0 | capture UX Phase 3: spatial coverage compass with relative guidance (budget-based coverage number removed), checkpoint-based Continue scanning (session kept open until Done/Discard), lifecycle fixes (camera paused in background, no Continue after session close, recording closed on exit), review-bundle export fix, iOS finish fallback and plugin registration order (uncompiled) |
 | v0.7.0 | screen stays on during a scan; self-test recursion/out-of-memory fix; PDF scan report; LAS 1.4, E57 (ASTM E2807, validated with libE57Format) and IFC 4x3 exports; `View in AR` disabled with a reason when unavailable; Outdoor capture preset (50 mm voxels, 0.5–12 m); iOS parity batch 1 written in Swift (keep-screen-on, presets, checkpoint/Continue, session statistics, planes, coverage compass, review-bundle and PDF export) — NOT compiled or device-tested; iOS frame recording/replay still missing |
+| v0.8.0 | scan precision: half weight for frames without confidence data, distance-scaled edge threshold, pose/depth time gate, voxel-grid fill warning; Object preset uses every depth pixel; per-preset post-processing; viewer action 'Straighten walls' (Room, with undo); opt-in 'Flatter walls (experimental)' switch (Room, Android; VOXEL_CENTER integration); report 'Accuracy' section (wall flatness, tilt, right angles, wall-to-wall, loop check, scale status, depth usable). Reference fixtures regenerated for the edge-threshold change. Not yet device-validated |
 
 ## 6. Open work (priority order)
 
