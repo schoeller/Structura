@@ -1,6 +1,6 @@
 # STRUCTURA VECTORIZE — Agent Master Brief
 # Semantic vectorized civil-engineering objects with live overlay
-# Status: refined direction (v2). Read this file fully before your session task.
+# Status: refined direction (v3). Read this file fully before your session task.
 
 This is the refined version of the owner's brief. Changes from v1 are listed at
 the end so they can be reviewed in one place.
@@ -140,23 +140,49 @@ untouched.
 Done gate: `flutter test` green; report shows plane rows; DECISIONS.md records
 D1 and D2 as "agent default, pending owner".
 
-### Phase 2 — V2 cylinders + trench profiles
-Files: new lib/vectorize/cylinder_fit.dart, profile_fit.dart; wired like
-Phase 1 behind flag `vectorizeCylinders` (default OFF).
-1. Cylinder fit on the points not claimed by planes (Gaussian-Newton or Pratt;
-   self-contained, no new dependencies): column (near-vertical axis) and
-   pipeline (any axis). Minimum radius, maximum radius and aspect ratio are
-   named constants.
-2. Trench: two opposing, parallel vertical planes below the ground plane, with
-   a minimum separation → a profile object from the plane intersections.
-   Class "trench" only when the geometry is unambiguous, else "unclassified".
-3. IFC: column → IfcColumn, pipeline → IfcPipeSegment, trench → the IFC 4x3
-   trench entity if it exists, else IfcElementAssembly. Document the mapping
-   honestly in the report.
-4. Tests: synthetic cylinder scene and synthetic trench box scene; residual
-   thresholds as named constants.
-Done gate: tests green; flag-OFF golden tests still green.
+### Phase 2 — Live fit during the scan (Android) — the "is more scanning
+needed?" judgement
+Owner's requirement: objects are fitted DURING the scan, with the accepted
+1-2 s lag, so the user can judge while scanning whether more scanning is needed.
+Files named by the session when it starts: the Android capture plugin (snapshot
+path only), the capture event channel, a new lib/vectorize/live_fit.dart and
+lib/vectorize/coverage_verdict.dart (pure Dart), the capture HUD.
+Flag `liveVectorize` (default OFF).
+1. Live point stream: reuse the existing decimated point snapshot path that
+   feeds the native inset view. Cap each update at a bounded number of points
+   (a named constant of a few tens of thousands). Send positions and normals.
+   Drop an update when busy; never queue it. No GL-thread allocation beyond
+   pool reuse.
+2. Dart isolate worker: refits the Phase 1 plane fitter on each snapshot,
+   warm-started from the previous objects. Publishes an immutable list of
+   PROVISIONAL objects (labelled provisional in every surface that shows them).
+   Cadence is a named constant of about one second.
+3. Coverage verdict (pure Dart, unit-tested): from the provisional objects and
+   the observed-direction sectors already sent with progress events, decide
+   what is missing and say why. Output one of: keep scanning (with the reason),
+   or enough for a [room | object] scan (with what was found). Rules, all named
+   constants: a wall counts as captured only above a minimum extent with no
+   open edge; a room counts as enough when floor, ceiling and walls are found
+   on all sides; never report a percentage as coverage or accuracy.
+   Examples: "Keep scanning: the wall to your left is only partly captured",
+   "Nothing captured behind you yet", "Enough for a room: floor, ceiling and
+   walls on all sides".
+4. HUD: the verdict is the single guidance line while recording; the Details
+   section lists the provisional objects (class, inliers, residual,
+   provisional). The compass ring may highlight directions with no object yet.
+5. At finish the post-capture fit (Phase 1) is authoritative; live objects are
+   discarded. Record in diagnostics how long the scan took to first reach
+   "enough" (if it did).
+6. iOS: no live point stream exists on iOS yet, so live fitting is
+   Android-first. Say so in DECISIONS.md as a deferred item; post-capture
+   fitting works on both platforms.
+Tests: synthetic snapshot sequences → verdict changes from keep scanning to
+enough only when the rules say so; open-edge walls do not count as captured;
+worker output is immutable; flag OFF → byte-identical behaviour.
+Done gate: on a device, a room scan shows the verdict line updating within
+2 s of the geometry appearing.
 
+### Phase 3 — V3 live overlay drawing + drift handling (required, Android only)
 ### Phase 3 — V3 live overlay + drift handling (required)
 Files named by the session when it starts. Native: the Android capture view
 renderer and capture plugin. Shared: the existing event channel. iOS: see
@@ -198,7 +224,24 @@ re-localization.
 Done gate: on a device, a scan of a wall-floor corner shows the overlay within
 2 s; objects re-fit after an injected tracking loss; replay golden test green.
 
-### Phase 4 — V4 semantic labels (ML, last)
+### Phase 4 — V2 cylinders + trench profiles
+Files: new lib/vectorize/cylinder_fit.dart, profile_fit.dart; wired like
+Phase 1 behind flag `vectorizeCylinders` (default OFF).
+1. Cylinder fit on the points not claimed by planes (Gaussian-Newton or Pratt;
+   self-contained, no new dependencies): column (near-vertical axis) and
+   pipeline (any axis). Minimum radius, maximum radius and aspect ratio are
+   named constants.
+2. Trench: two opposing, parallel vertical planes below the ground plane, with
+   a minimum separation → a profile object from the plane intersections.
+   Class "trench" only when the geometry is unambiguous, else "unclassified".
+3. IFC: column → IfcColumn, pipeline → IfcPipeSegment, trench → the IFC 4x3
+   trench entity if it exists, else IfcElementAssembly. Document the mapping
+   honestly in the report.
+4. Tests: synthetic cylinder scene and synthetic trench box scene; residual
+   thresholds as named constants.
+Done gate: tests green; flag-OFF golden tests still green.
+
+### Phase 5 — V4 semantic labels (ML, last)
 Files: native packet worker (Android first), STR1 format, Dart VectorizeWorker.
 0. This phase needs a TensorFlow Lite dependency: get the owner's approval
    before adding it. The model itself is out of scope, so this phase ships no
@@ -258,6 +301,7 @@ finalizing any threshold that affects shipped output)
 - D3: which live drift variant shipped in Phase 3 (4b).
 - D4 (decided by owner): fitting objects and straightening share one set of
   fitted planes (Phase 1, step 4).
+- D5: the thresholds of the "is more scanning needed?" verdict (Phase 2, 3).
 
 ## Changes from v1
 - Drift is now defined as detect + disclose during the scan, and a re-fit at
@@ -271,6 +315,10 @@ finalizing any threshold that affects shipped output)
 - Fitting and "Straighten walls" are one operation sharing the same fitted
   planes (owner's decision).
 - Every detected plane is exported as a vector object, classed or not.
+- Live fitting moved ahead of cylinders: it is now Phase 2, so the user can
+  judge during a scan whether more scanning is needed. Drawing translucent
+  overlays and drift handling follow in Phase 3; cylinders and trenches moved
+  to Phase 4; semantic labels to Phase 5.
 - Plane seeding now starts from the planes every scan already records, on both
   platforms; the histogram is the fallback.
 - The distance band is tied to the voxel size instead of a fixed 2 cm.
