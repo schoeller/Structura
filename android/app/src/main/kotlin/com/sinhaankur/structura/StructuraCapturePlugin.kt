@@ -68,6 +68,7 @@ object FlatWallsSettings {
         edgeThresholdMinMeters = settings.edgeThresholdMinMeters,
         missingConfidenceWeight = settings.missingConfidenceWeight,
         rejectStalePoseDepthPairs = settings.rejectStalePoseDepthPairs,
+        liveSnapshotFrames = settings.liveSnapshotFrames,
         integrationMode = IntegrationMode.VOXEL_CENTER,
     )
   }
@@ -229,6 +230,56 @@ class StructuraCapturePlugin(private val activity: Activity) :
     livePlanes = planes.toList()
   }
 
+  // ── LIVE VECTORIZE overlay (Phase 3 GOAL A) ──────────────────────────────
+
+  /**
+   * The latest provisional-object overlay snapshot, published by Dart through
+   * the `setLiveOverlay` channel method. ONE @Volatile field, replaced
+   * WHOLESALE on the platform thread — the GL thread
+   * ([ArDepthRenderer.drawLiveOverlay]) reads it every frame and re-uploads
+   * only when the reference changes; a read always sees one coherent
+   * immutable snapshot. Null = nothing to draw (also the state after every
+   * clear: session close, cancel, new start, pause).
+   */
+  @Volatile var liveOverlay: LiveOverlayObjects? = null
+    private set
+
+  /**
+   * `setLiveOverlay` — the Phase 3 channel contract: Dart hands the renderer
+   * each provisional object's closed outline in the scan world frame, its
+   * class code and its confidence-derived alpha. Validation is strict and
+   * typed: any malformed payload answers `invalid-overlay` and leaves the
+   * currently drawn overlay UNCHANGED. An empty payload (points empty or all
+   * counts zero) is valid and clears. Publishing is wholesale and immediate —
+   * the method returns success as soon as the snapshot is in place; the GL
+   * thread picks it up on its next frame (well inside the accepted 1–2 s
+   * overlay lag).
+   */
+  private fun setLiveOverlay(call: MethodCall, result: MethodChannel.Result) {
+    val snapshot = try {
+      LiveOverlayCodec.parse(
+          points = call.argument<Any>("points") as? FloatArray,
+          counts = call.argument<Any>("counts") as? IntArray,
+          classCodes = call.argument<Any>("classCodes") as? IntArray,
+          alphas = call.argument<Any>("alphas") as? FloatArray,
+      )
+    } catch (e: LiveOverlayCodec.InvalidOverlay) {
+      result.error(LiveOverlayCodec.ERROR_INVALID, e.message, null)
+      return
+    }
+    liveOverlay = snapshot
+    result.success(null)
+  }
+
+  /**
+   * Clear the overlay — called on every session close / cancel / new start /
+   * pause (renderer close/pause/open paths and [start]) so a new or suspended
+   * session never inherits provisional objects of the previous one.
+   */
+  fun clearLiveOverlay() {
+    liveOverlay = null
+  }
+
   // ── session state machine — session touched only on the GL thread ────────
   @Volatile var glSession: Session? = null
   @Volatile var glStartRequested = false
@@ -321,6 +372,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "finish" -> finish(result)
       "checkpoint" -> checkpoint(result)
       "cancel" -> cancel(result)
+      "setLiveOverlay" -> setLiveOverlay(call, result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
       "replayRecording" -> replayRecording(
@@ -358,6 +410,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
     this.liveVectorize = liveVectorize
     fusion.liveVectorize = liveVectorize
     livePlanes = emptyList()
+    // A new scan starts with a clean overlay: no provisional objects of the
+    // previous session may survive into the new camera view.
+    liveOverlay = null
     if (liveVectorize) {
       Log.i("StructuraCapture",
           "liveVectorize enabled — live plane fit snapshots every " +
@@ -396,6 +451,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
             edgeThresholdMinMeters = preset.edgeThresholdMinMeters,
             missingConfidenceWeight = preset.missingConfidenceWeight,
             rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
+            liveSnapshotFrames = preset.liveSnapshotFrames,
             integrationMode = preset.integrationMode,
         ))
     // The flag is a Room experiment: requested elsewhere it is ignored,

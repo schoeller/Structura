@@ -21,6 +21,7 @@ import '../storage/scan_store.dart';
 import '../vectorize/coverage_verdict.dart';
 import '../vectorize/live_fit.dart';
 import '../vectorize/live_fit_isolate.dart';
+import '../vectorize/live_overlay.dart';
 import '../vectorize/plane_objects.dart' show PrimitiveObject, VectorClass;
 import 'review_screen.dart';
 import 'theme.dart';
@@ -385,6 +386,22 @@ String liveObjectsSummary(List<PrimitiveObject> objects) {
       '$ground ground, $walls walls, $other other';
 }
 
+/// The one-shot loop-seam guidance line (Phase 3 drift handling, live
+/// fitting on): the MEASURED seam offset in centimetres, with what happens
+/// to the affected objects. Shown once per closure above the ordinary
+/// guidance, until the forced re-fit lands. Fixed wording, so the line
+/// cannot flicker between phrasings while the seam persists.
+String liveOverlaySeamGuidance(double driftMeters) =>
+    'Loop closed: the scan’s ends are ${(driftMeters * 100).toStringAsFixed(0)} cm '
+    'apart — objects near the seam are being refitted.';
+
+/// The default live-overlay sender (Phase 3): the capture channel's
+/// `setLiveOverlay`, which swallows MissingPluginException (iOS / old
+/// builds) and logs PlatformException once — the HUD never breaks on it.
+/// Top-level so the widget's default parameter value is a constant.
+Future<void> _defaultLiveOverlaySender(LiveOverlayPayload payload) =>
+    CaptureChannel.instance.setLiveOverlay(payload);
+
 /// Live capture. Shows the native AR camera + depth-mesh overlay behind a
 /// fixed-dark HUD: a status chip (icon + text), the primary metric (vertices
 /// + elapsed), one guidance line, and Pause/Finish controls.
@@ -398,12 +415,18 @@ String liveObjectsSummary(List<PrimitiveObject> objects) {
 /// plane objects ~1 Hz and the coverage verdict's reason becomes the single
 /// guidance line — see lib/vectorize/live_fit.dart. [liveFitRunner] is the
 /// injectable worker (defaults to the background-isolate [runLiveFit]; tests
-/// pass a synchronous stand-in).
+/// pass a synchronous stand-in). Phase 3 adds the live overlay: each new fit
+/// is drawn by the native capture view via `setLiveOverlay`
+/// ([liveOverlaySender], injectable like the runner), with drift handling —
+/// tracking loss and loop-seam offsets dim the objects and force a clean
+/// re-fit (no warm start), and at finish the post-capture plane fit runs so
+/// the final objects are authoritative.
 class CaptureScreen extends StatefulWidget {
   const CaptureScreen({
     super.key,
     this.preset,
     this.liveFitRunner = runLiveFit,
+    this.liveOverlaySender = _defaultLiveOverlaySender,
   });
 
   /// Chosen BEFORE this screen opened (the setup sheet). Non-null: capture
@@ -414,6 +437,10 @@ class CaptureScreen extends StatefulWidget {
   /// The live-fit worker (Phase 2). Default: a background isolate via
   /// `compute`; widget tests inject a synchronous runner.
   final LiveFitRunner liveFitRunner;
+
+  /// The live-overlay sender (Phase 3). Default: the capture channel's
+  /// `setLiveOverlay`; widget tests record payloads with a stand-in.
+  final LiveOverlaySender liveOverlaySender;
 
   @override
   State<CaptureScreen> createState() => _CaptureScreenState();
@@ -505,6 +532,37 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// The elapsed second at which the last live fit landed (Details panel).
   int? _lastLiveFitSeconds;
+
+  // ── live overlay + drift handling (Phase 3; only when the flag opted in) ──
+
+  /// Ids of the live objects currently STALE — dimmed on the native overlay
+  /// (alpha × [kLiveOverlayStaleAlphaFactor]) until a forced re-fit lands.
+  /// Tracking loss and a large loop-seam offset mark ALL live objects stale;
+  /// per-object "updated" labels are tracked separately
+  /// ([_liveUpdatedIds]) and never dim.
+  Set<String> _overlayStaleIds = const {};
+
+  /// True when the NEXT live fit must run WITHOUT the warm start: tracking
+  /// was lost and regained, or a loop seam beyond
+  /// [kLiveOverlayLoopSeamDriftMeters] closed — the stale objects must not
+  /// seed the re-fit that replaces them.
+  bool _refitWithoutWarmStart = false;
+
+  /// True while tracking is lost (`trackingLost` / `limitedTracking` typed
+  /// state): all live objects are stale, and the Details panel says
+  /// "provisional — tracking lost, refitting" until the forced re-fit lands.
+  bool _liveTrackingLost = false;
+
+  /// Ids labelled "updated" in Details: objects whose inlierCount changed
+  /// between consecutive fits by more than
+  /// [kLiveOverlayUpdatedRelativeChange] — the region they cover moved.
+  /// Kept (not dropped, not dimmed); the label is the disclosure.
+  Set<String> _liveUpdatedIds = const {};
+
+  /// The one-shot loop-seam guidance line (live fitting on, seam beyond the
+  /// threshold): shown above the ordinary guidance until the forced re-fit
+  /// lands. Null otherwise.
+  String? _seamGuidance;
 
   /// The directory this session's opt-in frame recording is written to
   /// (`<docs>/recordings/<ts>/`, chosen in [_startCapture]) — needed at
@@ -681,6 +739,14 @@ class _CaptureScreenState extends State<CaptureScreen>
     _liveFitLanded = false;
     _liveEnoughSeconds = null;
     _lastLiveFitSeconds = null;
+    // Same for the Phase 3 overlay state: no stale ids, no seam line, no
+    // pending clean re-fit survive a retry (the dead session's native view
+    // died with its overlay).
+    _overlayStaleIds = const {};
+    _refitWithoutWarmStart = false;
+    _liveTrackingLost = false;
+    _liveUpdatedIds = const {};
+    _seamGuidance = null;
     _guidanceStabilizer.reset();
     _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
@@ -728,6 +794,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       );
     } catch (e) {
       if (!mounted) return;
+      _clearLiveOverlay();
       setState(() {
         _errorDetail = 'Could not start capture: $e';
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
@@ -828,6 +895,12 @@ class _CaptureScreenState extends State<CaptureScreen>
       // (stale ones — a repeated liveSeq — are dropped by the gate).
       if (_liveVectorize && e.liveSeq != null) _queueLiveFit(e);
 
+      // Drift handling (Phase 3): typed tracking state marks all live
+      // objects stale while tracking is lost; a loop closure beyond the
+      // seam threshold does the same and shows the one-shot seam line.
+      _updateTrackingStaleness(e);
+      if (e.loopClosed) _updateLoopSeam(e);
+
       // The verdict refreshes with every event once a fit has landed (the
       // observed-direction sectors shift faster than the fits do).
       if (_liveVectorize && _liveVerdict != null) {
@@ -873,7 +946,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       seq: seq,
       positions: points,
       planes: e.livePlanes ?? const [],
-      previousObjects: _liveObjects, // warm start from the previous fit
+      // Warm start from the previous fit — EXCEPT when drift handling forced
+      // a clean re-fit (tracking lost→regained, or a large loop seam): the
+      // stale objects must not seed the fit that replaces them.
+      previousObjects: _refitWithoutWarmStart ? const [] : _liveObjects,
     );
     unawaited(_pumpLiveFit());
   }
@@ -896,9 +972,21 @@ class _CaptureScreenState extends State<CaptureScreen>
       );
       if (mounted && _phase == CapturePhase.recording) {
         setState(() {
+          // "Updated" labels are computed against the PREVIOUS fit, before
+          // the swap: an object whose inlierCount moved beyond the relative
+          // threshold is disclosed in Details (region changed), not dropped.
+          _liveUpdatedIds = liveOverlayUpdatedIds(_liveObjects, objects);
           _liveObjects = objects;
           _liveFitLanded = true;
           _lastLiveFitSeconds = _elapsedSeconds;
+          if (_refitWithoutWarmStart) {
+            // The forced clean re-fit (tracking regained / loop seam) landed:
+            // its objects are fresh — staleness and the seam line clear.
+            _refitWithoutWarmStart = false;
+            _overlayStaleIds = const {};
+            _liveTrackingLost = false;
+            _seamGuidance = null;
+          }
           _liveVerdict = _computeVerdict();
           // The scan's FIRST "enough" moment is the one worth reporting.
           final v = _liveVerdict;
@@ -907,6 +995,9 @@ class _CaptureScreenState extends State<CaptureScreen>
           }
           _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
         });
+        // Phase 3: ONE overlay send per fit — the newest provisional objects
+        // (dimmed while any are stale) reach the native renderer.
+        _sendLiveOverlay();
       }
     } catch (_) {
       // Never crash the session on a fit failure; the next snapshot retries.
@@ -931,6 +1022,79 @@ class _CaptureScreenState extends State<CaptureScreen>
       ceilingCoverage: _ceilingCoverage,
       preset: _mode.asScanPreset,
     );
+  }
+
+  // ── live overlay + drift handling (Phase 3) ───────────────────────────────
+
+  /// Fire-and-forget one overlay frame. Never awaited, never allowed to
+  /// throw into the session: the overlay is cosmetic, and the default
+  /// sender (the channel) already swallows its own platform errors — this
+  /// guard covers injected senders too.
+  void _pushLiveOverlay(LiveOverlayPayload payload) {
+    if (!_liveVectorize) return;
+    final sender = widget.liveOverlaySender;
+    unawaited(() async {
+      try {
+        await sender(payload);
+      } catch (_) {
+        // A failed overlay draw must never break the capture session.
+      }
+    }());
+  }
+
+  /// Pack the CURRENT live objects (dimming whatever is in
+  /// [_overlayStaleIds]) and send one frame. Called at most once per fit,
+  /// plus once per staleness TRANSITION (tracking lost / seam closed) so a
+  /// dim factor change actually reaches the native renderer.
+  void _sendLiveOverlay() => _pushLiveOverlay(
+        buildLiveOverlay(_liveObjects, staleIds: _overlayStaleIds),
+      );
+
+  /// Clear the native overlay (an empty payload): at most one empty send per
+  /// condition, sent on finish, cancel, pause, error and dispose.
+  void _clearLiveOverlay() {
+    if (!_liveVectorize) return;
+    _pushLiveOverlay(LiveOverlayPayload.empty());
+  }
+
+  /// Drift handling 4a: the typed capture state just changed. Tracking loss
+  /// (`trackingLost`, or ARKit's `limitedTracking`) marks ALL live objects
+  /// stale — dimmed now, Details says "provisional — tracking lost,
+  /// refitting". When tracking RETURNS, the next snapshot re-fits WITHOUT
+  /// the warm start; staleness clears only once that fresh fit lands.
+  void _updateTrackingStaleness(CaptureEvent e) {
+    if (!_liveVectorize) return;
+    final kind = captureStatusKindFromState(e.state);
+    final lost = kind == CaptureStatusKind.trackingLost ||
+        kind == CaptureStatusKind.limitedTracking;
+    if (lost && !_liveTrackingLost) {
+      _liveTrackingLost = true;
+      _overlayStaleIds = {for (final o in _liveObjects) o.id};
+      if (_overlayStaleIds.isNotEmpty) _sendLiveOverlay(); // dim now
+      return;
+    }
+    if (!lost && _liveTrackingLost && e.state != null) {
+      // Tracking regained: the stale objects must not seed the re-fit that
+      // replaces them. Staleness itself clears when the fresh fit lands.
+      _refitWithoutWarmStart = true;
+    }
+  }
+
+  /// Drift handling 4b: the loop just closed. A seam beyond
+  /// [kLiveOverlayLoopSeamDriftMeters] marks ALL live objects stale, forces
+  /// one bounded re-fit (no warm start) and shows ONE guidance line naming
+  /// the measured seam. Detect + disclose only — the live duplication check
+  /// is NOT implemented in this phase (decision D3): correction happens at
+  /// finish with the existing DeDrift path. At or below the threshold the
+  /// closure rides the existing Details/report rows alone.
+  void _updateLoopSeam(CaptureEvent e) {
+    if (!_liveVectorize) return;
+    final drift = e.driftMeters;
+    if (drift == null || drift <= kLiveOverlayLoopSeamDriftMeters) return;
+    _overlayStaleIds = {for (final o in _liveObjects) o.id};
+    _refitWithoutWarmStart = true;
+    _seamGuidance = liveOverlaySeamGuidance(drift);
+    if (_overlayStaleIds.isNotEmpty) _sendLiveOverlay(); // dim now
   }
 
   /// The single guidance candidate for this moment: the live verdict's
@@ -968,10 +1132,14 @@ class _CaptureScreenState extends State<CaptureScreen>
       _phase = capturePhaseTransition(_phase, CaptureAction.pause);
     });
     _elapsedTicker?.cancel();
+    // The frozen field must not keep a live overlay: cleared (the fits, and
+    // so the overlay sends, resume with the next snapshot after Resume).
+    _clearLiveOverlay();
     try {
       await _channel.pause();
     } catch (e) {
       if (!mounted) return;
+      _clearLiveOverlay();
       setState(() {
         _errorDetail = 'Could not pause the scan: $e';
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
@@ -995,6 +1163,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       await _channel.resume();
     } catch (e) {
       if (!mounted) return;
+      _clearLiveOverlay();
       setState(() {
         _errorDetail = 'Could not resume the scan: $e';
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
@@ -1024,6 +1193,10 @@ class _CaptureScreenState extends State<CaptureScreen>
     _elapsedTicker?.cancel();
     await _sub?.cancel();
     _sub = null;
+    // The provisional overlay belongs to the LIVE session only: the
+    // checkpoint ends live drawing, and the post-capture fit below produces
+    // the authoritative objects (live ones are discarded at close).
+    _clearLiveOverlay();
     final CaptureFinish raw;
     final Scan scan;
     try {
@@ -1047,6 +1220,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       //    isolate before review sees it. Automatic de-drift merging stays
       //    OFF (measured, reported — the viewer banner is the explicit path
       //    until a merge is proven to help).
+      //    Phase 3: when live fitting was on for this scan, the post-capture
+      //    plane fit runs too (vectorizePlanes: true) so the final objects
+      //    are authoritative — the live (provisional) objects are discarded,
+      //    and the report keeps saying they were provisional.
       scan = await ScanProcessor.process(
         rawScan,
         onStage: (stage) {
@@ -1069,6 +1246,7 @@ class _CaptureScreenState extends State<CaptureScreen>
             );
           }
         },
+        vectorizePlanes: _liveVectorize,
       );
     } on CaptureFailure catch (f) {
       // Typed native outcome: the native side has ALREADY closed ARCore
@@ -1076,6 +1254,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       // is the error state with the specific explanation — never a "still
       // scanning" lie over a dead session. Retry starts a fresh generation.
       if (!mounted) return;
+      _clearLiveOverlay();
       setState(() {
         _errorDetail = f.explanation;
         _processStage = null;
@@ -1093,6 +1272,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       // decode/process error must not leave a scanning UI over that dead
       // session either.
       if (!mounted) return;
+      _clearLiveOverlay();
       setState(() {
         _errorDetail = 'Could not finish the scan: $e';
         _processStage = null;
@@ -1585,6 +1765,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     final recordingDir = _recordDir;
     _recordDir = null;
     _elapsedTicker?.cancel();
+    _clearLiveOverlay();
     await _sub?.cancel();
     try {
       await _channel.cancel();
@@ -1614,6 +1795,10 @@ class _CaptureScreenState extends State<CaptureScreen>
     WidgetsBinding.instance.removeObserver(this);
     _elapsedTicker?.cancel();
     _sub?.cancel();
+    // The native overlay must not outlive this screen either — same
+    // fire-and-forget discipline as the session cancel below (dispose
+    // cannot await). A no-op when the flag was off.
+    _clearLiveOverlay();
     // A live checkpoint must never outlive this screen without the user's
     // decision. The normal paths close it explicitly (finish on Done/Scan
     // again, cancel on Discard/Close), but if this route is torn down anyway
@@ -1718,6 +1903,19 @@ class _CaptureScreenState extends State<CaptureScreen>
                         liveFitAt: _lastLiveFitSeconds != null
                             ? 'at ${formatCaptureElapsed(Duration(seconds: _lastLiveFitSeconds!))} elapsed'
                             : null,
+                        // Drift handling (Phase 3): the honest staleness
+                        // labels — tracking loss dims everything until the
+                        // forced re-fit lands; per-object "updated" labels
+                        // disclose region changes between fits.
+                        liveStaleNote:
+                            _liveVectorize && _liveTrackingLost && _liveObjects.isNotEmpty
+                                ? 'provisional — tracking lost, refitting'
+                                : null,
+                        liveUpdatedNote:
+                            _liveVectorize && _liveUpdatedIds.isNotEmpty
+                                ? '${_liveUpdatedIds.length} of ${_liveObjects.length} '
+                                    'updated since the last fit'
+                                : null,
                       ),
                     ),
                   ),
@@ -1768,6 +1966,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                     voxelFill: _voxelFill,
                     voxelCapReached: _voxelCapReached,
                     stableCoverageGuidance: _stableGuidance,
+                    seamGuidance: _seamGuidance,
                     processStage: _processStage,
                     errorDetail: _errorDetail,
                     unsaved: _unsavedScan != null,
@@ -1811,6 +2010,7 @@ class _BottomHud extends StatelessWidget {
     this.voxelFill,
     this.voxelCapReached = false,
     this.stableCoverageGuidance,
+    this.seamGuidance,
     this.processStage,
     this.errorDetail,
     this.unsaved = false,
@@ -1848,6 +2048,11 @@ class _BottomHud extends StatelessWidget {
   /// computed by the screen's state per event — NOT re-derived here per
   /// build, or the raw per-event flip would read as flicker.
   final String? stableCoverageGuidance;
+
+  /// The one-shot loop-seam line (Phase 3, live fitting on): shown above the
+  /// stabilized guidance until the forced re-fit lands, then null. The
+  /// voxel-grid warning still outranks it.
+  final String? seamGuidance;
   final ProcessStage? processStage;
   final String? errorDetail;
 
@@ -1871,13 +2076,17 @@ class _BottomHud extends StatelessWidget {
   Widget build(BuildContext context) {
     // One guidance line, priority-ordered: an active voxel-grid warning
     // replaces the coverage guidance (one message at a time) — the grid
-    // filling up is the most urgent thing the user can act on.
+    // filling up is the most urgent thing the user can act on. The loop-seam
+    // line (Phase 3) outranks the ordinary guidance while a seam re-fit is
+    // pending; it is one-shot and clears when that fit lands.
     final guidance = voxelGridWarning(
           voxelFill: voxelFill,
           voxelCapReached: voxelCapReached,
         ) ??
         (phase == CapturePhase.recording
-            ? stableCoverageGuidance ?? captureGuidance(kind)
+            ? seamGuidance ??
+                stableCoverageGuidance ??
+                captureGuidance(kind)
             : captureGuidance(kind));
     final sessionActive =
         phase == CapturePhase.recording || phase == CapturePhase.paused;
@@ -2136,6 +2345,8 @@ class _DetailsPanel extends StatelessWidget {
     this.loopDrift,
     this.liveObjects,
     this.liveFitAt,
+    this.liveStaleNote,
+    this.liveUpdatedNote,
   });
 
   final CaptureMode mode;
@@ -2168,6 +2379,15 @@ class _DetailsPanel extends StatelessWidget {
   /// The moment of the last live fit ("at 0:42 elapsed"). Null before the
   /// first fit.
   final String? liveFitAt;
+
+  /// Drift handling (Phase 3): the tracking-lost staleness note ("provisional
+  /// — tracking lost, refitting") shown while ALL live objects are stale.
+  final String? liveStaleNote;
+
+  /// Drift handling (Phase 3): the per-object "updated" disclosure —
+  /// "N of M updated since the last fit" — for objects whose inlier count
+  /// moved beyond the relative threshold between fits.
+  final String? liveUpdatedNote;
 
   @override
   Widget build(BuildContext context) {
@@ -2203,6 +2423,10 @@ class _DetailsPanel extends StatelessWidget {
                 color: _hudBlue,
               ),
             if (liveFitAt != null) _detailLine('Live fit', liveFitAt!),
+            if (liveStaleNote != null)
+              _detailLine('Live objects', liveStaleNote!, color: _hudAmber),
+            if (liveUpdatedNote != null)
+              _detailLine('Live objects', liveUpdatedNote!, color: _hudBlue),
             if (loopDrift != null)
               _detailLine(
                 'Loop closed',

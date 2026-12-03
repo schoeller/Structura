@@ -79,11 +79,15 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
     return crc
 }
 
-/** Version 1 is the legacy settings layout. Version 2 includes every setting. */
+/** Version 1 is the legacy settings layout. Version 2 includes every setting.
+ *  Version 3 appends the LIVE VECTORIZE snapshot cadence (`liveSnapshotFrames`);
+ *  older recordings read as the default cadence, and the reader still accepts
+ *  every older version. */
 object Recording {
     const val MAGIC = 0x53545231
     const val FOOTER = MAGIC xor 0x45
-    const val VERSION = 2
+    const val VERSION = 3
+    const val VERSION_2 = 2
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
@@ -156,7 +160,7 @@ class RecordingWriter(
         if (settingsWritten || frames != 0) throw IOException("recording settings already written")
         try {
             val modeUtf8 = settings.modeLabel.toByteArray(Charsets.UTF_8)
-            val fields = ByteBuffer.allocate(modeUtf8.size + 43).order(ByteOrder.LITTLE_ENDIAN)
+            val fields = ByteBuffer.allocate(modeUtf8.size + 47).order(ByteOrder.LITTLE_ENDIAN)
             fields.putInt(modeUtf8.size)
             fields.put(modeUtf8)
             fields.putFloat(settings.voxelSizeMeters)
@@ -171,6 +175,9 @@ class RecordingWriter(
             fields.put((if (settings.edgePolicy == DepthEdgePolicy.DROP) 1 else 0).toByte())
             fields.putFloat(settings.edgeWeight)
             fields.put((if (settings.integrationMode == IntegrationMode.VOXEL_CENTER) 1 else 0).toByte())
+            // VERSION 3: the LIVE VECTORIZE snapshot cadence, so a replay can
+            // emit the same live-snapshot sequence the capture produced.
+            fields.putInt(settings.liveSnapshotFrames)
             val arr = fields.array()
             // Settings have only a length word; unlike frame blocks, no reserved word.
             out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(arr.size).array())
@@ -446,7 +453,9 @@ object RecordingReader {
             val magic = r.i32()
             if (magic != Recording.MAGIC) throw RecordingException("bad magic")
             val version = r.i32()
-            if (version != Recording.VERSION && version != Recording.LEGACY_VERSION) {
+            if (version != Recording.VERSION && version != Recording.VERSION_2 &&
+                version != Recording.LEGACY_VERSION
+            ) {
                 throw RecordingException("unsupported version: $version")
             }
             val sLen = r.i32()
@@ -467,6 +476,10 @@ object RecordingReader {
             val edgeDrop = s.bytes(1)[0] == 1.toByte()
             val edgeWeight = if (version >= 2) s.f32() else 0.5f
             val voxelCenter = s.bytes(1)[0] == 1.toByte()
+            // VERSION 3 appends the live-snapshot cadence; older recordings
+            // (and the committed v2 fixtures) read as the shared default.
+            val liveFrames = if (version > Recording.VERSION_2) s.i32()
+                else CaptureSettings.DEFAULT_LIVE_SNAPSHOT_FRAMES
             settings = CaptureSettings(
                 modeLabel = mode, voxelSizeMeters = voxel, minDepthMeters = minD,
                 maxDepthMeters = maxD, maxWeight = maxW, hardVoxelCap = cap,
@@ -475,6 +488,7 @@ object RecordingReader {
                 edgePolicy = if (edgeDrop) DepthEdgePolicy.DROP else DepthEdgePolicy.KEEP,
                 edgeWeight = edgeWeight,
                 integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
+                liveSnapshotFrames = liveFrames,
             )
         }
 

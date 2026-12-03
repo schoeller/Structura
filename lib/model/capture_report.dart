@@ -184,6 +184,14 @@ class CaptureReport {
   static const String liveFitNeverCompleteMessage =
       'Live fit never judged the scan complete.';
 
+  /// The provisional-live-objects disclosure (Phase 3): the objects drawn
+  /// LIVE during the scan were provisional and were discarded at finish —
+  /// the vector rows are the authoritative post-capture re-fit. Static so
+  /// the Report tab, the PDF and the tests share the exact wording.
+  static const String liveObjectsProvisionalNote =
+      'Objects shown live during capture were provisional — the vector rows '
+      'above are the final re-fit.';
+
   /// Footnote for the Frames section when the diagnostics carry no pipeline
   /// counters (iOS records session stats but not the per-frame counters).
   static const String androidCountersNote =
@@ -241,6 +249,12 @@ class CaptureReport {
     if (s == null) return liveFitNeverCompleteMessage;
     return 'Live fit judged the scan complete after ${formatClock(s * 1000)}.';
   }
+
+  /// The provisional-live-objects row ([liveObjectsProvisionalNote]) when
+  /// the scan was captured with live fitting; null otherwise — no row is
+  /// shown, exactly like [liveFitSummary].
+  String? get liveProvisionalSummary =>
+      liveFitActive ? liveObjectsProvisionalNote : null;
 
   static String _fmtAccuracy(double m) => m >= 10
       ? m.toStringAsFixed(0)

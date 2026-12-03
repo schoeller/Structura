@@ -1096,4 +1096,28 @@ void main() {
       expect(r.liveFitSummary, isNull);
     });
   });
+
+  group('live objects provisional note (Phase 3)', () {
+    test('flag off (or an old scan) → no provisional-objects row', () {
+      final r = CaptureReport.fromScan(
+        makeScan(diagnostics: fullDiagnostics()),
+      );
+      expect(r.liveProvisionalSummary, isNull);
+    });
+
+    test('live fit on → the disclosure that the live objects were '
+        'provisional and the vector rows are the final re-fit', () {
+      final r = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: fullDiagnostics(),
+          processMetrics: jsonEncode({
+            'liveVectorize': true,
+            'liveFitEnoughSeconds': 42,
+          }),
+        ),
+      );
+      expect(r.liveProvisionalSummary, CaptureReport.liveObjectsProvisionalNote);
+      expect(r.liveProvisionalSummary, contains('provisional'));
+    });
+  });
 }

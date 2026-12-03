@@ -6,6 +6,7 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.Log
+import com.google.ar.core.Camera
 import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Coordinates2d
@@ -121,6 +122,26 @@ class ArDepthRenderer(
   private val ptProj = FloatArray(16)
   private val ptView = FloatArray(16)
 
+  // ── LIVE VECTORIZE overlay program (Phase 3 GOAL A) ──────────────────────
+  // Translucent provisional-object polygons in the scan world frame. One VBO
+  // holds ALL objects' fan-triangulated world-space vertices; per object only
+  // a uniform colour+alpha and a glDrawArrays range change per frame. The
+  // staging FloatBuffer and the VBO grow geometrically and are REUSED — the
+  // GL thread allocates nothing per frame (and only grows on a bigger
+  // overlay, never per snapshot at steady state).
+  private var ovProgram = 0
+  private var ovPosition = 0
+  private var ovMvpLoc = 0
+  private var ovColorLoc = 0
+  private var ovVbo = 0
+  private var ovVboCapacityFloats = 0
+  private var ovStage: FloatBuffer = floatBuffer(FloatArray(0))
+  private var ovTriVerts = 0
+  private var ovUploaded: LiveOverlayObjects? = null
+  private val ovView = FloatArray(16)
+  private val ovProj = FloatArray(16)
+  private val ovMvp = FloatArray(16)
+
   // Snapshot hand-off: the fusion worker publishes, this thread uploads.
   private val uploadLock = Any()
   private var uploadData: FloatArray? = null
@@ -163,6 +184,15 @@ class ArDepthRenderer(
     ptColor = GLES20.glGetAttribLocation(ptProgram, "aColor")
     ptMvpLoc = GLES20.glGetUniformLocation(ptProgram, "uMVP")
 
+    ovProgram = buildProgram(OV_VERTEX, OV_FRAGMENT)
+    ovPosition = GLES20.glGetAttribLocation(ovProgram, "aPosition")
+    ovMvpLoc = GLES20.glGetUniformLocation(ovProgram, "uMVP")
+    ovColorLoc = GLES20.glGetUniformLocation(ovProgram, "uColor")
+    // A (re)created GL context invalidates the old VBO's storage: start over.
+    ovVboCapacityFloats = 0
+    ovTriVerts = 0
+    ovUploaded = null
+
     val cam = IntArray(1)
     GLES20.glGenTextures(1, cam, 0)
     cameraTexture = cam[0]
@@ -175,6 +205,10 @@ class ArDepthRenderer(
     val vbo = IntArray(1)
     GLES20.glGenBuffers(1, vbo, 0)
     ptVbo = vbo[0]
+
+    val ovVboIds = IntArray(1)
+    GLES20.glGenBuffers(1, ovVboIds, 0)
+    ovVbo = ovVboIds[0]
   }
 
   override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -259,6 +293,10 @@ class ArDepthRenderer(
     }
 
     drawCameraBackground(frame)
+    // LIVE VECTORIZE (Phase 3): the provisional-object overlay — drawn OVER
+    // the camera image, UNDER the inset, ONLY while tracking (the view matrix
+    // is meaningless otherwise, and drawing then would smear stale shapes).
+    if (tracking) drawLiveOverlay(frame.camera)
     if (frameIndex % 2 == 0) copyDepth(frame)
     drawPointInset()
     // LIVE VECTORIZE: refresh the tracked-planes snapshot AFTER the frame's
@@ -390,6 +428,9 @@ class ArDepthRenderer(
           sessionPaused = true
           plugin.glAckSessionPaused()
           plugin.fusion.sessionStats.onPause()
+          // A paused session shows no live geometry: the overlay (and the
+          // trailing snapshot stream behind it) belongs to active tracking.
+          plugin.clearLiveOverlay()
           status("Session paused — geometry kept. Resume to continue.",
               CaptureState.PAUSED)
         }
@@ -416,6 +457,9 @@ class ArDepthRenderer(
     loopNotified = false
     loggedAppliedConfig = false
     appliedCameraConfigJson = null
+    // …nor its provisional-object overlay: a fresh session draws nothing
+    // until Dart publishes new objects for THIS scan.
+    plugin.clearLiveOverlay()
     // …and a fresh set of session-quality timings: no duration/tracking/depth
     // nanoseconds from the previous scan may leak into this one's report.
     plugin.fusion.resetSessionStats()
@@ -489,6 +533,8 @@ class ArDepthRenderer(
     // EVERY close path funnels through here (finish handshake, cancel,
     // dispose): the Continue gate is cleared with the session it belonged to.
     plugin.glAckSessionClosed()
+    // …and the provisional-object overlay belongs to the session that is gone.
+    plugin.clearLiveOverlay()
   }
 
   /** Every depth-capable config the device offers, one log line each. */
@@ -556,6 +602,116 @@ class ArDepthRenderer(
     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     GLES20.glDisableVertexAttribArray(bgPosition)
     GLES20.glDisableVertexAttribArray(bgTexCoord)
+  }
+
+  // ── LIVE VECTORIZE overlay (Phase 3 GOAL A) ──────────────────────────────
+
+  /**
+   * Draw the provisional plane objects as filled translucent polygons anchored
+   * in the scan world frame (== the ARCore session's own coordinate frame, so
+   * they stay glued to the walls as the phone moves). Runs ON THE GL THREAD
+   * after the camera background and before the point inset.
+   *
+   * Each object's closed outline is fan-triangulated once per PUBLISHED
+   * snapshot ([uploadOverlay]) into one shared world-space VBO; per frame the
+   * pass only recomputes the ARCore camera matrices and issues one
+   * glDrawArrays range per object with its class colour and confidence alpha.
+   * Blending on; depth test OFF and depth mask OFF — the shapes paint over
+   * the camera image and must never leave depth values behind for the inset.
+   * Cleared by [StructuraCapturePlugin.clearLiveOverlay] on session close /
+   * cancel / new start / pause, and skipped while tracking is not TRACKING.
+   */
+  private fun drawLiveOverlay(camera: Camera) {
+    val snapshot = plugin.liveOverlay ?: return
+    if (snapshot.objectCount == 0 || snapshot.isBlank) return
+    // Re-upload only when Dart published a NEW immutable snapshot (reference
+    // comparison — never a per-frame copy).
+    if (ovUploaded !== snapshot) {
+      uploadOverlay(snapshot)
+      ovUploaded = snapshot
+    }
+    if (ovTriVerts == 0) return
+
+    // The same calls ARCore's own samples use, so the shapes line up with the
+    // camera image: the session world → camera view, and the camera-image-FOV
+    // projection for the current display geometry (setDisplayGeometry ran at
+    // the top of this frame).
+    camera.getViewMatrix(ovView, 0)
+    camera.getProjectionMatrix(ovProj, 0, OVERLAY_NEAR_CLIP, OVERLAY_FAR_CLIP)
+    Matrix.multiplyMM(ovMvp, 0, ovProj, 0, ovView, 0)
+
+    GLES20.glUseProgram(ovProgram)
+    GLES20.glUniformMatrix4fv(ovMvpLoc, 1, false, ovMvp, 0)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glDepthMask(false)
+
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ovVbo)
+    GLES20.glVertexAttribPointer(ovPosition, 3, GLES20.GL_FLOAT, false, 12, 0)
+    GLES20.glEnableVertexAttribArray(ovPosition)
+    var vertexOffset = 0
+    for (i in 0 until snapshot.objectCount) {
+      val triVerts = snapshot.triangleCount(i) * 3
+      if (triVerts <= 0) continue // degenerate outline (fewer than 3 vertices)
+      val rgb = LiveOverlayCodec.classColour(snapshot.classCodes[i])
+      val alpha = snapshot.alphas[i].coerceIn(0f, 1f) * LiveOverlayCodec.OVERLAY_ALPHA
+      GLES20.glUniform4f(ovColorLoc, rgb[0], rgb[1], rgb[2], alpha)
+      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, vertexOffset, triVerts)
+      vertexOffset += triVerts
+    }
+    GLES20.glDisableVertexAttribArray(ovPosition)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+    // Restore the state the neighbouring passes expect (the inset clears and
+    // depth-tests its own viewport; the background expects no depth test).
+    GLES20.glDepthMask(true)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
+  /**
+   * Fan-triangulate every object outline and upload the triangle vertices
+   * into the shared overlay VBO. Runs once per published snapshot ON THE GL
+   * THREAD; the only allocations are the geometric growths of the staging
+   * FloatBuffer and the VBO themselves.
+   * Winding per [LiveOverlayCodec.fanIndices]: triangle (0, i, i+1).
+   */
+  private fun uploadOverlay(s: LiveOverlayObjects) {
+    var totalTriVerts = 0
+    for (n in s.counts) if (n >= 3) totalTriVerts += (n - 2) * 3
+    if (totalTriVerts == 0) {
+      ovTriVerts = 0
+      return
+    }
+    if (ovStage.capacity() < totalTriVerts * 3) {
+      val cap = maxOf(totalTriVerts * 3, ovStage.capacity() * 2, 4096)
+      ovStage = ByteBuffer.allocateDirect(cap * 4)
+          .order(ByteOrder.nativeOrder())
+          .asFloatBuffer()
+    }
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ovVbo)
+    if (ovVboCapacityFloats < totalTriVerts * 3) {
+      val cap = maxOf(totalTriVerts * 3, ovVboCapacityFloats * 2, 4096)
+      GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, cap * 4, null, GLES20.GL_DYNAMIC_DRAW)
+      ovVboCapacityFloats = cap
+    }
+    ovStage.clear()
+    for (i in 0 until s.objectCount) {
+      val n = s.counts[i]
+      if (n < 3) continue
+      val base = s.pointOffset(i)
+      // Fan of the closed outline: (v0, vi, vi+1) for i in 1 until n-1.
+      var j = 1
+      while (j < n - 1) {
+        ovStage.put(s.points, base, 3)
+        ovStage.put(s.points, base + j * 3, 3)
+        ovStage.put(s.points, base + (j + 1) * 3, 3)
+        j++
+      }
+    }
+    ovStage.flip() // limit = written floats, position = 0: glBufferSubData reads exactly the payload
+    GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, totalTriVerts * 12, ovStage)
+    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+    ovTriVerts = totalTriVerts
   }
 
   // ── fused-point preview (bottom-left inset) ─────────────────────────────
@@ -1050,6 +1206,15 @@ class ArDepthRenderer(
     private const val TAG = "ArDepthRenderer"
     private val NDC_QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
 
+    /**
+     * Overlay projection clip planes (metres) for
+     * [Camera.getProjectionMatrix] — the near/far ARCore samples draw scene
+     * geometry with; only the FOV matters for alignment with the camera
+     * image, the clip planes just bound the frustum beyond scan depth.
+     */
+    private const val OVERLAY_NEAR_CLIP = 0.1f
+    private const val OVERLAY_FAR_CLIP = 100f
+
     private const val BG_VERTEX = """
         attribute vec4 aPosition;
         attribute vec2 aTexCoord;
@@ -1089,6 +1254,22 @@ class ArDepthRenderer(
         varying vec3 vColor;
         void main() {
           gl_FragColor = vec4(vColor * uDim, 1.0);
+        }
+    """
+
+    private const val OV_VERTEX = """
+        attribute vec3 aPosition;
+        uniform mat4 uMVP;
+        void main() {
+          gl_Position = uMVP * vec4(aPosition, 1.0);
+        }
+    """
+
+    private const val OV_FRAGMENT = """
+        precision mediump float;
+        uniform vec4 uColor;
+        void main() {
+          gl_FragColor = uColor;
         }
     """
   }

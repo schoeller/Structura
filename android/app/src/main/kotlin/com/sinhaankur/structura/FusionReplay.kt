@@ -22,6 +22,7 @@ class ReplayOverrides(
     val edgeThresholdMinMeters: Float? = null,
     val missingConfidenceWeight: Float? = null,
     val rejectStalePoseDepthPairs: Boolean? = null,
+    val liveSnapshotFrames: Int? = null,
 ) {
     val any: Boolean
         get() = integrationMode != null || voxelSizeMeters != null ||
@@ -29,7 +30,8 @@ class ReplayOverrides(
             minConfidence != null || incidenceEnabled != null || minIncidenceCos != null ||
             edgePolicy != null || edgeWeight != null || depthStepPixels != null ||
             edgeThresholdRelative != null || edgeThresholdMinMeters != null ||
-            missingConfidenceWeight != null || rejectStalePoseDepthPairs != null
+            missingConfidenceWeight != null || rejectStalePoseDepthPairs != null ||
+            liveSnapshotFrames != null
 
     /** The recording's settings with every explicitly-set override applied. */
     fun applyTo(s: CaptureSettings): CaptureSettings = CaptureSettings(
@@ -50,6 +52,7 @@ class ReplayOverrides(
         missingConfidenceWeight = missingConfidenceWeight ?: s.missingConfidenceWeight,
         rejectStalePoseDepthPairs = rejectStalePoseDepthPairs ?: s.rejectStalePoseDepthPairs,
         integrationMode = integrationMode ?: s.integrationMode,
+        liveSnapshotFrames = liveSnapshotFrames ?: s.liveSnapshotFrames,
     )
 
     /** JSON of ONLY the explicitly-set overrides — recorded in every report. */
@@ -76,9 +79,30 @@ class ReplayOverrides(
         edgeThresholdMinMeters?.let { put("edgeThresholdMinMeters", "$it") }
         missingConfidenceWeight?.let { put("missingConfidenceWeight", "$it") }
         rejectStalePoseDepthPairs?.let { put("rejectStalePoseDepthPairs", "$it") }
+        liveSnapshotFrames?.let { put("liveSnapshotFrames", "$it") }
         b.append("}")
         return b.toString()
     }
+}
+
+/**
+ * One deterministic live-snapshot summary of a replay (Phase 3 GOAL B): the
+ * sequence number and content digest of one snapshot the replay took at the
+ * recording's live-snapshot cadence — the same (seq, point bytes) pairs live
+ * capture emits through the `liveSeq`/`livePoints` event keys, summarized so
+ * a golden test can pin that live and replay agree without comparing
+ * megabytes.
+ */
+data class LiveSnapshotSummary(
+    /** Monotonic per-replay sequence, 1-based — identical to live `liveSeq`. */
+    val seq: Int,
+    /** XYZ points the snapshot carried (after live decimation). */
+    val pointCount: Int,
+    /** SHA-256 hex of the snapshot's float32-LE XYZ point bytes. */
+    val pointsSha256: String,
+) {
+    fun toJson(): String =
+        """{"seq":$seq,"pointCount":$pointCount,"pointsSha256":"$pointsSha256"}"""
 }
 
 /**
@@ -120,6 +144,13 @@ object FusionReplay {
         /** Surface extraction time only; zero when extraction was not attempted. */
         val extractMs: Float,
         val truncatedRecording: Boolean,
+        /**
+         * The live-snapshot sequence the replay emitted at the cadence the
+         * recording stores ([CaptureSettings.liveSnapshotFrames], overridable):
+         * deterministic (seq, pointCount, pointsSha256) per snapshot, in
+         * emission order — the golden pin that live and replay agree.
+         */
+        val liveSnapshots: List<LiveSnapshotSummary> = emptyList(),
     ) {
         val meshSha256: String? get() = result?.meshSha256()
         val cloudSha256: String? get() = result?.cloudSha256()
@@ -138,6 +169,13 @@ object FusionReplay {
             b.append(",\"integrationMs\":$integrationMs")
             b.append(",\"extractMs\":$extractMs")
             b.append(",\"truncatedRecording\":$truncatedRecording")
+            b.append(",\"liveSnapshotFrames\":${appliedSettings.liveSnapshotFrames}")
+            b.append(",\"liveSnapshots\":[")
+            liveSnapshots.forEachIndexed { i, s ->
+                if (i > 0) b.append(',')
+                b.append(s.toJson())
+            }
+            b.append("]")
             b.append(",\"recordingSettings\":${recordingSettings.toJson()}")
             b.append(",\"appliedSettings\":${appliedSettings.toJson()}")
             b.append(",\"overrides\":$overridesJson")
@@ -196,6 +234,13 @@ object FusionReplay {
         // packets' own depth timestamps; 0 = not yet sampled = gate open.
         var lastDepthTs = 0L
         var intervalEmaMs = 0.0
+        // LIVE VECTORIZE (Phase 3 GOAL B): the replay emits the SAME live
+        // snapshot sequence live capture would have produced at the recording
+        // cadence — the counter/sequence live state mirrors [ScanFusion]'s
+        // `framesSinceSnapshot`/`liveSeq` exactly (worker-confined locals).
+        var framesSinceSnapshot = 0
+        var liveSeq = 0
+        val liveSnapshots = ArrayList<LiveSnapshotSummary>()
         for (p in packets) {
             frames++
             // Fresh-depth interval EMA FIRST — the live renderer updates the
@@ -236,6 +281,16 @@ object FusionReplay {
                 integrationMs += (System.nanoTime() - started) / 1e6f
                 onPacketConsumed(p) // release/drop before the next frame is read
             }
+            // The live worker advances the snapshot cadence in the same place —
+            // the tail of [ScanFusion.process], once per integrated frame.
+            if (++framesSinceSnapshot >= applied.liveSnapshotFrames) {
+                framesSinceSnapshot = 0
+                val summary = takeLiveSnapshot(grid)
+                if (summary != null) {
+                    liveSeq += 1
+                    liveSnapshots.add(LiveSnapshotSummary(liveSeq, summary.first, summary.second))
+                }
+            }
         }
         val truncated = truncatedRecording()
         val staleSkipped = grid.counters.stalePairSkipped.get()
@@ -244,7 +299,7 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "no-frames",
                 "No depth frames were integrated — nothing to extract.",
                 recordingSettings, applied, overrides.toJson(),
-                0, integrationMs, 0f, truncated)
+                0, integrationMs, 0f, truncated, liveSnapshots)
         }
         val extractionStarted = System.nanoTime()
         val fr = try {
@@ -255,7 +310,7 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "extract-failed",
                 "${t.javaClass.simpleName}: ${t.message}",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, integrationMs, extractMs, truncated)
+                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
         }
         val extractMs = (System.nanoTime() - extractionStarted) / 1e6f
         if (fr.mesh.triangleCount == 0) {
@@ -264,11 +319,30 @@ object FusionReplay {
                 "Surface Nets produced no triangles from ${grid.voxels.size} voxels " +
                     "(${fr.mesh.skippedCells} cells had unobserved corners).",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, integrationMs, extractMs, truncated)
+                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
         }
         return Result(
             frames, integrated, failed, staleSkipped, fr, null, null,
             recordingSettings, applied, overrides.toJson(),
-            grid.voxels.size, integrationMs, extractMs, truncated)
+            grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
+    }
+
+    /**
+     * One live snapshot off the replayed grid — the SAME production path live
+     * capture uses ([SurfaceExtractor.snapshotSurface] →
+     * [LiveVectorizeCodec.decimateToXyzBytes]), with the same skip rules as
+     * [ScanFusion.maybeEmitSnapshot]: an empty grid or a snapshot with no
+     * surface points produces NO summary and does NOT advance the sequence.
+     * Deterministic: a byte-identical grid yields byte-identical point bytes.
+     */
+    private fun takeLiveSnapshot(grid: TsdfGrid): Pair<Int, String>? {
+        if (grid.voxels.isEmpty()) return null
+        val (data, count) = SurfaceExtractor.snapshotSurface(grid, ScanFusion.SNAPSHOT_SURFACE_BUDGET)
+        if (count <= 0) return null
+        val bytes = LiveVectorizeCodec.decimateToXyzBytes(
+            data, count, LiveVectorizeCodec.livePointBudget)
+        return Pair(
+            LiveVectorizeCodec.keptFor(count, LiveVectorizeCodec.livePointBudget),
+            sha256Hex(bytes))
     }
 }

@@ -518,6 +518,11 @@ class _ReviewScreenState extends State<ReviewScreen>
               // object fitting, state when it first judged the scan
               // complete — or honestly that it never did.
               if (r.liveFitSummary != null) _Row('Live fit', r.liveFitSummary!),
+              // Phase 3: the provisional-objects disclosure — what was drawn
+              // live was provisional and discarded; the rows above are the
+              // final re-fit. Same wording the PDF prints.
+              if (r.liveProvisionalSummary != null)
+                _Row('Live objects', r.liveProvisionalSummary!),
             ],
           ),
           _Section(
