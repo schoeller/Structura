@@ -74,6 +74,77 @@ object FlatWallsSettings {
 }
 
 /**
+ * The pure builder behind the plugin's throttled progress event — extracted
+ * verbatim from [StructuraCapturePlugin.onProgress] so the LIVE VECTORIZE
+ * additions and their flag-OFF behaviour are JVM-testable: with
+ * [liveExtras] null the map is byte-for-byte the historical progress event
+ * (same keys, types and insertion order — StandardMessageCodec encodes maps
+ * by iteration order); with it non-null the five live keys ride along.
+ */
+internal object ProgressEventBuilder {
+  fun build(
+      coverage: Double,
+      frameCount: Int,
+      vertexCount: Int,
+      frameMsAvg: Float,
+      frameMsMax: Float,
+      counters: FusionCounters,
+      stats: SessionStats,
+      voxelFill: Double,
+      voxelCapReached: Boolean,
+      spatial: SpatialCoverage,
+      cameraYawDeg: Double,
+      liveExtras: Map<String, Any>? = null,
+  ): Map<String, Any?> {
+    val c = counters
+    val map = linkedMapOf<String, Any?>(
+        "coverage" to coverage,
+        "frameCount" to frameCount,
+        "vertexCount" to vertexCount,
+        "frameMsAvg" to frameMsAvg.toDouble(),
+        "frameMsMax" to frameMsMax.toDouble(),
+        "acquired" to c.acquired.get(),
+        "fresh" to c.fresh.get(),
+        "staleSkipped" to c.staleSkipped.get(),
+        "stalePairSkipped" to c.stalePairSkipped.get(),
+        "submitted" to c.submitted.get(),
+        "integrated" to c.integrated.get(),
+        "droppedQueueFull" to c.droppedQueueFull.get(),
+        "droppedNoBuffer" to c.droppedNoBuffer.get(),
+        "failedFrames" to c.failedFrames.get(),
+        "queueLatencyMs" to c.queueLatencyAvgMs.get() / 100.0,
+        "acquireMs" to c.acquireMsAvg.get() / 100.0,
+        "copyMs" to c.copyMsAvg.get() / 100.0,
+        "recordMs" to c.recordMsAvg.get() / 100.0,
+        "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
+        "voxels" to vertexCount,
+        // Hard-voxel-cap visibility: fill level 0..1 and whether the cap
+        // refused a NEW voxel. Read from the worker-published volatiles.
+        "voxelFill" to voxelFill,
+        "voxelCapReached" to voxelCapReached,
+        // Spatial coverage — which directions around the scan have been
+        // observed (scores RELATIVE to the scan itself, not % of the room)
+        // plus where the camera points, so the HUD can draw gaps relative
+        // to the user. Read from the worker-published volatile snapshots.
+        "sectorCoverage" to spatial.sectors.map { it.toDouble() },
+        "floorCoverage" to spatial.floor.toDouble(),
+        "ceilingCoverage" to spatial.ceiling.toDouble(),
+        "cameraYawDeg" to cameraYawDeg,
+        // Live session-quality stats — read from the SAME SessionStats the
+        // finish diagnostics serialize as "sessionStats", so the HUD and
+        // the persisted report can never disagree.
+        "sessionDurationMs" to stats.durationMs,
+        "sessionTrackingMs" to stats.trackingMs,
+        "trackingLostTransitions" to stats.trackingLostTransitions,
+        "sessionDepthMs" to stats.depthMs,
+        "freshDepthFrames" to stats.freshDepthFrames,
+    )
+    if (liveExtras != null) map.putAll(liveExtras)
+    return map
+  }
+}
+
+/**
  * Android capture bridge — ARCore Depth API.
  *
  * Implements the `structura/capture` MethodChannel + `structura/capture/events`
@@ -98,7 +169,65 @@ class StructuraCapturePlugin(private val activity: Activity) :
   private var frameCount = 0
   private val mainHandler = Handler(Looper.getMainLooper())
 
-  val fusion = ScanFusion().apply { setProgressListener(this@StructuraCapturePlugin) }
+  /**
+   * LIVE VECTORIZE (flag ON only) — invoked on the fusion worker every
+   * [ScanFusion.liveSnapshotFrames] integrated frames with the decimated
+   * snapshot and the latest planes. Hops to the main thread and sends ONE
+   * progress event — the SAME map [onProgress] builds, plus the five live
+   * keys. Fire-and-forget at the snapshot cadence: nothing is queued and
+   * nothing is dropped here; Dart skips stale `liveSeq` values.
+   */
+  private val liveSnapshotSink: ScanFusion.LiveSnapshotListener =
+      object : ScanFusion.LiveSnapshotListener {
+    override fun onLiveSnapshot(
+        liveSeq: Int,
+        points: ByteArray,
+        pointCount: Int,
+        planes: List<Map<String, Double>>,
+    ) {
+      mainHandler.post {
+        emitProgress(
+            lastCoverage, fusion.avgIntegrateMs, fusion.maxIntegrateMs,
+            LiveVectorizeCodec.liveExtras(liveSeq, points, pointCount, planes))
+      }
+    }
+  }
+
+  val fusion = ScanFusion().apply {
+    setProgressListener(this@StructuraCapturePlugin)
+    setLiveSnapshotListener(liveSnapshotSink)
+    // The GL thread publishes tracked planes here; the fusion worker reads
+    // them through the provider seam when it builds a live event.
+    livePlanesProvider = { this@StructuraCapturePlugin.livePlanes }
+  }
+
+  // ── LIVE VECTORIZE state (flag-gated; all defaults keep the flag OFF) ────
+
+  /**
+   * The `liveVectorize` start argument (default false). When false NOTHING
+   * changes: no live keys are ever added to any event, the worker never
+   * builds live payloads, and the GL thread never collects planes — the
+   * event stream is byte-for-byte identical to today's.
+   */
+  @Volatile var liveVectorize: Boolean = false
+    private set
+
+  /**
+   * The currently TRACKING ARCore planes as pure [LivePlane] snapshots,
+   * published by the GL thread (which alone may touch the session) once per
+   * snapshot cadence and read by the fusion worker through
+   * [ScanFusion.livePlanesProvider]. Replaced WHOLESALE with a freshly built
+   * read-only list — never mutated in place — so a volatile read always sees
+   * one coherent list. Cleared by [start] so a new scan never inherits the
+   * previous session's planes.
+   */
+  @Volatile var livePlanes: List<LivePlane> = emptyList()
+    private set
+
+  /** GL thread (only): publish a fresh planes snapshot, wholesale. */
+  fun publishLivePlanes(planes: List<LivePlane>) {
+    livePlanes = planes.toList()
+  }
 
   // ── session state machine — session touched only on the GL thread ────────
   @Volatile var glSession: Session? = null
@@ -161,7 +290,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
             (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
             (call.argument<Any>("record") as? Boolean) ?: false,
             call.argument<String>("recordDir"),
-            call.argument<Boolean>("flatWalls"))
+            call.argument<Boolean>("flatWalls"),
+            (call.argument<Any>("liveVectorize") as? Boolean) ?: false)
         result.success(null)
       }
       "pause" -> {
@@ -206,6 +336,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * anything absent falls back to the mode preset. [flatWalls] is the opt-in
    * experimental flatter-walls request — honoured for Room alone
    * ([FlatWallsSettings]); a true flag on another mode is logged and ignored.
+   * [liveVectorize] (Phase 2, default false) arms the live plane-fit stream:
+   * every [ScanFusion.liveSnapshotFrames] integrated frames the plugin sends
+   * ONE progress event carrying the decimated snapshot points and the
+   * currently tracked planes (see [ProgressEventBuilder]/[LiveVectorizeCodec]);
+   * false keeps the event stream byte-for-byte identical to today's.
    */
   private fun start(
     mode: String,
@@ -215,7 +350,21 @@ class StructuraCapturePlugin(private val activity: Activity) :
     record: Boolean,
     recordDir: String?,
     flatWalls: Boolean? = null,
+    liveVectorize: Boolean = false,
   ) {
+    // LIVE VECTORIZE arm/disarm FIRST: a new scan never inherits the previous
+    // session's flag or planes. With the flag false NOTHING below (or in the
+    // fusion/renderer) behaves differently — no live keys are ever sent.
+    this.liveVectorize = liveVectorize
+    fusion.liveVectorize = liveVectorize
+    livePlanes = emptyList()
+    if (liveVectorize) {
+      Log.i("StructuraCapture",
+          "liveVectorize enabled — live plane fit snapshots every " +
+              "${ScanFusion.liveSnapshotFrames} integrated frames " +
+              "(≤${LiveVectorizeCodec.livePointBudget} points, " +
+              "≤${LiveVectorizeCodec.maxLivePlanes} planes).")
+    }
     // A fresh start SUPERSEDES any live capture first — a still-open
     // checkpoint session, an in-flight finish/checkpoint and an open
     // recording are torn down with the exact cancel mechanics before the new
@@ -982,7 +1131,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   /** Progress from the fusion worker (main thread, throttled by the worker).
    *  Carries the milestone-8 counters: acquired/fresh/submitted/integrated/
-   *  dropped/failed, queue latency, voxel state, per-stage timings. */
+   *  dropped/failed, queue latency, voxel state, per-stage timings. The map
+   *  itself is built by the pure [ProgressEventBuilder] — with the
+   *  `liveVectorize` flag OFF it is byte-for-byte the historical event. */
   override fun onProgress(
       coverage: Double,
       vertexCount: Int,
@@ -991,53 +1142,28 @@ class StructuraCapturePlugin(private val activity: Activity) :
   ) {
     lastCoverage = coverage
     lastVertexCount = vertexCount
+    emitProgress(coverage, frameMsAvg, frameMsMax, liveExtras = null)
+  }
+
+  /**
+   * Build and send ONE progress event — the shared throttle path for the
+   * regular 36-frame progress cadence ([onProgress]) and, flag ON only, the
+   * live-snapshot cadence ([liveSnapshotSink]). [liveExtras] is null on the
+   * regular path: no live keys are ever added there.
+   */
+  private fun emitProgress(
+      coverage: Double,
+      frameMsAvg: Float,
+      frameMsMax: Float,
+      liveExtras: Map<String, Any>?,
+  ) {
     frameCount++
-    val c = fusion.counters
-    val st = fusion.sessionStats
-    eventSink?.success(
-        mapOf(
-            "coverage" to coverage,
-            "frameCount" to frameCount,
-            "vertexCount" to vertexCount,
-            "frameMsAvg" to frameMsAvg.toDouble(),
-            "frameMsMax" to frameMsMax.toDouble(),
-            "acquired" to c.acquired.get(),
-            "fresh" to c.fresh.get(),
-            "staleSkipped" to c.staleSkipped.get(),
-            "stalePairSkipped" to c.stalePairSkipped.get(),
-            "submitted" to c.submitted.get(),
-            "integrated" to c.integrated.get(),
-            "droppedQueueFull" to c.droppedQueueFull.get(),
-            "droppedNoBuffer" to c.droppedNoBuffer.get(),
-            "failedFrames" to c.failedFrames.get(),
-            "queueLatencyMs" to c.queueLatencyAvgMs.get() / 100.0,
-            "acquireMs" to c.acquireMsAvg.get() / 100.0,
-            "copyMs" to c.copyMsAvg.get() / 100.0,
-            "recordMs" to c.recordMsAvg.get() / 100.0,
-            "depthIntervalMs" to c.depthIntervalMsAvg.get() / 100.0,
-            "voxels" to vertexCount,
-            // Hard-voxel-cap visibility: fill level 0..1 and whether the cap
-            // refused a NEW voxel. Read from the worker-published volatiles.
-            "voxelFill" to fusion.lastVoxelFill,
-            "voxelCapReached" to fusion.lastVoxelCapReached,
-            // Spatial coverage — which directions around the scan have been
-            // observed (scores RELATIVE to the scan itself, not % of the room)
-            // plus where the camera points, so the HUD can draw gaps relative
-            // to the user. Read from the worker-published volatile snapshots.
-            "sectorCoverage" to fusion.lastSpatialCoverage.sectors.map { it.toDouble() },
-            "floorCoverage" to fusion.lastSpatialCoverage.floor.toDouble(),
-            "ceilingCoverage" to fusion.lastSpatialCoverage.ceiling.toDouble(),
-            "cameraYawDeg" to fusion.lastCameraYawDeg,
-            // Live session-quality stats — read from the SAME SessionStats the
-            // finish diagnostics serialize as "sessionStats", so the HUD and
-            // the persisted report can never disagree.
-            "sessionDurationMs" to st.durationMs,
-            "sessionTrackingMs" to st.trackingMs,
-            "trackingLostTransitions" to st.trackingLostTransitions,
-            "sessionDepthMs" to st.depthMs,
-            "freshDepthFrames" to st.freshDepthFrames,
-        )
-    )
+    eventSink?.success(ProgressEventBuilder.build(
+        coverage, frameCount, lastVertexCount, frameMsAvg, frameMsMax,
+        fusion.counters, fusion.sessionStats,
+        fusion.lastVoxelFill, fusion.lastVoxelCapReached,
+        fusion.lastSpatialCoverage, fusion.lastCameraYawDeg,
+        liveExtras))
   }
 
   /**

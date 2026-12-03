@@ -77,6 +77,7 @@ void main() {
     ScanLoopInfo? loop,
     ScanCalibration? calibration,
     bool gravityAligned = false,
+    String? processMetrics,
   }) =>
       Scan(
         id: id,
@@ -91,6 +92,7 @@ void main() {
         gravityAligned: gravityAligned,
         diagnosticsJson:
             diagnostics == null ? null : jsonEncode(diagnostics),
+        processMetricsJson: processMetrics,
       );
 
   group('parsing a full diagnostics payload', () {
@@ -1041,6 +1043,57 @@ void main() {
       expect(CaptureReport.formatRatio01(0.8), '80%');
       expect(CaptureReport.formatRatio01(0.806), '81%');
       expect(CaptureReport.formatRatio01(1), '100%');
+    });
+  });
+
+  group('live fit note (Phase 2)', () {
+    test('flag off (or an old scan) → no live-fit row at all', () {
+      final r = CaptureReport.fromScan(
+        makeScan(diagnostics: fullDiagnostics()),
+      );
+      expect(r.liveFitActive, isFalse);
+      expect(r.liveFitSummary, isNull);
+    });
+
+    test('live fit on, never judged complete → the honest never line', () {
+      final r = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: fullDiagnostics(),
+          processMetrics: jsonEncode({'liveVectorize': true}),
+        ),
+      );
+      expect(r.liveFitActive, isTrue);
+      expect(r.liveFitEnoughSeconds, isNull);
+      expect(r.liveFitSummary, 'Live fit never judged the scan complete.');
+    });
+
+    test('judged complete at 95 s → "after 1:35."', () {
+      final r = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: fullDiagnostics(),
+          processMetrics: jsonEncode({
+            'verticesBefore': 1,
+            'liveVectorize': true,
+            'liveFitEnoughSeconds': 95,
+          }),
+        ),
+      );
+      expect(r.liveFitEnoughSeconds, 95);
+      expect(
+        r.liveFitSummary,
+        'Live fit judged the scan complete after 1:35.',
+      );
+    });
+
+    test('corrupt processMetrics degrade to no live-fit record', () {
+      final r = CaptureReport.fromScan(
+        makeScan(
+          diagnostics: fullDiagnostics(),
+          processMetrics: '{not json',
+        ),
+      );
+      expect(r.liveFitActive, isFalse);
+      expect(r.liveFitSummary, isNull);
     });
   });
 }

@@ -1628,3 +1628,129 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         const val NEUTRAL_B = 0.78f
     }
 }
+
+// ── LIVE VECTORIZE (Phase 2): pure pieces of the live-snapshot event ─────────
+
+/**
+ * Pure snapshot of ONE ARCore tracked plane, collected on the GL thread (the
+ * only thread allowed to touch the session) and published as an immutable
+ * list the fusion worker reads when it builds the live event. Carries exactly
+ * what the channel contract needs — unit normal + a point on the plane (the
+ * plane-centre pose translation), metres, scan world frame — plus the
+ * collection-order sort key that gives the event a stable plane order
+ * (ARCore's Java API exposes no plane id).
+ */
+data class LivePlane(
+    val nx: Double,
+    val ny: Double,
+    val nz: Double,
+    val cx: Double,
+    val cy: Double,
+    val cz: Double,
+    /** GL-thread identity hash of the source trackable — stable within one
+     *  published list; ties break on the plane's content below. */
+    val sortKey: Int = 0,
+)
+
+/**
+ * The pure helpers behind the `liveVectorize` channel contract (Phase 2):
+ * decimation of the EXISTING inset snapshot to the live point budget as
+ * float32 little-endian XYZ bytes, deterministic ordering/capping of the
+ * tracked planes, and the live event-map extras. No Android, no ARCore —
+ * fully JVM-tested; thresholds are unvalidated until device-tested.
+ */
+object LiveVectorizeCodec {
+
+    /**
+     * Live update decimation budget (points): the snapshot is thinned to at
+     * most this many XYZ triples per live event by taking every k-th point
+     * (k = ceil(snapshotCount / budget)) — deterministic, ~20k × 12 B ≈
+     * 240 KB worst case per second. Unvalidated until device-tested.
+     */
+    const val livePointBudget = 20_000
+
+    /** At most this many tracked planes ride one live event. */
+    const val maxLivePlanes = 16
+
+    /**
+     * Decimation stride: every k-th point with k = ceil(count / budget), so
+     * at most [livePointBudget] points survive. Never below 1; degenerate
+     * inputs (count ≤ 0 or budget ≤ 0) keep stride 1.
+     */
+    fun strideFor(pointCount: Int, budget: Int = livePointBudget): Int =
+        if (pointCount <= 0 || budget <= 0) 1
+        else ((pointCount + budget - 1) / budget).coerceAtLeast(1)
+
+    /** How many points survive a [strideFor] stride: ceil(count / stride). */
+    fun keptFor(pointCount: Int, budget: Int = livePointBudget): Int {
+        val k = strideFor(pointCount, budget)
+        return if (pointCount <= 0) 0 else (pointCount + k - 1) / k
+    }
+
+    /**
+     * Decimate an interleaved xyzrgb snapshot ([SurfaceExtractor.snapshotSurface]
+     * layout, 6 floats per point) to float32 LITTLE-ENDIAN XYZ triples — the
+     * wire format of the `livePoints` key — taking every [strideFor]-th point
+     * in snapshot order. Deterministic for a given snapshot.
+     */
+    fun decimateToXyzBytes(data: FloatArray, pointCount: Int, budget: Int = livePointBudget): ByteArray {
+        require(pointCount >= 0) { "negative point count" }
+        if (data.size < pointCount * 6) {
+            throw IllegalArgumentException(
+                "snapshot data holds ${data.size / 6} points, expected $pointCount")
+        }
+        val k = strideFor(pointCount, budget)
+        val out = ByteArray(keptFor(pointCount, budget) * 12)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        var i = 0
+        while (i < pointCount) {
+            bb.putFloat(data[i * 6])
+            bb.putFloat(data[i * 6 + 1])
+            bb.putFloat(data[i * 6 + 2])
+            i += k
+        }
+        return out
+    }
+
+    /**
+     * Stable plane order (sorted by the GL-thread sort key, content as
+     * tiebreak), capped at [max] planes. Deterministic for a given list.
+     */
+    fun sortAndCap(planes: List<LivePlane>, max: Int = maxLivePlanes): List<LivePlane> =
+        planes.sortedWith(compareBy(
+            { it.sortKey }, { it.nx }, { it.ny }, { it.nz },
+            { it.cx }, { it.cy }, { it.cz }))
+            .take(max.coerceAtLeast(0))
+
+    /** One plane as the contract's map: nx, ny, nz, cx, cy, cz — all Double. */
+    fun planeMap(p: LivePlane): Map<String, Double> = linkedMapOf(
+        "nx" to p.nx, "ny" to p.ny, "nz" to p.nz,
+        "cx" to p.cx, "cy" to p.cy, "cz" to p.cz,
+    )
+
+    fun planeMaps(planes: List<LivePlane>): List<Map<String, Double>> =
+        planes.map { planeMap(it) }
+
+    /**
+     * The live keys added to the progress event map (flag ON only):
+     * liveSeq Int, livePointCount Int, livePoints ByteArray (float32 LE XYZ,
+     * pointCount × 12 bytes), livePlaneCount Int, livePlanes
+     * List<Map<String, Double>>.
+     */
+    fun liveExtras(
+        liveSeq: Int,
+        points: ByteArray,
+        pointCount: Int,
+        planes: List<Map<String, Double>>,
+    ): Map<String, Any> = linkedMapOf(
+        "liveSeq" to liveSeq,
+        "livePointCount" to pointCount,
+        "livePoints" to points,
+        "livePlaneCount" to planes.size,
+        "livePlanes" to planes,
+    )
+
+    /** The five live keys, for tests and flag-OFF assertions. */
+    val liveKeys: Set<String> = setOf(
+        "liveSeq", "livePointCount", "livePoints", "livePlaneCount", "livePlanes")
+}

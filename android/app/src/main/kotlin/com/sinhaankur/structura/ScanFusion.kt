@@ -66,6 +66,26 @@ class ScanFusion(
     @Volatile private var listener: ProgressListener? = null
     @Volatile private var snapshotListener: ((FloatArray, Int) -> Unit)? = null
 
+    /**
+     * LIVE VECTORIZE callback (flag ON only): invoked on the fusion worker at
+     * the snapshot cadence with the decimated XYZ bytes and the latest planes.
+     * The plugin hops to the main thread and sends one progress event.
+     */
+    interface LiveSnapshotListener {
+        fun onLiveSnapshot(
+            liveSeq: Int,
+            points: ByteArray,
+            pointCount: Int,
+            planes: List<Map<String, Double>>,
+        )
+    }
+
+    @Volatile private var liveListener: LiveSnapshotListener? = null
+
+    fun setLiveSnapshotListener(l: LiveSnapshotListener?) {
+        liveListener = l
+    }
+
     private val pending = AtomicInteger(0)
 
     /**
@@ -115,6 +135,34 @@ class ScanFusion(
     private var framesSinceProgress = 0
     private var framesSinceSnapshot = 0
 
+    // ── LIVE VECTORIZE (Phase 2, flag-gated) ─────────────────────────────────
+
+    /**
+     * LIVE VECTORIZE master switch, set by the plugin's `start` from the
+     * `liveVectorize` argument (default false). When false NOTHING in the
+     * snapshot/progress paths changes — the worker never builds live events
+     * and no live keys are ever sent. Read on the worker, written on the
+     * platform thread — volatile.
+     */
+    @Volatile var liveVectorize: Boolean = false
+
+    /**
+     * Planes snapshot provider: returns the GL thread's latest published list
+     * of tracked ARCore planes ([LivePlane], immutable, replaced wholesale —
+     * see [StructuraCapturePlugin.publishLivePlanes]). The worker reads it
+     * through this seam so [ScanFusion] stays ARCore-free; ARCore is NEVER
+     * touched from the worker thread.
+     */
+    @Volatile var livePlanesProvider: () -> List<LivePlane> = { emptyList() }
+
+    /**
+     * Monotonic live-event sequence number, reset to 0 by [configure] and
+     * [reset]. Worker-confined: every read and write happens inside the
+     * worker FIFO (configure/reset bodies and [maybeEmitLiveSnapshot]), so
+     * no volatile is needed. Dart uses it to skip stale live events.
+     */
+    private var liveSeq = 0
+
     // ── per-stage timings (worker-written, volatile-read) ───────────────────
     @Volatile var lastExtractMs = 0f
         private set
@@ -161,6 +209,7 @@ class ScanFusion(
             recordingRequested = false
             framesSinceProgress = 0
             framesSinceSnapshot = 0
+            liveSeq = 0
             avgIntegrateMs = 0f
             maxIntegrateMs = 0f
             lastExtractMs = 0f
@@ -457,15 +506,50 @@ class ScanFusion(
     }
 
     private fun maybeEmitSnapshot() {
-        if (++framesSinceSnapshot < 30) return
+        if (++framesSinceSnapshot < liveSnapshotFrames) return
         framesSinceSnapshot = 0
-        val l = snapshotListener ?: return
+        val l = snapshotListener
+        val live = liveVectorize && liveListener != null
+        if (l == null && !live) return
         if (grid.voxels.isEmpty) return
         val (data, count) = SurfaceExtractor.snapshotSurface(grid, previewBudget)
         if (count > 0) {
-            val payload = if (data.size == count * 6) data else data.copyOf(count * 6)
-            l(payload, count)
+            if (l != null) {
+                val payload = if (data.size == count * 6) data else data.copyOf(count * 6)
+                l(payload, count)
+            }
+            if (live) maybeEmitLiveSnapshot(data, count)
         }
+    }
+
+    /**
+     * LIVE VECTORIZE (flag ON only): ONE live progress event per snapshot,
+     * built from the SAME decimated snapshot that feeds the inset — no second
+     * snapshot pass. The points are re-decimated to [LiveVectorizeCodec.livePointBudget]
+     * float32-LE XYZ triples; the planes are the GL thread's latest published
+     * snapshot (never an ARCore call — those stay on the GL thread), at most
+     * [LiveVectorizeCodec.maxLivePlanes] in a stable order.
+     *
+     * Drop policy — SEQUENCE NUMBERS, not acks: the event carries a
+     * monotonically increasing `liveSeq` (reset on configure/reset) and
+     * delivery is fire-and-forget; Dart skips stale sequence numbers. An
+     * ack-round-trip (`liveEventInFlight` cleared by `ackLiveSnapshot`) was
+     * rejected deliberately: it adds a platform-thread → worker write per
+     * event and one delayed Dart ack would silently suppress every later
+     * live update for the rest of the scan. Sequence numbers can never wedge.
+     * Runs on the worker thread.
+     */
+    private fun maybeEmitLiveSnapshot(data: FloatArray, count: Int) {
+        val l = liveListener ?: return
+        if (data.size < count * 6) return // defensive: never encode a torn snapshot
+        val points = LiveVectorizeCodec.decimateToXyzBytes(
+            data, count, LiveVectorizeCodec.livePointBudget)
+        val planes = LiveVectorizeCodec.sortAndCap(
+            livePlanesProvider(), LiveVectorizeCodec.maxLivePlanes)
+        liveSeq++
+        l.onLiveSnapshot(
+            liveSeq, points, LiveVectorizeCodec.keptFor(count, LiveVectorizeCodec.livePointBudget),
+            LiveVectorizeCodec.planeMaps(planes))
     }
 
     // ── finish-path finalization ─────────────────────────────────────────────
@@ -544,6 +628,7 @@ class ScanFusion(
             grid = TsdfGrid(settings, sessionCounters)
             framesSinceProgress = 0
             framesSinceSnapshot = 0
+            liveSeq = 0
             avgIntegrateMs = 0f
             maxIntegrateMs = 0f
             lastExtractMs = 0f
@@ -566,6 +651,13 @@ class ScanFusion(
 
     companion object {
         private const val TAG = "ScanFusion"
+
+        /**
+         * LIVE VECTORIZE snapshot cadence — the pre-existing inset snapshot
+         * rate (every 30th INTEGRATED frame, ≈1 s at 30 fused fps), named by
+         * the Phase 2 channel contract. Unchanged when the flag is off.
+         */
+        const val liveSnapshotFrames = 30
 
         /** Worker backlog limit — accepted frames beyond this are DROPPED (and
          *  counted), matching the real-time-first contract of the capture UI. */

@@ -112,3 +112,47 @@ Integration constants added by this session:
   availability check accepts a scan with vector objects but no recorded
   planes. Without it the app's export sheet could never reach the vector DXF
   encoder; the flag-OFF bytes are unchanged.
+
+## Vectorize Phase 2 — live fit during the scan (this session)
+
+### D5 — the "is more scanning needed?" verdict thresholds
+**Agent default, pending owner.** The Phase 2 coverage verdict
+(lib/vectorize/coverage_verdict.dart) judges a ROOM scan from the live
+provisional objects plus the progress events' observed-direction sectors.
+All constants below are **unvalidated until device-tested**:
+
+| Constant | Value | Role |
+|---|---|---|
+| `kVerdictMinExtentCaptured` | 0.6 | a wall counts as CAPTURED only above this `extentCovered` |
+| `kVerdictMinConfidence` | 0.4 | … and only above this `confidence` |
+| `kVerdictMinWallsForRoom` | 3 | captured walls needed for "enough" |
+| `kVerdictMinSectorCoverage` | 0.3 | every 45° direction sector must reach this for "enough"; below it the sector is named as empty |
+| `kVerdictCeilingMinVerticalNy` | 0.9 | \|ny\| for a ceiling candidate (an unclassified plane with a near-vertical normal is by construction above the mesh mid-height) |
+| `kVerdictSectorCount` | 8 | the sector count the events carry; any other length = "sectors unavailable" → the sector rule is skipped AND the "enough" reason says so |
+
+Verdict priority (first fired rule wins): no floor yet → no wall captured →
+a partly captured wall (the closest-to-done one, named by its side relative
+to `cameraYawDeg`: ahead / left / right / behind) → an empty direction
+sector (all-zero sectors read as "too early to steer" and are skipped) →
+missing ceiling → wall-count shortfall ("Keep scanning: N of 3 walls
+captured so far") → enough. Never a percentage, never the word "accuracy".
+The live fit's per-preset voxel sizes (Room 0.03 m, Object 0.005 m, Outdoor
+0.05 m — the numbers the setup sheet already states) and the warm-start
+constants (`liveFitSeedMaxAngleDeg` 15°, `liveFitSeedMaxOffsetMeters` 0.30 m,
+`liveFitMaxLiveSeeds` 8) live in lib/vectorize/live_fit.dart, same
+unvalidated status. The snapshot drop policy is: at most ONE fit pending —
+a snapshot arriving during a fit replaces the pending one and runs when the
+current fit lands (drop, never queue); snapshots whose `liveSeq` is not
+greater than the last accepted one are stale and dropped.
+
+### Android-first (iOS deferred)
+The `liveVectorize` flag (default OFF) is offered ONLY for Room scans on
+Android (the same rule as the flatter-walls switch): iOS has no live point
+stream yet, so live fitting is deferred there — post-capture Phase 1 fitting
+works on both platforms unchanged. Events without the `live*` keys (iOS,
+flag OFF, older Android builds) change nothing: no fits, no verdict, no
+report row, byte-identical behaviour. At finish the live objects are
+discarded and the post-capture fit stays authoritative; the scan records
+only its FIRST "enough" moment (`liveFitEnoughSeconds` in
+processMetricsJson, with `liveVectorize: true`) so the report can state how
+long the scan took to reach it — or that it never did.

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,10 @@ import 'package:structura/ui/capture_screen.dart';
 import 'package:structura/ui/coverage_compass.dart';
 import 'package:structura/ui/review_screen.dart';
 import 'package:structura/ui/viewer_screen.dart';
+import 'package:structura/vectorize/live_fit.dart';
+import 'package:structura/vectorize/live_fit_isolate.dart';
+import 'package:structura/vectorize/plane_objects.dart';
+import 'package:vector_math/vector_math_64.dart';
 
 /// Widget tests for the rebuilt capture HUD, driven fully in simulate mode:
 /// `CaptureChannel.instance.simulate = true` makes start/pause/cancel
@@ -886,5 +891,284 @@ void main() {
       'Scan is full — new geometry is no longer being added. '
       'Finish the scan.',
     );
+  });
+
+  // ── live object fitting (Phase 2) ─────────────────────────────────────────
+
+  /// One provisional plane object for the fake runner's output.
+  PrimitiveObject fakePlane(
+    VectorClass cls, {
+    Vector3? normal,
+    required Vector3 centroid,
+  }) {
+    final n = (normal ?? Vector3(0, 1, 0)).normalized();
+    return PrimitiveObject(
+      id: 'live-test-p${cls.name}',
+      cls: cls,
+      kind: PrimitiveKind.plane,
+      normal: n,
+      d: n.dot(centroid),
+      frame: PrimitiveFrame.fromNormal(n, centroid),
+      outline: const [],
+      inlierCount: 500,
+      inlierRatio: 0.9,
+      extentCovered: 0.9,
+      rmsMm: 1,
+      confidence: 0.9,
+      provisional: true,
+      sourcePass: FitSource.live,
+      fittedMesh: FittedMesh.processed,
+      bboxExtent: Vector3(2, 2, 0.01),
+    );
+  }
+
+  /// The fake runner's stand-in fit: a floor and two captured walls — the
+  /// verdict then says exactly one thing: the ceiling is missing.
+  Future<List<PrimitiveObject>> fakeFit(
+    LiveFitInput input, {
+    PlaneFitOptions? options,
+    required double voxelSizeMeters,
+  }) async =>
+      [
+        fakePlane(VectorClass.ground, centroid: Vector3(0, -1, 0)),
+        fakePlane(
+          VectorClass.wall,
+          normal: Vector3(1, 0, 0),
+          centroid: Vector3(2, 0, 0),
+        ),
+        fakePlane(
+          VectorClass.wall,
+          normal: Vector3(0, 0, 1),
+          centroid: Vector3(0, 0, 2),
+        ),
+      ];
+
+  Uint8List float32Bytes(List<double> values) {
+    final bd = ByteData(values.length * 4);
+    for (var i = 0; i < values.length; i++) {
+      bd.setFloat32(i * 4, values[i], Endian.little);
+    }
+    return bd.buffer.asUint8List();
+  }
+
+  /// A live progress event with the Phase 2 keys (a snapshot of one floor
+  /// plane: three XYZ points) plus ordinary coverage values.
+  Map<Object?, Object?> liveEvent(int seq) => <Object?, Object?>{
+        'vertexCount': 900,
+        'integrated': 12,
+        'liveSeq': seq,
+        'livePointCount': 3,
+        'livePoints': float32Bytes(const [0, -1, 0, 1, -1, 0, 0, -1, 1]),
+        'livePlaneCount': 1,
+        'livePlanes': <Object?>[
+          <Object?, Object?>{
+            'nx': 0.0, 'ny': 1.0, 'nz': 0.0,
+            'cx': 0.0, 'cy': -1.0, 'cz': 0.0,
+          },
+        ],
+        'sectorCoverage': List<Object?>.filled(8, 0.5),
+        'floorCoverage': 0.5,
+        'ceilingCoverage': 0.5,
+        'cameraYawDeg': 0.0,
+      };
+
+  /// Mocks the real (non-simulate) capture plugin for live-fit HUD tests:
+  /// start arguments are recorded into [startArgs], resume answers false,
+  /// and the event channel hands its sink to the test via [onSink].
+  /// Registers its own teardowns.
+  void mockLiveChannel(
+    List<Map<Object?, Object?>> startArgs,
+    void Function(MockStreamHandlerEventSink sink) onSink,
+  ) {
+    CaptureChannel.instance.simulate = false;
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      if (call.method == 'start') {
+        startArgs.add(call.arguments! as Map<Object?, Object?>);
+      }
+      if (call.method == 'resume') return false;
+      return null;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(onListen: (arguments, events) {
+        onSink(events);
+      },),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+  }
+
+  /// Opens the capture screen with a preset + live-fit runner and drives it
+  /// to `recording` (same real-disk/permission discipline as
+  /// [pumpRecording]). Never pumpAndSettle: timers and the event stream
+  /// schedule frames forever.
+  Future<void> pumpLiveCapture(
+    WidgetTester tester, {
+    required CapturePreset preset,
+    required LiveFitRunner runner,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Center(
+              child: FilledButton(
+                onPressed: () => Navigator.of(context).push(
+                  PageRouteBuilder<dynamic>(
+                    pageBuilder: (_, __, ___) => CaptureScreen(
+                      preset: preset,
+                      liveFitRunner: runner,
+                    ),
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pump(); // route + initState; permission request in flight
+    await tester.pump(); // permission granted → geotag setting check
+    for (var attempt = 0;
+        attempt < 8 && find.text('Recording').evaluate().isEmpty;
+        attempt++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pump();
+  }
+
+  testWidgets(
+      'live fitting on: live events drive fits, the verdict becomes the '
+      'guidance line, and Details lists the provisional objects',
+      (tester) async {
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockLiveChannel(startArgs, (events) => sink = events);
+    var fits = 0;
+    Future<List<PrimitiveObject>> countingFit(
+      LiveFitInput input, {
+      PlaneFitOptions? options,
+      required double voxelSizeMeters,
+    }) async {
+      fits++;
+      return fakeFit(input, voxelSizeMeters: voxelSizeMeters);
+    }
+
+    await pumpLiveCapture(
+      tester,
+      preset: const CapturePreset(
+        mode: CaptureMode.room,
+        liveVectorize: true,
+      ),
+      runner: countingFit,
+    );
+
+    // Two snapshots ~1 s apart: the first fit arms the verdict, the second
+    // repeat lets the guidance stabilizer adopt its sentence.
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    sink!.success(liveEvent(2));
+    await tester.pump();
+    expect(fits, 2);
+    expect(startArgs.single['liveVectorize'], isTrue);
+
+    // The verdict IS the guidance line (voxel warning absent). The event
+    // reports ceiling coverage 0.5 but no ceiling plane has been fitted, so
+    // the verdict says the ceiling has not resolved yet.
+    expect(
+      find.text('The ceiling has not resolved into a plane yet — keep '
+          'moving slowly.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('%'), findsNothing);
+
+    // A repeated liveSeq is a stale snapshot: dropped, not re-fit.
+    sink!.success(liveEvent(2));
+    await tester.pump();
+    expect(fits, 2);
+
+    // Details: the provisional objects summary and the last fit's moment
+    // (the detail lines are Text.rich — match rich text too).
+    await tester.tap(find.byTooltip('Show details'));
+    await tester.pump();
+    expect(
+      find.textContaining(
+        '3 planes fitted live: 1 ground, 2 walls, 0 other',
+        findRichText: true,
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('at 0:00 elapsed', findRichText: true),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
+  });
+
+  testWidgets(
+      'live fitting off (or iOS): events carrying live keys are ignored — '
+      'no fits, no verdict line, no provisional details; the flag never '
+      'reaches the wire', (tester) async {
+    final startArgs = <Map<Object?, Object?>>[];
+    MockStreamHandlerEventSink? sink;
+    mockLiveChannel(startArgs, (events) => sink = events);
+    var fits = 0;
+    Future<List<PrimitiveObject>> countingFit(
+      LiveFitInput input, {
+      PlaneFitOptions? options,
+      required double voxelSizeMeters,
+    }) async {
+      fits++;
+      return fakeFit(input, voxelSizeMeters: voxelSizeMeters);
+    }
+
+    await pumpLiveCapture(
+      tester,
+      // The SAME events arrive — on iOS or with the flag off the native
+      // side never sends them, and the Dart side must not react either.
+      preset: const CapturePreset(mode: CaptureMode.room),
+      runner: countingFit,
+    );
+
+    sink!.success(liveEvent(1));
+    await tester.pump();
+    sink!.success(liveEvent(2));
+    await tester.pump();
+
+    expect(fits, 0, reason: 'no live fitting without the flag');
+    expect(startArgs.single.containsKey('liveVectorize'), isFalse,
+        reason: 'flag-off captures keep the exact wire format',);
+    expect(find.text('No ceiling captured yet — tilt the phone up.'),
+        findsNothing,);
+    // The ordinary coverage guidance leads instead (sectors uniform, floor
+    // and ceiling covered → the default chip guidance).
+    expect(find.text('Move slowly sideways to cover every surface'),
+        findsOneWidget,);
+
+    // No provisional-objects lines in Details either.
+    await tester.tap(find.byTooltip('Show details'));
+    await tester.pump();
+    expect(find.textContaining('planes fitted live'), findsNothing);
+    expect(find.text('at 0:00 elapsed'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
+    await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
   });
 }

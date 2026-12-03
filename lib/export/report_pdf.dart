@@ -297,6 +297,10 @@ List<pw.Widget> _reportWidgets(
     // never "accuracy".
     for (final v in r.vectorRows) (v.label, v.value),
     if (r.vectorSummary != null) ('Vector objects', r.vectorSummary!),
+    // Live fit (Phase 2): when the scan was captured with live object
+    // fitting, when it first judged the scan complete (or that it never
+    // did). Same row the Report tab shows.
+    if (r.liveFitSummary != null) ('Live fit', r.liveFitSummary!),
   ]);
 
   section('Geotagging', [

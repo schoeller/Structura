@@ -4,8 +4,10 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:vector_math/vector_math_64.dart';
 
 import '../model/scan.dart';
+import '../vectorize/live_fit.dart' show LivePlaneSeed;
 import 'self_test.dart';
 import 'synthetic_scan.dart';
 
@@ -124,7 +126,10 @@ class CaptureChannel {
   /// [flatWalls] opts a Room scan into the experimental flatter-walls
   /// integration (native VOXEL_CENTER); sent ONLY when non-null so existing
   /// callers keep an unchanged wire format, and the native side honours it
-  /// for Room alone.
+  /// for Room alone. [liveVectorize] opts a Room scan into the experimental
+  /// live object fitting (Phase 2: native streams decimated point snapshots
+  /// ~1 Hz; Dart refits planes live) — same rule, sent ONLY when non-null;
+  /// the native side then adds the `live*` keys to progress events.
   Future<void> start({
     required CaptureMode mode,
     double? voxelSizeMeters,
@@ -133,6 +138,7 @@ class CaptureChannel {
     bool record = false,
     String? recordDir,
     bool? flatWalls,
+    bool? liveVectorize,
   }) {
     if (simulate) return Future<void>.value();
     return _method.invokeMethod('start', {
@@ -143,6 +149,7 @@ class CaptureChannel {
       'record': record,
       if (recordDir != null) 'recordDir': recordDir,
       if (flatWalls != null) 'flatWalls': flatWalls,
+      if (liveVectorize != null) 'liveVectorize': liveVectorize,
     });
   }
 
@@ -526,6 +533,11 @@ class CaptureEvent {
     this.cameraYawDeg,
     this.voxelFill,
     this.voxelCapReached,
+    this.liveSeq,
+    this.livePointCount,
+    this.livePoints,
+    this.livePlaneCount,
+    this.livePlanes,
   });
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
@@ -634,6 +646,27 @@ class CaptureEvent {
   /// added, so the scan should be finished. Null when unreported.
   final bool? voxelCapReached;
 
+  // ── live object fitting (Phase 2; null when the build doesn't send them,
+  //    i.e. iOS, flag OFF, or older Android builds — the HUD then simply
+  //    never live-fits and behaviour is byte-identical to before) ────────────
+  /// Monotonic sequence number of the live snapshot. Events whose
+  /// [liveSeq] is not greater than the last accepted one are stale and are
+  /// dropped ([LiveSeqGate]).
+  final int? liveSeq;
+
+  /// How many XYZ points [livePoints] carries (as the native side counted).
+  final int? livePointCount;
+
+  /// Decimated snapshot positions: a float32 little-endian view of the
+  /// XYZ triples packed in the `livePoints` byte array.
+  final Float32List? livePoints;
+
+  /// How many ARCore planes [livePlanes] carries (as the native side counted).
+  final int? livePlaneCount;
+
+  /// The ARCore planes seen now (normal + centre), for the live fit's seeds.
+  final List<LivePlaneSeed>? livePlanes;
+
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     final startInfo = m['startInfo'] as Map<Object?, Object?>?;
@@ -674,8 +707,83 @@ class CaptureEvent {
       cameraYawDeg: (m['cameraYawDeg'] as num?)?.toDouble(),
       voxelFill: (m['voxelFill'] as num?)?.toDouble(),
       voxelCapReached: m['voxelCapReached'] as bool?,
+      liveSeq: (m['liveSeq'] as num?)?.toInt(),
+      livePointCount: (m['livePointCount'] as num?)?.toInt(),
+      livePoints: _livePointsView(m['livePoints']),
+      livePlaneCount: (m['livePlaneCount'] as num?)?.toInt(),
+      livePlanes: _livePlanesFrom(m['livePlanes']),
     );
   }
+
+  /// Decode the `livePoints` byte array into a float32 little-endian VIEW of
+  /// the XYZ triples (no copy on the aligned fast path). Anything malformed
+  /// (wrong type, not a whole number of 4-byte floats, too short) reads as
+  /// null — a bad snapshot must never throw on the event thread.
+  static Float32List? _livePointsView(Object? raw) {
+    if (raw is! Uint8List) return null;
+    final floats = raw.length ~/ 4;
+    if (floats < 3 || raw.length % 4 != 0) return null;
+    if (raw.offsetInBytes % 4 == 0) {
+      return Float32List.view(raw.buffer, raw.offsetInBytes, floats);
+    }
+    // Misaligned backing buffer: copy instead of throwing.
+    final out = Float32List(floats);
+    final bd = ByteData.sublistView(raw);
+    for (var i = 0; i < floats; i++) {
+      out[i] = bd.getFloat32(i * 4, Endian.little);
+    }
+    return out;
+  }
+
+  /// Decode the `livePlanes` list of {nx, ny, nz, cx, cy, cz} maps. Entries
+  /// that are not maps are skipped; missing numbers read as 0 — tolerant by
+  /// contract, like every other channel parser here.
+  static List<LivePlaneSeed>? _livePlanesFrom(Object? raw) {
+    if (raw is! List) return null;
+    final out = <LivePlaneSeed>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      out.add(
+        LivePlaneSeed(
+          normal: Vector3(
+            (entry['nx'] as num?)?.toDouble() ?? 0,
+            (entry['ny'] as num?)?.toDouble() ?? 0,
+            (entry['nz'] as num?)?.toDouble() ?? 0,
+          ),
+          centre: Vector3(
+            (entry['cx'] as num?)?.toDouble() ?? 0,
+            (entry['cy'] as num?)?.toDouble() ?? 0,
+            (entry['cz'] as num?)?.toDouble() ?? 0,
+          ),
+        ),
+      );
+    }
+    return out;
+  }
+}
+
+/// Stale-snapshot gate for the live fit stream: the native side repeats the
+/// last snapshot's `liveSeq` on ordinary progress events, so an event whose
+/// [CaptureEvent.liveSeq] is not GREATER than the last accepted one is stale
+/// and must be dropped (the newest input wins; nothing older re-fits).
+/// Events without a liveSeq pass through — the gate only guards the live
+/// stream. Reset per session (and per continued checkpoint, in case the
+/// native sequence restarts).
+class LiveSeqGate {
+  int _lastSeq = -1;
+
+  /// True when [e] carries a liveSeq greater than the last accepted one (or
+  /// no liveSeq at all, i.e. not a live snapshot). Accepting records the seq.
+  bool accepts(CaptureEvent e) {
+    final seq = e.liveSeq;
+    if (seq == null) return true;
+    if (seq <= _lastSeq) return false;
+    _lastSeq = seq;
+    return true;
+  }
+
+  /// Session restart (or checkpoint continue): forget the last sequence.
+  void reset() => _lastSeq = -1;
 }
 
 /// Binary layout for mesh/cloud blobs crossing the channel.

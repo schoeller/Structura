@@ -513,6 +513,162 @@ void main() {
       expect(host.result, const CapturePreset(mode: CaptureMode.room));
     });
   });
+
+  // ── experimental live object fitting switch: Room + Android only ──────────
+
+  testWidgets(
+      'the live-fitting switch exists only for Room on Android, and leaves '
+      'with the mode', (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      // Room is the default: the switch is there, with its honest caveat.
+      expect(find.text(captureLiveVectorizeTitle), findsOneWidget);
+      expect(find.text(captureLiveVectorizeSubtitle), findsOneWidget);
+
+      // Object: gone.
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureLiveVectorizeTitle), findsNothing);
+
+      // Outdoor: still gone.
+      await tester.tap(find.text('Outdoor'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureLiveVectorizeTitle), findsNothing);
+
+      // Back to Room: it returns (fresh — see the reset test below).
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureLiveVectorizeTitle), findsOneWidget);
+
+      // Nothing was ever popped with the flag on.
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      expect(host.result?.liveVectorize, isFalse);
+    });
+  });
+
+  testWidgets('the live-fitting switch does not exist on iOS', (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.lidar),
+      );
+
+      expect(find.text(captureLiveVectorizeTitle), findsNothing);
+      expect(find.text(captureLiveVectorizeSubtitle), findsNothing);
+    });
+  });
+
+  testWidgets('toggling the live-fitting switch flips preset.liveVectorize',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      final liveTile = find.ancestor(
+        of: find.text(captureLiveVectorizeTitle),
+        matching: find.byType(SwitchListTile),
+      );
+      expect(tester.widget<SwitchListTile>(liveTile).value, isFalse);
+
+      // Both experimental switches sit above it — scroll the live one into
+      // view before tapping (same discipline as the Start Scan taps).
+      await tester.ensureVisible(find.text(captureLiveVectorizeTitle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(captureLiveVectorizeTitle));
+      await tester.pump();
+      expect(tester.widget<SwitchListTile>(liveTile).value, isTrue);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(
+        host.result,
+        const CapturePreset(
+          mode: CaptureMode.room,
+          liveVectorize: true,
+        ),
+      );
+      expect(host.result?.liveVectorize, isTrue);
+    });
+  });
+
+  testWidgets('switching to Object resets an opted-in live-fitting flag',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      // Opt in while Room is selected…
+      await tester.ensureVisible(find.text(captureLiveVectorizeTitle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(captureLiveVectorizeTitle));
+      await tester.pump();
+
+      // …leave Room and come back: the opt-in is gone, not silently carried.
+      // The sheet is scrolled down to the live switch — bring the chips back
+      // into view before tapping them.
+      await tester.ensureVisible(find.text('Object'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Room'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+
+      final liveTile = find.ancestor(
+        of: find.text(captureLiveVectorizeTitle),
+        matching: find.byType(SwitchListTile),
+      );
+      expect(tester.widget<SwitchListTile>(liveTile).value, isFalse);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(host.result?.liveVectorize, isFalse);
+    });
+  });
+
+  testWidgets(
+      'the sheet with both experimental switches visible lays out at '
+      '360 dp / 1.6× text scale', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+        textScale: 1.6,
+      );
+
+      expect(find.text(captureFlatWallsTitle), findsOneWidget);
+      expect(find.text(captureLiveVectorizeTitle), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(host.result, const CapturePreset(mode: CaptureMode.room));
+    });
+  });
 }
 
 /// Holds the sheet's popped result across pumps.
