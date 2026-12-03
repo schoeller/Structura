@@ -220,9 +220,9 @@ void main() {
     () {
       final bytes = frames.readAsBytesSync();
       final bd = ByteData.sublistView(bytes);
-      // magic 'STR1' + version
+      // magic 'STR1' + version (3 since the live snapshot cadence is recorded)
       expect(bd.getUint32(0, Endian.little), 0x53545231);
-      expect(bd.getUint32(4, Endian.little), 2);
+      expect(bd.getUint32(4, Endian.little), 3);
       // settings block: length-prefixed; parse to find the first frame block
       final sLen = bd.getUint32(8, Endian.little);
       var off = 12 + sLen;
