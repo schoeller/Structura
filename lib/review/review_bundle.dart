@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../export/exporters.dart';
 import '../model/capture_report.dart';
 import '../model/scan.dart';
+import '../vectorize/persistence.dart';
 import 'review_bundle_formats.dart';
 
 /// Everything needed to build a review bundle for one scan.
@@ -131,6 +132,27 @@ Future<Uint8List> buildReviewBundle(
       if (measurements.isEmpty) 'hint': reviewBundleMeasurementHint,
     }),
   );
+
+  // ── primitives.json — the fitted vector objects' sidecar, verbatim shape ──
+  final primitives = scan.primitives;
+  if (primitives != null && primitives.isNotEmpty) {
+    final vertexCount = scan.mesh.vertexCount;
+    addText(
+      primitivesFileName,
+      encodePrimitivesJson(
+        objects: primitives,
+        fittedMesh: fittedMeshForScan(scan),
+        voxelSizeMeters: voxelSizeFromDiagnosticsJson(scan.diagnosticsJson),
+        pointCount: vertexCount,
+        unclaimedPointCount: unclaimedPointCountFor(primitives, vertexCount),
+      ),
+    );
+  } else {
+    omitted.add(
+      'primitives.json — the scan has no fitted vector objects '
+      '(vectorizePlanes OFF, or an older scan)',
+    );
+  }
 
   // ── notes.txt — only when the user wrote something ────────────────────────
   final hasNotes = request.notes.trim().isNotEmpty;

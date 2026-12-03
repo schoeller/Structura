@@ -266,3 +266,64 @@ for `ExportService.saveRenderToPhotos`.
   platform view; implement the USDZ exporter via Model I/O (`MDLAsset`).
 - Android: register `StructuraCapturePlugin` from `MainActivity`; add the GLSurface
   render loop that acquires depth + fuses; USDZ via a bundled converter.
+
+## Vectorize Phase 1 — plane objects
+
+The first vectorize phase: recognized civil-engineering surfaces become
+parametric plane objects (the "vector" form every later phase builds on).
+Default OFF; when the flag is off every existing product is byte-identical
+(pinned by `test/vectorize_flagoff_golden_test.dart`: processing bytes, DXF,
+IFC).
+
+```
+processed mesh + detected planes (ScanPlaneInfo)
+        │  ScanProcessor.process(vectorizePlanes: true)   ← flag, default OFF
+        ▼
+lib/vectorize/plane_fit.dart   fitPlanes(...)  →  PlaneFitResult
+        │        seeds: detected planes first, dominant-normal histogram
+        │        fallback (decision D1); WLS refinement; rule-based classing
+        ▼
+Scan.primitives  (in memory)  ──save──►  primitives.json  (versioned sidecar
+        │                        beside the scan — never inside scan.json)
+        │        {formatVersion, fittedMesh, voxelSizeMeters, pointCount,
+        │         unclaimedPointCount, objects[]}   (lib/vectorize/persistence.dart)
+        │        tolerance: missing/corrupt/unknown-or-newer formatVersion →
+        │        "no objects", never throws; unknown enum names degrade
+        ├─► Report Accuracy rows (Review tab AND PDF, same CaptureReport
+        │   values): class · provisional/final · inliers · extent covered ·
+        │   "fit residual (RMS mm)" as scanned, re-measured on the
+        │   straightened mesh when the scan was straightened — honest
+        │   wording, never "accuracy"
+        ├─► DXF: one closed POLYLINE outline per object on layer
+        │   STRUCTURAVECTOR_<CLASS> (GROUND/ROAD/WALL/SHEETPILE/UNCLASSIFIED)
+        ├─► IFC 4x3: ground→IfcSlab(.FLOOR.), wall→IfcWall(.STANDARD.),
+        │   sheet pile→IfcPile(.USERDEFINED., ObjectType 'Sheet pile' — the
+        │   enum has no sheet-pile value), road→IfcRoad(.USERDEFINED. —
+        │   IfcRoad exists in IFC4X3_ADD2 and RelatedElements accepts
+        │   IfcProduct there), unclassified→IfcBuildingElementProxy
+        │   (ObjectType 'Structura unclassified plane'); each object an
+        │   IfcFacetedBrep slab of 0.02 m from its outline (validated with
+        │   IfcOpenShell)
+        └─► "Straighten walls" (owner decision D4: fitting IS straightening)
+            snaps to these same fitted planes when the scan carries them
+            (regularizeRoom's fittedObjects — converted internally to the
+            ScanPlaneInfo shape: normal + outline as the polygon, centre =
+            the outline's area centroid); the recorded detected planes drive
+            the pass otherwise, unchanged. Which source drove a straighten
+            is recorded in processMetricsJson (straightenedPlaneSource).
+```
+
+- Road is NEVER a geometry class (decision D2): the viewer's vector-object
+  list offers "Tag as road" for ground/unclassified planes; the tag lives in
+  the object's class, persists through the sidecar, and flows into the
+  report and exports.
+- `Scan` gains one field: `List<PrimitiveObject>? primitives`. The sidecar's
+  header facts are re-derived at save time from the scan's own state
+  (fittedMesh from the straighten record, voxel size from the diagnostics'
+  capture setting, point counts from the mesh) — see
+  lib/vectorize/persistence.dart.
+- The review bundle carries `primitives.json` when the scan has fitted
+  objects and lists the omission honestly when it does not.
+- Every threshold is a named constant documented "unvalidated until
+  device-tested" and logged in DECISIONS.md (D1, D2, D4 + the full
+  PlaneFitOptions table).

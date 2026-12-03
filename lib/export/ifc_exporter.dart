@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/plane_objects.dart';
 
 /// IFC 4x3 (schema `IFC4X3_ADD2`) writer for the scan's structural planes —
 /// an ISO 10303-21 STEP physical file that CAD/BIM tools (Revit, FreeCAD,
@@ -16,6 +17,27 @@ import '../model/scan.dart';
 /// [ScanPlaneInfo] (simple `Tag`/`Name`/`ObjectType` identification, no
 /// classification relationships) held together by IfcRelAggregates and one
 /// IfcRelContainedInSpatialStructure.
+///
+/// With fitted vector objects on the scan ([Scan.primitives],
+/// `vectorizePlanes` ON), each object ALSO exports as its own element with a
+/// 0.02 m thick brep built from its outline, mapped by class (verified
+/// against IFC4X3_ADD2 with IfcOpenShell):
+///
+///   • ground  → IfcSlab, PredefinedType .FLOOR.
+///   • wall    → IfcWall, PredefinedType .STANDARD.
+///   • sheetPile → IfcPile, PredefinedType .USERDEFINED., ObjectType
+///     'Sheet pile'. IfcPileTypeEnum has NO sheet-pile value in IFC4 or
+///     IFC4x3 (BORED, COHESION, DRIVEN, FRICTION, JETGROUTING, SUPPORT,
+///     USERDEFINED, NOTDEFINED — a STEEL keyword is rejected by the
+///     schema), so the meaning travels in ObjectType and the predefined
+///     type stays USERDEFINED. Documented in DECISIONS.md.
+///   • road    → IfcRoad, PredefinedType .USERDEFINED., ObjectType 'Road'.
+///     IfcRoad exists in IFC4X3_ADD2 as an IfcFacility, and IFC4x3 widened
+///     IfcRelContainedInSpatialStructure.RelatedElements to SET OF
+///     IfcProduct, so a geometric IfcRoad contained in the storey is
+///     schema-valid (validated with IfcOpenShell).
+///   • unclassifiedPlane → IfcBuildingElementProxy, PredefinedType
+///     .USERDEFINED., ObjectType 'Structura unclassified plane'.
 ///
 /// Geometry: each plane becomes a 0.05 m thick solid prism along its normal,
 /// written as an IfcFacetedBrep — an IfcClosedShell of IfcFace /
@@ -98,50 +120,17 @@ Uint8List encodeIfcPlanes(Scan scan) {
         '$building,($storey)',
   );
 
-  // One IfcBuildingElementProxy per plane, in scan order.
+  // One IfcBuildingElementProxy per DETECTED plane, in scan order. When the
+  // scan carries fitted vector objects they already describe the same
+  // surfaces with a class and an outline, so the detected planes are omitted:
+  // exporting both would show every surface twice.
   final proxies = <String>[];
-  for (var i = 0; i < scan.planes.length; i++) {
+  final hasVectorObjects = (scan.primitives ?? const []).isNotEmpty;
+  for (var i = 0; !hasVectorObjects && i < scan.planes.length; i++) {
     final p = scan.planes[i];
     final boundary = _planeBoundary(p); // world-space xyz vertices
     final n = _normalized(p.nx, p.ny, p.nz);
-    final top = [
-      for (final v in boundary)
-        <double>[
-          v[0] + _slab * n[0],
-          v[1] + _slab * n[1],
-          v[2] + _slab * n[2],
-        ],
-    ];
-
-    String point(List<double> v) => w.add(
-          'IFCCARTESIANPOINT',
-          '(${_r(v[0])},${_r(v[1])},${_r(v[2])})',
-        );
-    final bIds = boundary.map(point).toList();
-    final tIds = top.map(point).toList();
-    String loop(List<String> ids) => w.add('IFCPOLYLOOP', '(${ids.join(',')})');
-
-    // Closed shell: fan-triangulated caps (outward top / inward-normal bottom)
-    // plus one outward quad per boundary edge. The outlines are CCW seen from
-    // the normal side, so the windings below point every face outward.
-    final loops = <List<String>>[];
-    for (var k = 1; k < boundary.length - 1; k++) {
-      loops.add([tIds[0], tIds[k], tIds[k + 1]]); // top cap fan, +normal
-    }
-    for (var k = 1; k < boundary.length - 1; k++) {
-      loops.add([bIds[0], bIds[k + 1], bIds[k]]); // bottom cap fan, −normal
-    }
-    for (var k = 0; k < boundary.length; k++) {
-      final k1 = (k + 1) % boundary.length;
-      loops.add([bIds[k], bIds[k1], tIds[k1], tIds[k]]); // side quads
-    }
-    final faces = <String>[];
-    for (final l in loops) {
-      final bound = w.add('IFCFACEOUTERBOUND', '${loop(l)},.T.');
-      faces.add(w.add('IFCFACE', '($bound)'));
-    }
-    final shell = w.add('IFCCLOSEDSHELL', '(${faces.join(',')})');
-    final brep = w.add('IFCFACETEDBREP', shell);
+    final brep = _slabBrep(w, boundary, n, _slab);
     final placement = w.add('IFCLOCALPLACEMENT', '$storeyPlacement,$identity');
     final shape =
         w.add('IFCSHAPEREPRESENTATION', "$model,'Body','Brep',($brep)");
@@ -154,6 +143,60 @@ Uint8List encodeIfcPlanes(Scan scan) {
             "'plane-${i + 1}',.USERDEFINED.",
       ),
     );
+  }
+
+  // Fitted vector objects (vectorizePlanes ON): one element per object with
+  // its own 0.02 m brep, mapped by class (see the library doc). Contained in
+  // the SAME storey as the plane proxies — RelatedElements is SET OF
+  // IfcProduct in IFC4X3_ADD2, so the facility-typed IfcRoad fits too.
+  final objects = scan.primitives ?? const <PrimitiveObject>[];
+  for (var i = 0; i < objects.length; i++) {
+    final o = objects[i];
+    if (o.outline.length < 3) continue; // cannot close a solid — skip
+    final boundary = [
+      for (final p in o.outline) <double>[p.x, p.y, p.z],
+    ];
+    final n = _normalized(o.normal.x, o.normal.y, o.normal.z);
+    final brep = _slabBrep(w, boundary, n, _vectorSlab);
+    final placement = w.add('IFCLOCALPLACEMENT', '$storeyPlacement,$identity');
+    final shape =
+        w.add('IFCSHAPEREPRESENTATION', "$model,'Body','Brep',($brep)");
+    final productShape = w.add('IFCPRODUCTDEFINITIONSHAPE', "\$,\$,($shape)");
+    final guid = _guid(scan.id, 'vector$i');
+    final tag = _s(o.id.isEmpty ? 'vector-${i + 1}' : o.id);
+    final label = _s('Structura vector plane');
+    // (entity keyword, objectType, predefinedType) per class; the proxy is
+    // the safe fallback for any class this export does not know.
+    final (keyword, objectType, predefined) = switch (o.cls) {
+      VectorClass.ground => ('IFCSLAB', 'Ground', '.FLOOR.'),
+      VectorClass.wall => ('IFCWALL', 'Wall', '.STANDARD.'),
+      VectorClass.sheetPile => (
+        'IFCPILE',
+        'Sheet pile',
+        '.USERDEFINED.',
+      ),
+      VectorClass.road => ('IFCROAD', 'Road', '.USERDEFINED.'),
+      VectorClass.unclassifiedPlane => (
+        'IFCBUILDINGELEMENTPROXY',
+        'Structura unclassified plane',
+        '.USERDEFINED.',
+      ),
+    };
+    final args = switch (keyword) {
+      // IfcPile carries ConstructionType after PredefinedType.
+      'IFCPILE' =>
+        "'$guid',\$,'$label',\$,'${_s(objectType)}',$placement,"
+            '$productShape,$tag,$predefined,\$',
+      // IfcRoad is an IfcFacility: LongName + CompositionType before the
+      // predefined type.
+      'IFCROAD' =>
+        "'$guid',\$,'$label',\$,'${_s(objectType)}',$placement,"
+            '$productShape,\$,\$,$predefined',
+      _ =>
+        "'$guid',\$,'$label',\$,'${_s(objectType)}',$placement,"
+            '$productShape,$tag,$predefined',
+    };
+    proxies.add(w.add(keyword, args));
   }
   // IfcRelContainedInSpatialStructure needs ≥1 related element, so a scan with
   // no planes simply omits the relationship.
@@ -191,6 +234,62 @@ Uint8List encodeIfcPlanes(Scan scan) {
 
 /// Slab thickness of the extruded plane solids, in metres.
 const double _slab = 0.05;
+
+/// Slab thickness of the fitted vector objects' solids, in metres — thin on
+/// purpose: the object is a SURFACE with an outline, and the solid exists so
+/// BIM tools show it at all. Unvalidated until device-tested.
+const double _vectorSlab = 0.02;
+
+/// The IfcFacetedBrep solid prism for [boundary] (world-space xyz vertices,
+/// CCW seen from the normal side) extruded [thickness] metres along unit
+/// normal [n]: fan-triangulated caps plus one quad per boundary edge, in
+/// exactly the emission order the historical inline plane code used, so the
+/// flag-OFF output stays byte-identical. Returns the `#id` of the brep.
+String _slabBrep(
+  _StepWriter w,
+  List<List<double>> boundary,
+  List<double> n,
+  double thickness,
+) {
+  final top = [
+    for (final v in boundary)
+      <double>[
+        v[0] + thickness * n[0],
+        v[1] + thickness * n[1],
+        v[2] + thickness * n[2],
+      ],
+  ];
+
+  String point(List<double> v) => w.add(
+        'IFCCARTESIANPOINT',
+        '(${_r(v[0])},${_r(v[1])},${_r(v[2])})',
+      );
+  final bIds = boundary.map(point).toList();
+  final tIds = top.map(point).toList();
+  String loop(List<String> ids) => w.add('IFCPOLYLOOP', '(${ids.join(',')})');
+
+  // Closed shell: fan-triangulated caps (outward top / inward-normal bottom)
+  // plus one outward quad per boundary edge. The outlines are CCW seen from
+  // the normal side, so the windings below point every face outward.
+  final loops = <List<String>>[];
+  for (var k = 1; k < boundary.length - 1; k++) {
+    loops.add([tIds[0], tIds[k], tIds[k + 1]]); // top cap fan, +normal
+  }
+  for (var k = 1; k < boundary.length - 1; k++) {
+    loops.add([bIds[0], bIds[k + 1], bIds[k]]); // bottom cap fan, −normal
+  }
+  for (var k = 0; k < boundary.length; k++) {
+    final k1 = (k + 1) % boundary.length;
+    loops.add([bIds[k], bIds[k1], tIds[k1], tIds[k]]); // side quads
+  }
+  final faces = <String>[];
+  for (final l in loops) {
+    final bound = w.add('IFCFACEOUTERBOUND', '${loop(l)},.T.');
+    faces.add(w.add('IFCFACE', '($bound)'));
+  }
+  final shell = w.add('IFCCLOSEDSHELL', '(${faces.join(',')})');
+  return w.add('IFCFACETEDBREP', shell);
+}
 
 String _building(_StepWriter w, Scan scan, String placement) => w.add(
       'IFCBUILDING',

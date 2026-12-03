@@ -32,6 +32,11 @@ const Map<String, String> reviewBundleFileDocs = {
   'measurements.json':
       'reference measurements the user recorded: measured vs known length, '
           'error, date',
+  'primitives.json':
+      'the versioned sidecar of fitted vector objects (planes) from the '
+          'vectorize pass — class, fit residual, inliers and outline per '
+          'object; present ONLY when the scan was fitted '
+          '(vectorizePlanes ON)',
   'notes.txt': "the user's notes for this scan",
   'location.json':
       'GPS geotag of the scan — present ONLY when the user asked for '

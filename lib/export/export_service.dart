@@ -88,8 +88,12 @@ class ExportService {
       case ExportFormat.dxf:
       case ExportFormat.ifc:
         // Both are plane deliverables; IFC also wants a meshed scan for
-        // context but planes alone are a valid IFC deliverable.
-        return scan.planes.isEmpty ? 'No planes in this scan' : null;
+        // context but planes alone are a valid IFC deliverable. A scan with
+        // fitted vector objects (vectorizePlanes ON) qualifies even when the
+        // phone recorded no planes (histogram-seeded fit).
+        return (scan.planes.isEmpty && (scan.primitives ?? const []).isEmpty)
+            ? 'No planes in this scan'
+            : null;
       case ExportFormat.e57:
       case ExportFormat.las:
         // LAS is points-only by definition. A meshed scan without a stored
@@ -177,8 +181,10 @@ class ExportService {
         throw StateError('USDZ is exported via the native channel');
       case ExportFormat.dxf:
         // Structural planes as 3DFACE rectangles — the CAD-ready deliverable
-        // of the recognition layer.
-        return MeshExporters.encodeDxfPlanes(scan.planes);
+        // of the recognition layer. With fitted vector objects
+        // (vectorizePlanes ON) the objects' closed outlines export instead
+        // (layers STRUCTURAVECTOR_<CLASS>); the flag OFF path is unchanged.
+        return MeshExporters.encodeDxfForScan(scan);
       case ExportFormat.las:
         // LAS 1.4 point cloud — the surveying/GIS deliverable (CloudCompare,
         // QGIS, LAStools). Points come from the scan's cloud.

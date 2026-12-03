@@ -1,0 +1,493 @@
+import 'package:vector_math/vector_math_64.dart';
+
+/// Vectorize object model — the Phase 1 parametric primitives every later
+/// phase builds on (docs/VECTORIZE-BRIEF.md, "Object model"). The app
+/// integration (scan_processor, storage, report, exports) codes against
+/// these types, so the public surface is append-only.
+///
+/// Pure Dart and isolate-safe: no Flutter imports, no I/O, no clocks, no
+/// Random. JSON round trips are version-tolerant by contract — unknown enum
+/// names degrade to the neutral member ([VectorClass.unclassifiedPlane] /
+/// [PrimitiveKind.plane] / [FitSource.finalPass] / [FittedMesh.processed]),
+/// missing numbers read as 0, and no parser ever throws on malformed input
+/// (old files, newer files and corrupt files all load as data).
+
+/// Semantic class of a fitted primitive.
+///
+/// Geometry alone never assigns [VectorClass.road] — roads lie at ground
+/// level, so height cannot separate them from ground; road is a user tag at
+/// review time until Phase 4 (brief, Phase 1 step 2, decision D2).
+/// Append-only: later phases add column, pipeline, trench.
+enum VectorClass { ground, road, wall, sheetPile, unclassifiedPlane }
+
+/// Parametric primitive kind. Phase 4 adds cylinder and profile.
+enum PrimitiveKind { plane }
+
+/// Which pass produced a fit: the authoritative post-capture pass, or a
+/// provisional live pass (Phase 2) that is labelled provisional everywhere.
+enum FitSource { finalPass, live }
+
+/// Which mesh a fit was computed on: the scan mesh as it is after the
+/// existing processing steps, or the straightened mesh that was snapped to
+/// these same fitted planes (fitting IS straightening, brief step 4).
+enum FittedMesh { processed, straightened }
+
+/// Pose of an object in the scan's coordinate frame: its centroid plus a
+/// 3-vector orthonormal basis. Kept as a separate, swappable field from day
+/// one so a later phase can re-anchor objects without touching the fit.
+///
+/// For plane fits written by `plane_fit.dart`: [basis][0] and [basis][1]
+/// span the plane, [basis][2] equals the plane normal, and the triple is
+/// right-handed — a counter-clockwise outline in (basis[0], basis[1]) reads
+/// counter-clockwise when viewed from the normal side.
+class PrimitiveFrame {
+  const PrimitiveFrame({required this.centroid, required this.basis})
+      : assert(basis.length == 3, 'basis must hold exactly 3 vectors');
+
+  /// Object centroid in the scan frame (metres).
+  final Vector3 centroid;
+
+  /// 3 orthonormal vectors (treat as immutable).
+  final List<Vector3> basis;
+
+  /// Deterministic frame for a plane through [centroid]: basis[2] = unit
+  /// [normal], basis[0] = normal × the world axis least parallel to it,
+  /// basis[1] = normal × basis[0]. Zero or non-finite normals produce an
+  /// identity basis at [centroid] — never NaN.
+  factory PrimitiveFrame.fromNormal(Vector3 normal, Vector3 centroid) {
+    final len = normal.length;
+    if (!len.isFinite || len <= 1e-12) {
+      return PrimitiveFrame(
+        centroid: Vector3.copy(centroid),
+        basis: [
+          Vector3(1, 0, 0),
+          Vector3(0, 1, 0),
+          Vector3(0, 0, 1),
+        ],
+      );
+    }
+    final n = Vector3(normal.x / len, normal.y / len, normal.z / len);
+    final (ax, ay, az) = n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs()
+        ? (1.0, 0.0, 0.0)
+        : (n.y.abs() <= n.z.abs() ? (0.0, 1.0, 0.0) : (0.0, 0.0, 1.0));
+    var t1 = Vector3(
+      n.y * az - n.z * ay,
+      n.z * ax - n.x * az,
+      n.x * ay - n.y * ax,
+    );
+    final t1len = t1.length;
+    if (!t1len.isFinite || t1len <= 1e-12) {
+      t1 = Vector3(1, 0, 0); // unreachable for a unit n; kept for safety
+    } else {
+      t1.scale(1 / t1len);
+    }
+    final t2 = Vector3(
+      n.y * t1.z - n.z * t1.y,
+      n.z * t1.x - n.x * t1.z,
+      n.x * t1.y - n.y * t1.x,
+    );
+    return PrimitiveFrame(
+      centroid: Vector3.copy(centroid),
+      basis: [t1, t2, n],
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'centroid': _v3(centroid),
+        'basis': [
+          for (final b in basis) _v3(b),
+        ],
+      };
+
+  /// Tolerant parse: anything malformed yields a best-effort frame (zero
+  /// centroid, identity basis fallback). Never throws.
+  factory PrimitiveFrame.fromJson(Object? json) {
+    var centroid = Vector3.zero();
+    final parsed = <Vector3>[];
+    if (json is Map) {
+      centroid = _vector3(json['centroid']);
+      final rawBasis = json['basis'];
+      if (rawBasis is List) {
+        for (final entry in rawBasis) {
+          parsed.add(_vector3(entry));
+        }
+      }
+    }
+    Vector3 at(int i, Vector3 fallback) =>
+        i < parsed.length ? parsed[i] : fallback;
+    return PrimitiveFrame(
+      centroid: centroid,
+      basis: [
+        at(0, Vector3(1, 0, 0)),
+        at(1, Vector3(0, 1, 0)),
+        at(2, Vector3(0, 0, 1)),
+      ],
+    );
+  }
+}
+
+/// One fitted parametric object — the vector form of a recognized surface.
+/// All fields are immutable; geometry is expressed in the scan's coordinate
+/// frame at fit time.
+class PrimitiveObject {
+  const PrimitiveObject({
+    required this.id,
+    required this.cls,
+    required this.kind,
+    required this.normal,
+    required this.d,
+    required this.frame,
+    required this.outline,
+    required this.inlierCount,
+    required this.inlierRatio,
+    required this.extentCovered,
+    required this.rmsMm,
+    required this.confidence,
+    required this.provisional,
+    required this.sourcePass,
+    required this.fittedMesh,
+    required this.bboxExtent,
+    this.ripplePeriod,
+    this.rippleAmplitude,
+  });
+
+  /// Deterministic id: `'$scanId-p$seedIndex'` for plane fits.
+  final String id;
+
+  /// Semantic class. Geometry never assigns [VectorClass.road].
+  final VectorClass cls;
+
+  /// The parametric primitive this object is fitted with.
+  final PrimitiveKind kind;
+
+  /// Unit plane normal (for [PrimitiveKind.plane]): the plane is n·x = d.
+  final Vector3 normal;
+
+  /// Plane offset together with [normal]: n·x = d (metres).
+  final double d;
+
+  /// Centroid + basis pose in the scan frame.
+  final PrimitiveFrame frame;
+
+  /// Closed outline in the scan frame, ≥ 3 points, ordered counter-clockwise
+  /// around [normal]. Treat as immutable.
+  final List<Vector3> outline;
+
+  /// Mesh vertices assigned to this plane by the fitter.
+  final int inlierCount;
+
+  /// [inlierCount] / vertices inside this outline's bounding slab (the
+  /// plane's distance band, bounded laterally by the outline's bounding
+  /// rectangle). The honest "how much of what could be this plane is this
+  /// plane" number.
+  final double inlierRatio;
+
+  /// 0..1 share of the outline's bounding rectangle that has inliers,
+  /// measured against the densest fitted plane of the same pass (see
+  /// `plane_fit.dart` for the exact definition).
+  final double extentCovered;
+
+  /// RMS signed-distance residual of the inliers, millimetres. Honest fit
+  /// quality — reported as "fit residual (RMS mm)", never as "accuracy".
+  final double rmsMm;
+
+  /// 0..1: sqrt(inlierRatio × extentCovered), halved for sheet-pile
+  /// candidates (their corrugation makes every planar metric look worse).
+  final double confidence;
+
+  /// True while the fit comes from a pass that is not authoritative yet
+  /// (live refits during a scan). Labelled provisional in UI and report.
+  final bool provisional;
+
+  /// Which pass produced the fit.
+  final FitSource sourcePass;
+
+  /// Which mesh the fit was computed on.
+  final FittedMesh fittedMesh;
+
+  /// Inlier extents (metres): x along frame.basis[0], y along
+  /// frame.basis[1] — the two in-plane axes — and z along the plane normal
+  /// (includes the ripple height for sheet piles).
+  final Vector3 bboxExtent;
+
+  /// Sheet piles only: measured ripple period (metres), when measurable.
+  final double? ripplePeriod;
+
+  /// Sheet piles only: ripple amplitude, estimated as the RMS of inlier
+  /// signed distances (metres), when the ripple is measurable.
+  final double? rippleAmplitude;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'class': cls.name,
+        'kind': kind.name,
+        'normal': _v3(normal),
+        'd': _finite(d),
+        'frame': frame.toJson(),
+        'outline': [
+          for (final p in outline) ..._v3(p),
+        ],
+        'inlierCount': inlierCount,
+        'inlierRatio': _finite(inlierRatio),
+        'extentCovered': _finite(extentCovered),
+        'rmsMm': _finite(rmsMm),
+        'confidence': _finite(confidence),
+        'provisional': provisional,
+        'sourcePass': sourcePass.name,
+        'fittedMesh': fittedMesh.name,
+        'bboxExtent': _v3(bboxExtent),
+        if (ripplePeriod != null) 'ripplePeriod': _finite(ripplePeriod!),
+        if (rippleAmplitude != null) 'rippleAmplitude': _finite(rippleAmplitude!),
+      };
+
+  /// Tolerant parse: unknown enum names degrade to the neutral member,
+  /// missing numbers read as 0, missing booleans as false, missing optional
+  /// ripple values as null. Never throws — old files, newer files (e.g. a
+  /// future `column` class) and corrupt files all load as data.
+  factory PrimitiveObject.fromJson(Object? json) {
+    if (json is! Map) return PrimitiveObject._neutral();
+    final outline = <Vector3>[];
+    final rawOutline = json['outline'];
+    if (rawOutline is List) {
+      for (var i = 0; i + 2 < rawOutline.length; i += 3) {
+        outline.add(
+          Vector3(
+            _num(rawOutline[i]),
+            _num(rawOutline[i + 1]),
+            _num(rawOutline[i + 2]),
+          ),
+        );
+      }
+    }
+    return PrimitiveObject(
+      id: _string(json['id']),
+      cls: _enumByName(
+        VectorClass.values,
+        json['class'],
+        VectorClass.unclassifiedPlane,
+      ),
+      kind: _enumByName(
+        PrimitiveKind.values,
+        json['kind'],
+        PrimitiveKind.plane,
+      ),
+      normal: _vector3(json['normal']),
+      d: _num(json['d']),
+      frame: PrimitiveFrame.fromJson(json['frame']),
+      outline: outline,
+      inlierCount: _int(json['inlierCount']),
+      inlierRatio: _num(json['inlierRatio']),
+      extentCovered: _num(json['extentCovered']),
+      rmsMm: _num(json['rmsMm']),
+      confidence: _num(json['confidence']),
+      provisional: json['provisional'] == true,
+      sourcePass: _enumByName(
+        FitSource.values,
+        json['sourcePass'],
+        FitSource.finalPass,
+      ),
+      fittedMesh: _enumByName(
+        FittedMesh.values,
+        json['fittedMesh'],
+        FittedMesh.processed,
+      ),
+      bboxExtent: _vector3(json['bboxExtent']),
+      ripplePeriod: _numOrNull(json['ripplePeriod']),
+      rippleAmplitude: _numOrNull(json['rippleAmplitude']),
+    );
+  }
+
+  factory PrimitiveObject._neutral() => PrimitiveObject(
+        id: '',
+        cls: VectorClass.unclassifiedPlane,
+        kind: PrimitiveKind.plane,
+        normal: Vector3.zero(),
+        d: 0,
+        frame: PrimitiveFrame.fromJson(null),
+        outline: const [],
+        inlierCount: 0,
+        inlierRatio: 0,
+        extentCovered: 0,
+        rmsMm: 0,
+        confidence: 0,
+        provisional: false,
+        sourcePass: FitSource.finalPass,
+        fittedMesh: FittedMesh.processed,
+        bboxExtent: Vector3.zero(),
+      );
+}
+
+/// Tuning for the Phase 1 plane fitter. Mutable fields with defaults; every
+/// default is a named constant so values stay greppable in one place.
+/// NOTHING here is device-validated yet.
+class PlaneFitOptions {
+  /// Normal similarity for region growing: a vertex joins only when the
+  /// ABSOLUTE dot of its own normal with the plane normal reaches this
+  /// (0.98 ≈ 11.5°). Absolute: scan meshes carry no global normal
+  /// orientation, so anti-parallel is as planar as parallel.
+  /// Unvalidated until device-tested.
+  static const double defaultNormalDotThreshold = 0.98;
+
+  /// Distance band in voxels: band = max(this × voxelSize, minimum below) —
+  /// at least one voxel, per the brief. Unvalidated until device-tested.
+  static const double defaultDistanceBandVoxels = 1.0;
+
+  /// Floor for the distance band (metres); a fixed 2 cm band is finer than
+  /// the Room preset's 3 cm voxels. Unvalidated until device-tested.
+  static const double defaultDistanceBandMinMeters = 0.02;
+
+  /// Voxel size of the scan (metres); callers pass the scan's preset value
+  /// when known. Unvalidated until device-tested.
+  static const double defaultVoxelSizeMeters = 0.03;
+
+  /// Regions with fewer vertices than this are dropped. Unvalidated until
+  /// device-tested.
+  static const int defaultMinRegionPoints = 50;
+
+  /// A plane is "near-horizontal" (ground candidate) when its tilt from
+  /// vertical is within this of 90°. Unvalidated until device-tested.
+  static const double defaultGroundMaxTiltDeg = 15.0;
+
+  /// A plane is "near-vertical" (wall candidate) when its tilt from vertical
+  /// is at most this. Unvalidated until device-tested.
+  static const double defaultWallMaxTiltDeg = 15.0;
+
+  /// Minimum in-plane long/short extent ratio for a sheet-pile candidate.
+  /// Unvalidated until device-tested.
+  static const double defaultSheetPileMinAspectRatio = 3.0;
+
+  /// Minimum outline polygon area (m²) for a sheet-pile candidate.
+  /// Unvalidated until device-tested.
+  static const double defaultSheetPileMinAreaM2 = 1.0;
+
+  /// A ripple is only reported when its amplitude estimate reaches this
+  /// (metres). Unvalidated until device-tested.
+  static const double defaultRippleMinAmplitudeMeters = 0.01;
+
+  /// Ripple periods below this are not searched (metres). Unvalidated until
+  /// device-tested.
+  static const double defaultRippleMinPeriodMeters = 0.05;
+
+  /// Ripple periods at or above this are not reported (metres). Unvalidated
+  /// until device-tested.
+  static const double defaultRippleMaxPeriodMeters = 1.0;
+
+  /// Grid-resolution budget for the dominant-normal histogram fallback
+  /// seeding: each unit-cube face gets a (bins ÷ 4) × (bins ÷ 4) (u, v)
+  /// grid of normal bins. Unvalidated until device-tested.
+  static const int defaultHistogramBins = 24;
+
+  double normalDotThreshold = defaultNormalDotThreshold;
+  double distanceBandVoxels = defaultDistanceBandVoxels;
+  double distanceBandMinMeters = defaultDistanceBandMinMeters;
+  double voxelSizeMeters = defaultVoxelSizeMeters;
+  int minRegionPoints = defaultMinRegionPoints;
+  double groundMaxTiltDeg = defaultGroundMaxTiltDeg;
+  double wallMaxTiltDeg = defaultWallMaxTiltDeg;
+  double sheetPileMinAspectRatio = defaultSheetPileMinAspectRatio;
+  double sheetPileMinAreaM2 = defaultSheetPileMinAreaM2;
+  double rippleMinAmplitudeMeters = defaultRippleMinAmplitudeMeters;
+  double rippleMinPeriodMeters = defaultRippleMinPeriodMeters;
+  double rippleMaxPeriodMeters = defaultRippleMaxPeriodMeters;
+  int histogramBins = defaultHistogramBins;
+}
+
+/// The output of one plane-fitting pass over a scan mesh.
+class PlaneFitResult {
+  const PlaneFitResult({
+    required this.objects,
+    required this.pointCount,
+    required this.unclaimedPointCount,
+    required this.voxelSizeMeters,
+  });
+
+  /// Fitted objects, ordered by descending inlier count then id.
+  final List<PrimitiveObject> objects;
+
+  /// Mesh vertices the fit ran over (the mesh's vertex count).
+  final int pointCount;
+
+  /// Vertices claimed by NO surviving object — including those whose regions
+  /// fell below the minimum region size and were dropped.
+  final int unclaimedPointCount;
+
+  /// The effective voxel size the distance band was derived from (metres).
+  final double voxelSizeMeters;
+
+  /// `schemaVersion` 1: objects may gain classes/kinds/fields in later
+  /// versions; parsers tolerate unknowns and never throw.
+  Map<String, dynamic> toJson() => {
+        'schemaVersion': 1,
+        'pointCount': pointCount,
+        'unclaimedPointCount': unclaimedPointCount,
+        'voxelSizeMeters': _finite(voxelSizeMeters),
+        'objects': [
+          for (final o in objects) o.toJson(),
+        ],
+      };
+
+  /// Tolerant parse: unknown or newer schema versions still load best-effort;
+  /// anything malformed loads as "no objects". Never throws.
+  factory PlaneFitResult.fromJson(Object? json) {
+    if (json is! Map) {
+      return const PlaneFitResult(
+        objects: [],
+        pointCount: 0,
+        unclaimedPointCount: 0,
+        voxelSizeMeters: 0,
+      );
+    }
+    final objects = <PrimitiveObject>[];
+    final raw = json['objects'];
+    if (raw is List) {
+      for (final entry in raw) {
+        objects.add(PrimitiveObject.fromJson(entry));
+      }
+    }
+    return PlaneFitResult(
+      objects: objects,
+      pointCount: _int(json['pointCount']),
+      unclaimedPointCount: _int(json['unclaimedPointCount']),
+      voxelSizeMeters: _num(json['voxelSizeMeters']),
+    );
+  }
+}
+
+// ── shared tolerant-parsing helpers ──────────────────────────────────────────
+
+T _enumByName<T extends Enum>(List<T> values, Object? name, T fallback) {
+  if (name is String) {
+    for (final value in values) {
+      if (value.name == name) return value;
+    }
+  }
+  return fallback;
+}
+
+String _string(Object? v) => v is String ? v : '';
+
+double _num(Object? v) => v is num ? v.toDouble() : 0.0;
+
+double? _numOrNull(Object? v) => v is num ? v.toDouble() : null;
+
+int _int(Object? v) => v is int ? v : (v is num ? v.toInt() : 0);
+
+/// Non-finite doubles would make jsonEncode throw; write 0 instead.
+double _finite(double v) => v.isFinite ? v : 0.0;
+
+List<double> _v3(Vector3 v) => [
+      _finite(v.x),
+      _finite(v.y),
+      _finite(v.z),
+    ];
+
+Vector3 _vector3(Object? raw) {
+  if (raw is List) {
+    return Vector3(
+      raw.isNotEmpty && raw[0] is num ? (raw[0] as num).toDouble() : 0.0,
+      raw.length > 1 && raw[1] is num ? (raw[1] as num).toDouble() : 0.0,
+      raw.length > 2 && raw[2] is num ? (raw[2] as num).toDouble() : 0.0,
+    );
+  }
+  return Vector3.zero();
+}

@@ -1,0 +1,114 @@
+# Structura — DECISIONS log
+
+Per docs/VECTORIZE-BRIEF.md: every threshold is a named constant in one place
+per module, doc-commented "unvalidated until device-tested", and logged here.
+Decision points marked "agent default, pending owner" are to be reviewed with
+the owner before any threshold that affects shipped output is finalised.
+
+## Vectorize Phase 1 — plane objects (this session)
+
+### D1 — cluster seeding: detected planes first, histogram fallback
+**Agent default, pending owner.** `fitPlanes` seeds one cluster per recorded
+`ScanPlaneInfo` (normal + centre, input order) when the scan has detected
+planes, and falls back to a dominant-normal histogram (24 azimuth × 12
+elevation bins, ≥2% support) when it has none. Matches the brief's default;
+the histogram path is what older scans and plane-less captures use.
+
+### D2 — road is a user tag until the ML phase
+**Agent default, pending owner (the brief fixes the direction; the exact UX
+is ours).** Geometry never assigns `VectorClass.road` — roads lie at ground
+level, so height cannot separate them from ground. The viewer's vector-object
+list offers "Tag as road" for ground and unclassified planes and "Remove road
+tag" for roads; the tag lives in the object's class (`primitives.json`) and
+flows into the report and the DXF/IFC exports. Removing the tag re-classes
+from geometry: |ny| ≥ `kRoadUntagHorizontalNy` (0.8 — unvalidated until
+device-tested) → ground, else unclassified plane. The pre-tag class is not
+stored (the sidecar schema stays the core's) — that is why removal re-derives
+rather than restores. At fit time, a region grown from a road-tagged detected
+plane is classed road via `fitPlanes`' `roadTagIds` hook (decimal
+detected-plane indices).
+
+### D4 — fitting and straightening share one set of fitted planes (owner)
+**Decided by the owner** (brief, Phase 1 step 4). One set of fitted planes
+drives both: the objects are fitted on the mesh as it is after the existing
+processing steps, and "Straighten walls" snaps the mesh to THOSE planes when
+the scan carries them (`regularizeRoom`'s `fittedObjects`), falling back to
+the recorded detected planes exactly as before when it does not. Objects and
+the straightened mesh therefore agree by construction. Which source drove a
+straighten is recorded in `processMetricsJson` as `straightenedPlaneSource`
+(`fitted` / `detected`) and in `StraightenMetrics.planeSource`. On the fitted
+path the recorded planes stay untouched; on the detected path today's
+behaviour is preserved byte-for-byte (existing tests pass unchanged).
+
+### IFC mapping (verified against IFC4X3_ADD2 with IfcOpenShell 0.9.0)
+- ground → `IfcSlab`, PredefinedType `.FLOOR.`
+- wall → `IfcWall`, PredefinedType `.STANDARD.`
+- sheet pile → `IfcPile`, PredefinedType `.USERDEFINED.`, ObjectType
+  `'Sheet pile'`. IfcPileTypeEnum has NO sheet-pile value in IFC4 or IFC4x3
+  (BORED, COHESION, DRIVEN, FRICTION, JETGROUTING, SUPPORT, USERDEFINED,
+  NOTDEFINED); a `STEEL` keyword is rejected by the schema, so the documented
+  choice is **USERDEFINED + ObjectType** (STEEL was the task's alternative
+  and does not exist in the enumeration).
+- road → `IfcRoad`, PredefinedType `.USERDEFINED.`, ObjectType `'Road'`.
+  IfcRoad EXISTS in IFC4X3_ADD2 (an IfcFacility, not an IfcElement), and
+  IFC4x3 widened `IfcRelContainedInSpatialStructure.RelatedElements` to
+  `SET [1:?] OF IfcProduct`, so a geometric IfcRoad contained in the storey
+  is schema-valid — no fallback to IfcSlab needed.
+- unclassified plane → `IfcBuildingElementProxy`, PredefinedType
+  `.USERDEFINED.`, ObjectType `'Structura unclassified plane'`.
+- Geometry: each object is an `IfcFacetedBrep` slab of 0.02 m thickness
+  (`_vectorSlab` — unvalidated until device-tested) built from its outline,
+  reusing the exporter's slab builder (the planes' own 0.05 m breps are
+  unchanged; flag-OFF output stays byte-identical).
+
+### Thresholds — every value is unvalidated until device-tested
+
+`PlaneFitOptions` (lib/vectorize/plane_objects.dart — the fitter's tuning):
+
+| Constant | Value | Role |
+|---|---|---|
+| `defaultNormalDotThreshold` | 0.98 (≈11.5°) | region-growing normal similarity |
+| `defaultDistanceBandVoxels` | 1.0 | distance band in voxels (≥ one voxel per brief) |
+| `defaultDistanceBandMinMeters` | 0.02 m | band floor (a fixed 2 cm band is finer than Room's 3 cm voxels) |
+| `defaultVoxelSizeMeters` | 0.03 m | voxel size when the scan reports none |
+| `defaultMinRegionPoints` | 50 | minimum region size |
+| `defaultGroundMaxTiltDeg` | 15° | ground candidate tilt window |
+| `defaultWallMaxTiltDeg` | 15° | wall candidate tilt window |
+| `defaultSheetPileMinAspectRatio` | 3.0 | sheet-pile elongation gate |
+| `defaultSheetPileMinAreaM2` | 1.0 m² | sheet-pile minimum area |
+| `defaultRippleMinAmplitudeMeters` | 0.01 m | ripple measurability floor |
+| `defaultRippleMinPeriodMeters` | 0.05 m | ripple period search lower bound |
+| `defaultRippleMaxPeriodMeters` | 1.0 m | ripple period report upper bound |
+| `defaultHistogramBins` | 24 | histogram fallback seeding bins |
+
+Internal fitter constants (lib/vectorize/plane_fit.dart, all "unvalidated
+until device-tested"): histogram support fraction 0.02 and 24-triangle floor,
+15° seed-merge separation, 16-seed cap, 16-vertex outline simplification,
+ripple bin width = minPeriod/2, ripple correlation ≥ 0.5 (±0.02 fundamental
+tolerance), Jacobi 32 sweeps / 1e-13, covariance trace 1e-12, hull epsilon
+1e-12, seed-normal epsilon 1e-9.
+
+Integration constants added by this session:
+
+| Constant | Value | Where | Role |
+|---|---|---|---|
+| `_objectVerticalToleranceDeg` | 10° | lib/mesh/regularize.dart | converted fitted plane: VERTICAL vs horizontal split (mirrors `RegularizeOptions.verticalToleranceDeg`) |
+| `kRoadUntagHorizontalNy` | 0.8 | lib/vectorize/persistence.dart | "near-horizontal" for road-tag removal (D2) |
+| `_vectorSlab` | 0.02 m | lib/export/ifc_exporter.dart | vector object brep thickness |
+| straighten metrics keys | `straightenedPlaneSource` | lib/mesh/straighten.dart | audit of which plane source drove a straighten |
+
+### Related notes
+- The `vectorizePlanes` flag defaults to OFF everywhere; flag-OFF output
+  (processing bytes, DXF, IFC) is pinned by
+  `test/vectorize_flagoff_golden_test.dart`. The capture screen does not yet
+  expose a toggle — activation awaits a settings switch (and device
+  validation) in a later session; tests drive the flag directly.
+- The sidecar `formatVersion` is 1; unknown/newer versions load as "no
+  objects", never throw. Unknown enum names degrade to the neutral member
+  (the core object model's own contract).
+- One file outside this phase's declared edit list was touched:
+  `lib/export/export_service.dart` — the DXF case now calls
+  `MeshExporters.encodeDxfForScan(scan)` (one line) and the DXF/IFC
+  availability check accepts a scan with vector objects but no recorded
+  planes. Without it the app's export sheet could never reach the vector DXF
+  encoder; the flag-OFF bytes are unchanged.

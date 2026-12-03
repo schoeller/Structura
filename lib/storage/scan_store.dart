@@ -11,6 +11,8 @@ import 'package:path_provider/path_provider.dart';
 import '../capture/capture_channel.dart';
 import '../model/scan.dart';
 import '../ui/mesh_view.dart' show renderScanToPng;
+import '../vectorize/persistence.dart';
+import '../vectorize/plane_objects.dart';
 
 /// The pre-straightening state of a scan, archived by
 /// [ScanStore.saveStraightenBackup] and restored by "Undo straighten":
@@ -55,9 +57,11 @@ class ScanSummary {
 /// Local scan persistence: one directory per scan under
 /// `<documents>/scans/<id>/` — `scan.json` metadata, `mesh.stm1` +
 /// `cloud.stc1` (the same binary codecs the capture channel uses), a
-/// `thumb.png` render, and a `scan.geojson` sidecar when the scan is
-/// geotagged. Listing reads only the metadata, so the home grid never parses
-/// geometry.
+/// `thumb.png` render, a `scan.geojson` sidecar when the scan is
+/// geotagged, and a versioned `primitives.json` sidecar when the scan
+/// carries fitted vector objects (vectorizePlanes ON; see
+/// lib/vectorize/persistence.dart). Listing reads only the metadata, so the
+/// home grid never parses geometry.
 ///
 /// The save root is injectable (`setOverrideRoot`) so tests run without the
 /// path_provider platform channel.
@@ -185,6 +189,28 @@ class ScanStore {
       };
       await File(p.join(dir.path, 'scan.geojson'))
           .writeAsString(json.encode(geojson), flush: true);
+    }
+
+    // Vectorize sidecar: the fitted plane objects (flag ON only — a scan
+    // without fit objects never writes the file, so old scans stay
+    // byte-identical on disk). The header facts are derived from the scan's
+    // own state (see persistence.dart): fittedMesh follows the straighten
+    // record, the voxel size the diagnostics' capture setting, and the
+    // point counts the mesh itself — re-saves after straightening / road
+    // tagging therefore update the envelope while keeping the objects.
+    final primitives = scan.primitives;
+    if (primitives != null && primitives.isNotEmpty) {
+      final vertexCount = scan.mesh.vertexCount;
+      await File(p.join(dir.path, primitivesFileName)).writeAsString(
+        encodePrimitivesJson(
+          objects: primitives,
+          fittedMesh: fittedMeshForScan(scan),
+          voxelSizeMeters: voxelSizeFromDiagnosticsJson(scan.diagnosticsJson),
+          pointCount: vertexCount,
+          unclaimedPointCount: unclaimedPointCountFor(primitives, vertexCount),
+        ),
+        flush: true,
+      );
     }
     return dir.path;
   }
@@ -327,6 +353,19 @@ class ScanStore {
     final cloudBlob =
         await cloudFile.exists() ? await cloudFile.readAsBytes() : null;
 
+    // Vectorize sidecar: null when absent/corrupt/newer — old scans and
+    // unknown schema versions load as "no objects", never throw.
+    List<PrimitiveObject>? primitives;
+    final primitivesFile = File(p.join(dir.path, primitivesFileName));
+    if (await primitivesFile.exists()) {
+      try {
+        primitives =
+            decodePrimitivesJson(await primitivesFile.readAsString())?.objects;
+      } catch (_) {
+        primitives = null;
+      }
+    }
+
     return Scan(
       id: j['id'] as String,
       name: j['name'] as String,
@@ -361,6 +400,7 @@ class ScanStore {
           j['processMetrics'] == null ? null : json.encode(j['processMetrics']),
       mesh: MeshCodec.decodeMesh(meshBlob),
       pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
+      primitives: primitives,
     );
   }
 

@@ -30,6 +30,18 @@ const String straightenedVerticesKey = 'straightenedVertices';
 const String straightenedMaxDisplacementKey =
     'straightenedMaxDisplacementMeters';
 
+/// Which snap targets the straighten pass used, written into
+/// processMetricsJson next to the other straighten metrics: `'fitted'` when
+/// the scan's fitted vector objects drove the pass (owner decision D4), or
+/// `'detected'` for the recorded structural planes (the historical source).
+const String straightenedPlaneSourceKey = 'straightenedPlaneSource';
+
+/// Plane-source value written when the scan carries fitted objects.
+const String planeSourceFitted = 'fitted';
+
+/// Plane-source value written when the detected planes drove the pass.
+const String planeSourceDetected = 'detected';
+
 /// Why "Straighten walls" is unavailable for [scan], or null when the scan
 /// qualifies. The viewer surfaces the reason verbatim as the disabled
 /// button's tooltip — it must stay honest and specific.
@@ -47,15 +59,25 @@ String? straightenDisabledReason(Scan scan) {
 /// [RegularizeResult.adjustedPlanes]. Non-qualifying scans (see
 /// [straightenDisabledReason]) are returned UNCHANGED — the same instance.
 ///
+/// Plane source (owner decision D4): when the scan carries fitted vector
+/// objects ([Scan.primitives]), the mesh snaps to THOSE planes and the
+/// recorded (detected) planes are left untouched — the fitted planes are the
+/// ones the objects and the straightened mesh share. Otherwise exactly
+/// today's behaviour: the detected planes drive the pass and are replaced by
+/// the adjusted ones. The source is recorded in the straighten metrics.
+///
 /// Pure: reads [scan], builds a new one. The effective options are [o] with
 /// `gravityAligned` forced to the scan's own flag — making walls vertical
 /// must never assume a gravity-aligned frame the scan does not have.
 Scan straightenRoom(Scan scan, RegularizeOptions o) {
   if (straightenDisabledReason(scan) != null) return scan;
+  final fitted = scan.primitives;
+  final useFitted = fitted != null && fitted.isNotEmpty;
   final r = regularizeRoom(
     scan.mesh,
     scan.planes,
     _withGravity(o, scan.gravityAligned),
+    fittedObjects: useFitted ? fitted : null,
   );
   return Scan(
     id: scan.id,
@@ -65,24 +87,36 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
     name: scan.name,
     gravityAligned: scan.gravityAligned,
     pointCloud: cloudFromMesh(r.mesh),
-    planes: r.adjustedPlanes,
+    planes: useFitted ? scan.planes : r.adjustedPlanes,
     loop: scan.loop,
     geo: scan.geo,
     calibration: scan.calibration,
     diagnosticsJson: scan.diagnosticsJson,
     recordingPath: scan.recordingPath,
     mesh: r.mesh,
-    processMetricsJson: jsonEncode(_mergeMetrics(scan.processMetricsJson, r)),
+    processMetricsJson: jsonEncode(
+      _mergeMetrics(
+        scan.processMetricsJson,
+        r,
+        useFitted ? planeSourceFitted : planeSourceDetected,
+      ),
+    ),
+    // The fitted objects and the straightened mesh agree by construction —
+    // the same planes drive both. The objects themselves are unchanged; the
+    // `primitives.json` sidecar is re-saved with fittedMesh=straightened.
+    primitives: scan.primitives,
   );
 }
 
 /// The straighten record carried in a straightened scan's
 /// [Scan.processMetricsJson] — what the result snackbar and the audit trail
-/// report: how many vertices moved and how far the worst one moved.
+/// report: how many vertices moved, how far the worst one moved, and which
+/// plane source drove the pass ([planeSourceFitted] / [planeSourceDetected]).
 class StraightenMetrics {
   const StraightenMetrics({
     required this.movedVertices,
     required this.maxDisplacementMeters,
+    required this.planeSource,
   });
 
   /// Vertices snapped onto a straightened plane ([RegularizeVerb.snap]).
@@ -90,6 +124,11 @@ class StraightenMetrics {
 
   /// Largest Euclidean displacement of any moved vertex (metres).
   final double maxDisplacementMeters;
+
+  /// Which planes the mesh snapped to: the scan's fitted vector objects
+  /// ([planeSourceFitted]) or the recorded structural planes
+  /// ([planeSourceDetected]).
+  final String planeSource;
 }
 
 /// Reads [straightenMetricsOf] back out of a scan's processMetricsJson —
@@ -108,6 +147,10 @@ StraightenMetrics? straightenMetricsOf(Scan scan) {
     return StraightenMetrics(
       movedVertices: moved.toInt(),
       maxDisplacementMeters: maxDisp.toDouble(),
+      planeSource:
+          decoded[straightenedPlaneSourceKey] is String
+              ? decoded[straightenedPlaneSourceKey] as String
+              : planeSourceDetected,
     );
   } catch (_) {
     return null;
@@ -130,7 +173,12 @@ RegularizeOptions _withGravity(RegularizeOptions o, bool gravityAligned) =>
 /// Keep the original processing counts and ADD the straighten record — the
 /// audit trail must show both what processing did and what straightening did
 /// after it. A corrupt prior JSON starts a fresh map instead of throwing.
-Map<String, dynamic> _mergeMetrics(String? priorJson, RegularizeResult r) {
+/// [planeSource] records which snap targets drove the pass.
+Map<String, dynamic> _mergeMetrics(
+  String? priorJson,
+  RegularizeResult r,
+  String planeSource,
+) {
   Map<String, dynamic> merged = {};
   if (priorJson != null) {
     try {
@@ -143,5 +191,6 @@ Map<String, dynamic> _mergeMetrics(String? priorJson, RegularizeResult r) {
   merged[straightenedKey] = true;
   merged[straightenedVerticesKey] = r.movedVertices;
   merged[straightenedMaxDisplacementKey] = r.maxDisplacementMeters;
+  merged[straightenedPlaneSourceKey] = planeSource;
   return merged;
 }

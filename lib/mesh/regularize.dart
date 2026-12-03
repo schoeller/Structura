@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/plane_objects.dart';
 import 'optimize.dart' show MeshOptimizer;
 
 /// regularize — straighten a room scan against its detected structural planes,
@@ -195,14 +196,121 @@ class RegularizeResult {
   final double maxDisplacementMeters;
 }
 
+/// The orientation split between VERTICAL and horizontal converted planes:
+/// a plane whose normal tilts more than this from horizontal (i.e. |ny|
+/// exceeds sin of this angle) is a floor/ceiling, anything else a wall.
+/// Mirrors [RegularizeOptions.verticalToleranceDeg]'s default. Unvalidated
+/// until device-tested.
+const double _objectVerticalToleranceDeg = 10.0;
+
+/// Convert fitted [PrimitiveObject]s to the [ScanPlaneInfo] shape the
+/// straightening pipeline consumes: the object's unit normal, its outline as
+/// the boundary polygon (world-space xyz triplets), the outline's AREA
+/// centroid as the plane centre, and the in-plane bbox extents
+/// ([PrimitiveObject.bboxExtent].x/.y along the object's own basis) as the
+/// extent rectangle fallback. The type string follows the plane's geometry
+/// (near-vertical → VERTICAL, else HORIZONTAL_UPWARD/DOWNWARD by the normal's
+/// y sign) so the vertical-qualification logic works unchanged. Objects with
+/// fewer than 3 outline points are skipped. Deterministic, input order.
+List<ScanPlaneInfo> scanPlanesFromObjects(List<PrimitiveObject> objects) {
+  final out = <ScanPlaneInfo>[];
+  for (final o in objects) {
+    if (o.outline.length < 3) continue;
+    var nx = o.normal.x, ny = o.normal.y, nz = o.normal.z;
+    final len = math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (!len.isFinite || len <= 1e-9) continue;
+    nx /= len;
+    ny /= len;
+    nz /= len;
+
+    // Deterministic in-plane basis; the outline projects to (u, v) around
+    // the outline's vertex mean.
+    final (t1x, t1y, t1z, t2x, t2y, t2z) = _basis(nx, ny, nz);
+    final n = o.outline.length;
+    var mx = 0.0, my = 0.0, mz = 0.0;
+    for (final p in o.outline) {
+      mx += p.x;
+      my += p.y;
+      mz += p.z;
+    }
+    mx /= n;
+    my /= n;
+    mz /= n;
+    final us = <double>[];
+    final vs = <double>[];
+    for (final p in o.outline) {
+      final dx = p.x - mx, dy = p.y - my, dz = p.z - mz;
+      us.add(dx * t1x + dy * t1y + dz * t1z);
+      vs.add(dx * t2x + dy * t2y + dz * t2z);
+    }
+
+    // Polygon area centroid in (u, v) (CCW loop; falls back to the vertex
+    // mean for degenerate, near-zero-area outlines).
+    var area2 = 0.0, cu = 0.0, cv = 0.0;
+    for (var i = 0; i < n; i++) {
+      final j = (i + 1) % n;
+      final cross = us[i] * vs[j] - us[j] * vs[i];
+      area2 += cross;
+      cu += (us[i] + us[j]) * cross;
+      cv += (vs[i] + vs[j]) * cross;
+    }
+    if (area2.abs() > 1e-12) {
+      cu /= 3 * area2;
+      cv /= 3 * area2;
+    } else {
+      cu = 0;
+      cv = 0;
+    }
+    final cx = mx + cu * t1x + cv * t2x;
+    final cy = my + cu * t1y + cv * t2y;
+    final cz = mz + cu * t1z + cv * t2z;
+
+    final verticalNy = math.sin(_objectVerticalToleranceDeg * math.pi / 180.0);
+    final type = ny.abs() <= verticalNy
+        ? 'VERTICAL'
+        : (ny > 0 ? 'HORIZONTAL_UPWARD' : 'HORIZONTAL_DOWNWARD');
+
+    out.add(
+      ScanPlaneInfo(
+        type: type,
+        cx: cx,
+        cy: cy,
+        cz: cz,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        extentX: o.bboxExtent.x,
+        extentZ: o.bboxExtent.y,
+        polygonVertices: n,
+        polygon: [
+          for (final p in o.outline) ...[p.x, p.y, p.z],
+        ],
+      ),
+    );
+  }
+  return out;
+}
+
 /// Straighten a room scan. See the library doc for the pipeline; the pass is
 /// NON-DESTRUCTIVE — the input mesh is only read, the result is a new
 /// [MeshData]. Empty planes / empty mesh → identity result.
+///
+/// Snap targets: the recorded [planes] by default. When [fittedObjects] is
+/// non-empty, the fitted [PrimitiveObject]s REPLACE them (owner decision D4 —
+/// fitting IS straightening, one set of fitted planes drives both): the
+/// objects are converted internally ([scanPlanesFromObjects]: normal + the
+/// outline as the polygon, centre = the outline's area centroid) and the same
+/// pipeline runs unchanged over the converted planes. [RegularizeResult
+/// .adjustedPlanes] then describes the converted/straightened planes.
 RegularizeResult regularizeRoom(
   MeshData mesh,
   List<ScanPlaneInfo> planes,
-  RegularizeOptions o,
-) {
+  RegularizeOptions o, {
+  List<PrimitiveObject>? fittedObjects,
+}) {
+  if (fittedObjects != null && fittedObjects.isNotEmpty) {
+    planes = scanPlanesFromObjects(fittedObjects);
+  }
   if (mesh.isEmpty || planes.isEmpty) {
     return RegularizeResult(
       mesh: _copyMesh(mesh),

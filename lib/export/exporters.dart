@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/persistence.dart';
+import '../vectorize/plane_objects.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 /// The formats Structura can write. USDZ is produced natively (Apple's tooling)
@@ -58,45 +60,206 @@ extension ExportFormatMeta on ExportFormat {
 /// Pure-Dart mesh/cloud encoders. Each returns bytes ready to write to a file.
 class MeshExporters {
   /// Minimal DXF (R12 ASCII) for the structural planes. Per plane:
-  ///   • the real boundary outline as a closed POLYLINE (world coords), when
-  ///     the capture recorded polygon vertices (§6.4) — layer STRUCTURAOutline;
+  ///   • the real boundary outline as a closed 3D POLYLINE (world coords),
+  ///     when the capture recorded polygon vertices (§6.4) — layer
+  ///     STRUCTURAOutline;
   ///   • the extent rectangle as a 3DFACE — layer STRUCTURA (always present,
   ///     so older scans without outlines still import as solid faces).
+  /// The file opens with a HEADER (units = metres, metric) and a TABLES
+  /// section defining every referenced layer; outlines are 3D polylines so
+  /// CAD programs keep each vertex's height instead of flattening them.
   /// Imports into AutoCAD/FreeCAD/QCAD and most CAD tools.
   static String encodeDxfPlanes(List<ScanPlaneInfo> planes) {
     final b = StringBuffer();
+    _writeDxfPreamble(b, const ['STRUCTURA', 'STRUCTURAOutline']);
     b.writeln('0\nSECTION\n2\nENTITIES');
     for (final p in planes) {
       // The measured outline (§6.4): closed polyline through the world-space
-      // boundary vertices. R12-safe POLYLINE/VERTEX/SEQEND; flag 70=1 closes it.
+      // boundary vertices. R12-safe POLYLINE/VERTEX/SEQEND.
       if (p.polygon.length >= 9) {
-        b.writeln('0\nPOLYLINE\n8\nSTRUCTURAOutline\n66\n1\n70\n1');
-        for (var i = 0; i + 2 < p.polygon.length; i += 3) {
-          b.writeln('0\nVERTEX\n8\nSTRUCTURAOutline');
-          b.write('10\n${p.polygon[i].toStringAsFixed(4)}\n'
-              '20\n${p.polygon[i + 1].toStringAsFixed(4)}\n'
-              '30\n${p.polygon[i + 2].toStringAsFixed(4)}\n');
-        }
-        b.writeln('0\nSEQEND');
+        _writeDxfClosed3dPolyline(b, 'STRUCTURAOutline', p.polygon);
       }
-      // build the plane's tangent frame from its normal
-      final nrm = vm.Vector3(p.nx, p.ny, p.nz).normalized();
-      var t = vm.Vector3(0, 1, 0).cross(nrm);
-      if (t.length < 1e-6) t = vm.Vector3(1, 0, 0).cross(nrm);
-      t = t.normalized();
-      final bz = nrm.cross(t).normalized();
-      final c = vm.Vector3(p.cx, p.cy, p.cz);
-      final hx = p.extentX / 2, hz = p.extentZ / 2;
-      final c1 = c - t * hx - bz * hz;
-      final c2 = c + t * hx - bz * hz;
-      final c3 = c + t * hx + bz * hz;
-      final c4 = c - t * hx + bz * hz;
+      // Extent rectangle in the plane's own basis (a wall stands upright, a
+      // floor spans world X/Z); the outline's bounding rectangle when the
+      // capture recorded one.
+      final (c1, c2, c3, c4) = _dxfFaceCorners(p);
       String v(int code, double val) => '$code\n${val.toStringAsFixed(4)}\n';
       b.writeln('0\n3DFACE\n8\nSTRUCTURA');
       b.write(v(10, c1.x) + v(20, c1.y) + v(30, c1.z));
       b.write(v(11, c2.x) + v(21, c2.y) + v(31, c2.z));
       b.write(v(12, c3.x) + v(22, c3.y) + v(32, c3.z));
       b.write(v(13, c4.x) + v(23, c4.y) + v(33, c4.z));
+    }
+    b.writeln('0\nENDSEC\n0\nEOF');
+    return b.toString();
+  }
+
+  /// Shared R12 prologue for both DXF encoders: a minimal HEADER (units =
+  /// metres, metric measurement) and a TABLES section whose LAYER table
+  /// defines every layer the entities reference — entities on undefined
+  /// layers are dropped or misplaced by some CAD importers.
+  static void _writeDxfPreamble(StringBuffer b, Iterable<String> layers) {
+    b.writeln('0\nSECTION\n2\nHEADER');
+    b.writeln('9\n\$INSUNITS\n70\n6'); // 6 = metres
+    b.writeln('9\n\$MEASUREMENT\n70\n1'); // 1 = metric
+    b.writeln('0\nENDSEC');
+    b.writeln('0\nSECTION\n2\nTABLES');
+    b.writeln('0\nTABLE\n2\nLAYER');
+    b.writeln('70\n${layers.length}'); // number of table entries
+    for (final name in layers) {
+      b.writeln('0\nLAYER');
+      b.writeln('2\n$name');
+      b.writeln('70\n0'); // no flags: visible, thawed, unlocked
+      b.writeln('62\n${_dxfLayerColour(name)}');
+      b.writeln('6\nCONTINUOUS');
+    }
+    b.writeln('0\nENDTAB');
+    b.writeln('0\nENDSEC');
+  }
+
+  /// One closed 3D POLYLINE (R12) through [flatXyz] world-space xyz triplets.
+  /// POLYLINE group 70 = 9: bit 1 closes the loop (no repeated first vertex
+  /// needed) and bit 8 makes it a 3D polyline; every VERTEX carries 70 = 32
+  /// (3D polyline vertex). A 2D polyline would drop the vertex heights on
+  /// import — CAD flattens them to the polyline elevation.
+  static void _writeDxfClosed3dPolyline(
+    StringBuffer b,
+    String layer,
+    List<double> flatXyz,
+  ) {
+    b.writeln('0\nPOLYLINE\n8\n$layer\n66\n1\n70\n9');
+    for (var i = 0; i + 2 < flatXyz.length; i += 3) {
+      b.writeln('0\nVERTEX\n8\n$layer');
+      b.write('10\n${flatXyz[i].toStringAsFixed(4)}\n'
+          '20\n${flatXyz[i + 1].toStringAsFixed(4)}\n'
+          '30\n${flatXyz[i + 2].toStringAsFixed(4)}\n');
+      b.writeln('70\n32');
+    }
+    b.writeln('0\nSEQEND');
+  }
+
+  /// ACI colour per layer — deterministic, purely to separate the
+  /// deliverables visually on CAD import.
+  static int _dxfLayerColour(String layer) => switch (layer) {
+        'STRUCTURA' => 7, // white
+        'STRUCTURAOutline' => 3, // green
+        'STRUCTURAVECTOR_GROUND' => 4, // cyan
+        'STRUCTURAVECTOR_ROAD' => 8, // grey
+        'STRUCTURAVECTOR_WALL' => 1, // red
+        'STRUCTURAVECTOR_SHEETPILE' => 5, // blue
+        _ => 6, // magenta: UNCLASSIFIED + anything future
+      };
+
+  /// Two orthonormal in-plane axes for a unit plane normal [n], chosen
+  /// deterministically from the normal itself: near-horizontal planes get
+  /// u ≈ world X and v ≈ world Z (both projected into the plane), so a floor
+  /// rectangle matches its world-aligned outline; near-vertical planes get
+  /// u = the in-plane horizontal direction and v ≈ world up, so a wall
+  /// rectangle stands upright.
+  static (vm.Vector3, vm.Vector3) _dxfPlaneBasis(vm.Vector3 n) {
+    final up = vm.Vector3(0, 1, 0);
+    if (n.dot(up).abs() >= 0.5) {
+      final x = vm.Vector3(1, 0, 0);
+      var u = x.clone()..addScaled(n, -x.dot(n)); // world X → in-plane
+      if (u.length < 1e-9) {
+        final z = vm.Vector3(0, 0, 1);
+        u = z.clone()..addScaled(n, -z.dot(n)); // normal ≈ world X: use world Z
+      }
+      u.normalize();
+      final v = u.clone().cross(n)..normalize(); // ≈ world Z, exactly in-plane
+      return (u, v);
+    }
+    // Near-vertical: up × n is horizontal (⊥ up) and in-plane (⊥ n), and
+    // never degenerate because n is at least 60° away from ±up here.
+    final u = up.clone().cross(n)..normalize();
+    final v = up.clone()..addScaled(n, -up.dot(n))..normalize(); // ≈ world up
+    return (u, v);
+  }
+
+  /// The 3DFACE rectangle's four world-space corners, CCW. In the plane's own
+  /// basis (see [_dxfPlaneBasis]): centre ± extentX/2 · u ± extentZ/2 · v — or
+  /// the recorded polygon's bounding rectangle in that basis when one exists,
+  /// so the face hugs the real outline.
+  static (vm.Vector3, vm.Vector3, vm.Vector3, vm.Vector3) _dxfFaceCorners(
+    ScanPlaneInfo p,
+  ) {
+    final n = vm.Vector3(p.nx, p.ny, p.nz).normalized();
+    final (u, v) = _dxfPlaneBasis(n);
+    final c = vm.Vector3(p.cx, p.cy, p.cz);
+    // corner(a, b) = centre + (a − centre·u)·u + (b − centre·v)·v: the axes
+    // only span the plane, the centre carries the plane's position (a wall's
+    // face must keep its z, not sit on the world origin).
+    final cu = c.dot(u), cv = c.dot(v);
+    vm.Vector3 corner(double a, double b) {
+      final r = c.clone();
+      r.addScaled(u, a - cu);
+      r.addScaled(v, b - cv);
+      return r;
+    }
+    double loU = 0, hiU = 0, loV = 0, hiV = 0;
+    if (p.polygon.length >= 9) {
+      double axisDot(vm.Vector3 a, int i) =>
+          a.x * p.polygon[i] + a.y * p.polygon[i + 1] + a.z * p.polygon[i + 2];
+      loU = hiU = axisDot(u, 0);
+      loV = hiV = axisDot(v, 0);
+      for (var i = 3; i + 2 < p.polygon.length; i += 3) {
+        final a = axisDot(u, i);
+        if (a < loU) loU = a;
+        if (a > hiU) hiU = a;
+        final w = axisDot(v, i);
+        if (w < loV) loV = w;
+        if (w > hiV) hiV = w;
+      }
+    } else {
+      loU = -p.extentX / 2;
+      hiU = p.extentX / 2;
+      loV = -p.extentZ / 2;
+      hiV = p.extentZ / 2;
+    }
+    return (corner(loU, loV), corner(hiU, loV), corner(hiU, hiV),
+        corner(loU, hiV));
+  }
+
+  /// DXF for a SCAN: with fitted vector objects (vectorizePlanes ON) each
+  /// object exports as ONE closed 3D POLYLINE outline on layer
+  /// `STRUCTURAVECTOR_<CLASS>`; without them the historical plane export
+  /// runs unchanged. Either way the file carries the same HEADER + TABLES
+  /// prologue.
+  static String encodeDxfForScan(Scan scan) {
+    final objects = scan.primitives;
+    if (objects != null && objects.isNotEmpty) {
+      return encodeDxfVectorObjects(objects);
+    }
+    return encodeDxfPlanes(scan.planes);
+  }
+
+  /// The fitted vector objects as closed POLYLINE outlines (R12 ASCII):
+  /// one closed 3D POLYLINE per object (flag 70 = 9, vertex flag 32), vertices
+  /// in world coordinates on layer `STRUCTURAVECTOR_<CLASS>`
+  /// (GROUND/ROAD/WALL/SHEETPILE/UNCLASSIFIED). The HEADER + TABLES prologue
+  /// defines every layer used. Deterministic, object order.
+  static String encodeDxfVectorObjects(List<PrimitiveObject> objects) {
+    final b = StringBuffer();
+    final layers = <String>[];
+    for (final o in objects) {
+      // Same skip rule as the entity pass below: the LAYER table defines
+      // exactly the layers this export writes entities on.
+      if (o.outline.length < 3) continue;
+      final layer = 'STRUCTURAVECTOR_${vectorClassLayerSuffix(o.cls)}';
+      if (!layers.contains(layer)) layers.add(layer);
+    }
+    _writeDxfPreamble(b, layers);
+    b.writeln('0\nSECTION\n2\nENTITIES');
+    for (final o in objects) {
+      // The outline is ≥ 3 CCW points by construction; a degenerate (shorter)
+      // outline cannot close, so it is skipped rather than written broken.
+      if (o.outline.length < 3) continue;
+      final layer = 'STRUCTURAVECTOR_${vectorClassLayerSuffix(o.cls)}';
+      final flat = <double>[];
+      for (final p in o.outline) {
+        flat..add(p.x)..add(p.y)..add(p.z);
+      }
+      _writeDxfClosed3dPolyline(b, layer, flat);
     }
     b.writeln('0\nENDSEC\n0\nEOF');
     return b.toString();

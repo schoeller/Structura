@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../mesh/regularize.dart'
-    show RoomMeasurements, WallSpan, measureRoom;
+    show RoomMeasurements, WallSpan, measureRoom, scanPlanesFromObjects;
+import '../mesh/straighten.dart' show straightenedKey;
+import '../vectorize/plane_objects.dart';
+import '../vectorize/persistence.dart';
 import 'scan.dart';
 
 /// The typed, honest post-capture report behind the review screen's Report
@@ -32,6 +35,8 @@ class CaptureReport {
     this.voxelFill,
     this.voxelCapReached,
     this.roomMeasurements,
+    this.vectorRows = const <VectorObjectRow>[],
+    this.vectorSummary,
     this.loopDriftMeters,
     this.loopPathMeters,
     this.calibration,
@@ -107,6 +112,18 @@ class CaptureReport {
   /// there is geometry AND at least one plane. Null when not computable —
   /// never invented.
   final RoomMeasurements? roomMeasurements;
+
+  /// One row per fitted vector object (the `vectorizePlanes` pass), in the
+  /// objects' own order — class, provisional/final, inliers, extent covered
+  /// and the fit residual in RMS mm. Empty when the scan carries no fit
+  /// (flag OFF, old scans) — the Accuracy section then looks exactly as
+  /// before. Wording is honest: "fit residual", never "accuracy".
+  final List<VectorObjectRow> vectorRows;
+
+  /// "N vector objects (planes): G ground, W walls, S sheet-pile candidates,
+  /// U unclassified" — null when there are no vector objects. Road-tagged
+  /// planes add "R road" to the counts when present.
+  final String? vectorSummary;
 
   /// How far apart the walk's two ends were when the tracker closed the loop
   /// (metres), and the distance walked before closure. Non-null ONLY when a
@@ -225,6 +242,32 @@ class CaptureReport {
     final room = !m.isEmpty && scan.planes.isNotEmpty
         ? measureRoom(m, scan.planes, gravityAligned: scan.gravityAligned)
         : null;
+    // Vector-object rows (flag ON only): one row per fitted object, plus the
+    // summary line. When the scan was straightened, each object's residual
+    // is RE-MEASURED against the same plane on the straightened mesh — the
+    // objects and that mesh agree by construction (owner decision D4), so
+    // the number shows what snapping did to the fit.
+    final wasStraightened = _isStraightened(scan);
+    final objects = scan.primitives ?? const <PrimitiveObject>[];
+    List<double?>? rmsAfter;
+    if (objects.isNotEmpty && wasStraightened && !m.isEmpty) {
+      rmsAfter = [
+        for (final o in objects)
+          _remeasureObjectRmsMm(m, o, scan.gravityAligned),
+      ];
+    }
+    final vectorRows = [
+      for (var i = 0; i < objects.length; i++)
+        VectorObjectRow(
+          cls: objects[i].cls,
+          provisional: objects[i].provisional,
+          inliers: objects[i].inlierCount,
+          extentCovered: objects[i].extentCovered,
+          rmsMmAsScanned: objects[i].rmsMm,
+          rmsMmAfterStraightening:
+              rmsAfter != null && i < rmsAfter.length ? rmsAfter[i] : null,
+        ),
+    ];
     final loop = scan.loop;
     final loopClosed = loop != null && loop.closed;
     final trackingMs = base.session?.trackingMs;
@@ -253,6 +296,8 @@ class CaptureReport {
       voxelFill: base.voxelFill,
       voxelCapReached: base.voxelCapReached,
       roomMeasurements: room,
+      vectorRows: vectorRows,
+      vectorSummary: vectorSummaryFor(objects),
       loopDriftMeters: loopClosed ? loop.driftMeters : null,
       loopPathMeters: loopClosed ? loop.pathMeters : null,
       calibration: scan.calibration,
@@ -650,4 +695,112 @@ class CaptureDepthStats {
   final double? maxDepthMeters;
   final int? confidenceGated;
   final int? framesNoConfidence;
+}
+
+// ── vector objects (Phase 1 plane fits) ──────────────────────────────────────
+
+/// One fitted vector object's Accuracy-section row — the SAME object the
+/// Report tab and the PDF render, so the two cannot drift apart.
+class VectorObjectRow {
+  const VectorObjectRow({
+    required this.cls,
+    required this.provisional,
+    required this.inliers,
+    required this.extentCovered,
+    required this.rmsMmAsScanned,
+    this.rmsMmAfterStraightening,
+  });
+
+  /// Semantic class of the object.
+  final VectorClass cls;
+
+  /// True when the fit is provisional (not authoritative yet) — labelled
+  /// provisional in every surface that shows it.
+  final bool provisional;
+
+  /// Mesh vertices assigned to this plane by the fitter.
+  final int inliers;
+
+  /// 0..1 share of the outline's bounding rectangle that has inliers.
+  final double extentCovered;
+
+  /// RMS signed-distance residual of the fit, millimetres ("fit residual").
+  final double rmsMmAsScanned;
+
+  /// The same plane's residual re-measured on the STRAIGHTENED mesh, when
+  /// the scan was straightened; null otherwise. The objects and that mesh
+  /// agree by construction (owner decision D4), so this is what snapping
+  /// did to the fit — reported as a measurement, never as "accuracy".
+  final double? rmsMmAfterStraightening;
+
+  /// The row label ("Vector plane: Wall") — one row per object.
+  String get label => 'Vector plane: ${vectorClassLabel(cls)}';
+
+  /// The row value: state, inliers, extent covered, then the honest fit
+  /// residual "as scanned" and — when present — after straightening.
+  String get value {
+    final state = provisional ? 'provisional' : 'final';
+    var text = '$state · ${CaptureReport.formatCount(inliers)} inliers · '
+        '${(extentCovered.clamp(0.0, 1.0) * 100).round()}% extent · '
+        'fit residual ${rmsMmAsScanned.toStringAsFixed(1)} mm as scanned';
+    final after = rmsMmAfterStraightening;
+    if (after != null) {
+      text += ', ${after.toStringAsFixed(1)} mm after straightening';
+    }
+    return text;
+  }
+}
+
+/// The summary line: "N vector objects (planes): G ground, W walls, S
+/// sheet-pile candidates, U unclassified" — road-tagged planes add "R road"
+/// between ground and walls when present. Null for an empty list.
+String? vectorSummaryFor(List<PrimitiveObject> objects) {
+  if (objects.isEmpty) return null;
+  var ground = 0, road = 0, wall = 0, sheetPile = 0, unclassified = 0;
+  for (final o in objects) {
+    switch (o.cls) {
+      case VectorClass.ground:
+        ground++;
+      case VectorClass.road:
+        road++;
+      case VectorClass.wall:
+        wall++;
+      case VectorClass.sheetPile:
+        sheetPile++;
+      case VectorClass.unclassifiedPlane:
+        unclassified++;
+    }
+  }
+  final counts = [
+    '$ground ground',
+    if (road > 0) '$road road',
+    '$wall walls',
+    '$sheetPile sheet-pile candidates',
+    '$unclassified unclassified',
+  ];
+  return '${objects.length} vector objects (planes): ${counts.join(', ')}';
+}
+
+/// Was the scan straightened? The straighten record lives in the scan's
+/// processMetricsJson (see straighten.dart); absent or corrupt → false.
+bool _isStraightened(Scan scan) {
+  final raw = scan.processMetricsJson;
+  if (raw == null) return false;
+  try {
+    final decoded = jsonDecode(raw);
+    return decoded is Map && decoded[straightenedKey] == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Re-measure [o]'s RMS residual (millimetres) on [mesh]: the vertices
+/// within `measureRoom`'s inlier band of the object's plane AND inside its
+/// outline footprint, exactly the same rule the room measurement uses. Null
+/// when the object's plane is degenerate or no vertex qualifies. Deterministic.
+double? _remeasureObjectRmsMm(MeshData mesh, PrimitiveObject o, bool gravity) {
+  final planes = scanPlanesFromObjects([o]);
+  if (planes.isEmpty || mesh.isEmpty) return null;
+  final r = measureRoom(mesh, planes, gravityAligned: gravity);
+  return r.planes.isEmpty ? null : r.planes.first.rmsResidualMeters * 1000.0;
 }
