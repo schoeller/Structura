@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     name: Build unsigned iOS app
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
