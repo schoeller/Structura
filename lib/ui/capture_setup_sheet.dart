@@ -94,11 +94,12 @@ const String captureFlatWallsSubtitle =
     'frames on slower phones.';
 
 /// The opt-in experimental live object fitting switch (Phase 2), shown ONLY
-/// while Room is selected on Android (same rule as the flatter-walls switch
-/// — iOS has no live point stream yet, DECISIONS.md D5). ON makes the native
-/// side stream decimated point snapshots ~1 Hz and Dart refit plane objects
-/// live, so the HUD can judge whether more scanning is needed while the scan
-/// runs. Default OFF; default captures are byte-identical to before.
+/// while Room is selected on Android or iOS — the two platforms whose native
+/// capture views embed the same `structura/ar_view` surface and stream the
+/// same live event keys. ON makes the native side stream decimated point
+/// snapshots ~1 Hz and Dart refit plane objects live, so the HUD can judge
+/// whether more scanning is needed while the scan runs. Default OFF; default
+/// captures are byte-identical to before.
 const String captureLiveVectorizeTitle = 'Live object fitting (experimental)';
 const String captureLiveVectorizeSubtitle =
     'Fits planes while you scan and tells you what is still missing. Uses '
@@ -227,6 +228,15 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   /// different native implementation).
   bool get _flatWallsAvailable =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  /// The live-fitting switch is available wherever the native side streams
+  /// the live snapshot keys the fit consumes (`liveSeq`, `livePoints`, …):
+  /// Android AND iOS embed the same `structura/ar_view` view type with the
+  /// same event contract. No other platform (web, desktop) gets it.
+  bool get _liveFittingAvailable =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
 
   @override
   Widget build(BuildContext context) {
@@ -505,11 +515,13 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                   ),
 
                 // e3. Opt-in experimental live object fitting (Phase 2) —
-                // ONLY while Room is selected on Android, same rule as the
-                // flatter-walls switch: the native live point stream exists
-                // on Android alone, and the judgement targets room scans.
-                // Default OFF; leaving Room resets it (see the chips above).
-                if (_mode == CaptureMode.room && _flatWallsAvailable)
+                // ONLY while Room is selected on Android or iOS: both native
+                // capture views stream the live point snapshots the fit
+                // consumes, and the judgement targets room scans. (The
+                // flatter-walls switch above stays Android-only — it selects
+                // an Android scan-engine mode.) Default OFF; leaving Room
+                // resets it (see the chips above).
+                if (_mode == CaptureMode.room && _liveFittingAvailable)
                   SwitchListTile(
                     value: _liveVectorize,
                     onChanged: (v) => setState(() => _liveVectorize = v),

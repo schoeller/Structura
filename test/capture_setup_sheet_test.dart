@@ -514,7 +514,7 @@ void main() {
     });
   });
 
-  // ── experimental live object fitting switch: Room + Android only ──────────
+  // ── experimental live object fitting switch: Room + Android or iOS ────────
 
   testWidgets(
       'the live-fitting switch exists only for Room on Android, and leaves '
@@ -553,15 +553,51 @@ void main() {
     });
   });
 
-  testWidgets('the live-fitting switch does not exist on iOS', (tester) async {
+  testWidgets(
+      'the live-fitting switch exists on iOS for Room — not for Object, and '
+      'flatter walls stays Android-only', (tester) async {
     await withTargetPlatform(TargetPlatform.iOS, () async {
-      await pumpSheet(
+      final host = await pumpSheet(
         tester,
         querySupport: () async => support(CaptureQuality.lidar),
       );
 
+      // Room is the default: the live switch is there on iOS, with the same
+      // platform-neutral caveat as on Android…
+      expect(find.text(captureLiveVectorizeTitle), findsOneWidget);
+      expect(find.text(captureLiveVectorizeSubtitle), findsOneWidget);
+
+      // …while the flatter-walls switch (an Android scan-engine strategy)
+      // never appears.
+      expect(find.text(captureFlatWallsTitle), findsNothing);
+      expect(find.text(captureFlatWallsSubtitle), findsNothing);
+
+      // Live fitting stays Room-only on iOS, as on Android.
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
       expect(find.text(captureLiveVectorizeTitle), findsNothing);
-      expect(find.text(captureLiveVectorizeSubtitle), findsNothing);
+
+      // An iOS opt-in reaches the popped preset, exactly like on Android.
+      await tester.ensureVisible(find.text('Room'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text(captureLiveVectorizeTitle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(captureLiveVectorizeTitle));
+      await tester.pump();
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(
+        host.result,
+        const CapturePreset(
+          mode: CaptureMode.room,
+          liveVectorize: true,
+        ),
+      );
     });
   });
 

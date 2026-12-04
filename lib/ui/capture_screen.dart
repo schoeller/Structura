@@ -434,7 +434,7 @@ Future<void> _defaultLiveOverlaySender(LiveOverlayPayload payload) =>
 /// the setup sheet) skips the inline Room/Object chooser and starts capture
 /// with it directly; without a preset the chooser is shown, as before.
 ///
-/// With `preset.liveVectorize` (Room + Android only), live snapshots refit
+/// With `preset.liveVectorize` (Room + Android or iOS), live snapshots refit
 /// plane objects ~1 Hz and the coverage verdict's reason becomes the single
 /// guidance line — see lib/vectorize/live_fit.dart. [liveFitRunner] is the
 /// injectable worker (defaults to the background-isolate [runLiveFit]; tests
@@ -549,7 +549,7 @@ class _CaptureScreenState extends State<CaptureScreen>
   // ── live object fitting (Phase 2; only when the preset opted in) ──────────
 
   /// The opt-in experimental live object fitting, decided on the setup sheet
-  /// (Room + Android only). The inline chooser (no preset) never sets it —
+  /// (Room + Android or iOS). The inline chooser (no preset) never sets it —
   /// default OFF there.
   bool _liveVectorize = false;
 
@@ -2182,9 +2182,10 @@ class _CaptureScreenState extends State<CaptureScreen>
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          // The native AR camera + live depth overlay renders here (Android).
-          // Elsewhere (simulator / desktop) the honest placeholder stays, since
-          // capture needs a real ARCore device anyway.
+          // The native AR camera + live depth overlay renders here (Android
+          // and iOS — the same `structura/ar_view` view type on both).
+          // Elsewhere (simulator / desktop) the honest placeholder stays,
+          // since capture needs a real depth-capable device anyway.
           const Positioned.fill(child: _ArSurface()),
 
           // Fixed dark scrims — theme-independent — keep the HUD readable
@@ -3286,8 +3287,11 @@ class _FinishingIndicator extends StatelessWidget {
 /// (`structura/ar_view` platform view — camera background + depth PiP + the
 /// fusion feed). GLSurfaceView is a SurfaceView, so it MUST use hybrid
 /// composition (`initExpensiveAndroidView`): the default virtual-display
-/// embedding can't host SurfaceView rendering. Elsewhere, the honest
-/// placeholder: capture needs a real device with a depth API regardless.
+/// embedding can't host SurfaceView rendering. On iOS the SAME view type is
+/// embedded declaratively as a [UiKitView] — the widget owns the native
+/// view's creation and lifetime, so no controller lifecycle is needed here.
+/// Elsewhere, the honest placeholder: capture needs a real device with a
+/// depth API regardless.
 class _ArSurface extends StatefulWidget {
   const _ArSurface();
 
@@ -3301,9 +3305,17 @@ class _ArSurfaceState extends State<_ArSurface> {
   bool _created = false;
   bool _createScheduled = false;
 
+  /// True only where the native surface is the Android ARCore view — the one
+  /// platform whose embedding needs the imperative controller lifecycle
+  /// below. iOS embeds its view declaratively; everything else places the
+  /// placeholder.
+  bool get _usesAndroidView =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (!_usesAndroidView) return;
     // Create here, not in initState: the controller factory reads
     // Directionality.of(context), which asserts before the first build.
     if (!_createScheduled) {
@@ -3335,7 +3347,19 @@ class _ArSurfaceState extends State<_ArSurface> {
 
   @override
   Widget build(BuildContext context) {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (!_usesAndroidView) {
+      // iOS: embed the native capture view directly — the same
+      // `structura/ar_view` type Android hosts, created and torn down by the
+      // widget itself (no controller lifecycle on this side). No gesture
+      // recognizers: the HUD owns every touch, exactly like the Android
+      // surface below.
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        return const UiKitView(
+          viewType: 'structura/ar_view',
+          gestureRecognizers: {},
+          hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+        );
+      }
       return const _ArSurfacePlaceholder();
     }
     final controller = _controller;
