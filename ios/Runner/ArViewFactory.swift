@@ -40,6 +40,10 @@ final class ArViewFactory: NSObject, FlutterPlatformViewFactory {
               arguments args: Any?) -> NSObject & FlutterPlatformView {
     return ArView(frame: frame, viewId: viewId, plugin: plugin)
   }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    return FlutterStandardMessageCodec.sharedInstance()
+  }
 }
 
 /// One platform view: wraps the shared-session ARSCNView.
