@@ -159,7 +159,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // The whole-camera-view platform view: ONE ARSCNView sharing THIS
     // instance's ARSession, so a single session drives both the scanning
     // pipeline and the camera picture (see ArViewFactory.swift).
-    registrar.registerViewFactory(ArViewFactory(plugin: instance),
+    registrar.register(ArViewFactory(plugin: instance),
                                   withId: arViewTypeId)
     instance.observeLifecycle()
   }
@@ -683,11 +683,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// must stay on main). The weak table drops deallocated views by itself.
   private func forEachArView(_ body: @escaping (ArView) -> Void) {
     if Thread.isMainThread {
-      for v in arViews { body(v) }
+      for case let v as ArView in arViews.allObjects { body(v) }
     } else {
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
-        for v in self.arViews { body(v) }
+        for case let v as ArView in self.arViews.allObjects { body(v) }
       }
     }
   }
