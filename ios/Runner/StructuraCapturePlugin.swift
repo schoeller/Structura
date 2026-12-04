@@ -441,7 +441,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // depthSeen here means "this frame carried LiDAR depth" — the iOS stand-in
     // for Android's fresh-depth signal: such a frame (while tracked) is the
     // geometry contribution the point cloud + mesh anchors feed on.
-    let tracking = frame.camera.trackingState == .normal
+    let tracking = frame.camera.trackingState.rawValue == ARCamera.TrackingState.normal.rawValue
     // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+; on iOS 13.4–13.x
     // treat the frame as "no depth this frame" (stats degrade gracefully).
     var depthSeen = false
@@ -500,7 +500,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         forEachArView { $0.clearSurfacePoints() }
       }
     }
-    if liveVectorize && sessionRunning && frame.camera.trackingState == .normal {
+    if liveVectorize && sessionRunning
+      && frame.camera.trackingState.rawValue == ARCamera.TrackingState.normal.rawValue {
       appendLiveExtras(to: &event, frame: frame, pointsSnapshot: liveSnapshot)
     }
     eventSink?(event)
