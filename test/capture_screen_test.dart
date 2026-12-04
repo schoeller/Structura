@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -141,6 +143,30 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.byType(AlertDialog), findsNothing);
     expect(find.byType(CaptureScreen), findsNothing);
+  });
+
+  testWidgets(
+      'iOS: the camera surface is the native `structura/ar_view` UiKitView — '
+      'the same view type Android embeds, never the placeholder',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      // Same simulate-mode flow as above; the setUp's `flutter/platform_views`
+      // mock answers the 'create' call the UiKitView makes (both platform
+      // view kinds speak the same method), so the real widget builds.
+      await pumpRecording(tester);
+
+      expect(find.byType(UiKitView), findsOneWidget);
+      // No hybrid-composition Android surface, no honest fallback either.
+      expect(find.byType(AndroidViewSurface), findsNothing);
+      expect(find.text('AR depth view\n(native plugin surface)'), findsNothing);
+
+      // Close before the test ends: the one-second elapsed ticker must be
+      // cancelled with the screen, or the binding's no-pending-timers
+      // invariant fails (same discipline as the simulate HUD test above).
+      await tester.tap(find.byIcon(Icons.close));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(CaptureScreen), findsNothing);
+    });
   });
 
   testWidgets(
@@ -1512,7 +1538,7 @@ void main() {
   });
 
   testWidgets(
-      'live fitting off (or iOS): events carrying live keys are ignored — '
+      'live fitting off: events carrying live keys are ignored — '
       'no fits, no verdict line, no provisional details; the flag never '
       'reaches the wire', (tester) async {
     final startArgs = <Map<Object?, Object?>>[];
@@ -1530,8 +1556,8 @@ void main() {
 
     await pumpLiveCapture(
       tester,
-      // The SAME events arrive — on iOS or with the flag off the native
-      // side never sends them, and the Dart side must not react either.
+      // The SAME events arrive — with the flag off the native side never
+      // sends them, and the Dart side must not react either.
       preset: const CapturePreset(mode: CaptureMode.room),
       runner: countingFit,
     );
@@ -1562,4 +1588,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
   });
+}
+
+/// Runs [body] with the debug target platform pinned to [platform], ALWAYS
+/// restoring the override before the body ends: the test binding checks its
+/// "foundation debug variable changed by the test" invariant when the test
+/// body returns — before `addTearDown` teardowns run — so the reset has to
+/// happen here.
+Future<void> withTargetPlatform(
+  TargetPlatform platform,
+  Future<void> Function() body,
+) async {
+  debugDefaultTargetPlatformOverride = platform;
+  try {
+    await body();
+  } finally {
+    debugDefaultTargetPlatformOverride = null;
+  }
 }

@@ -57,6 +57,41 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private var appliedMaxDepth: Float = 8.0
   private var requestedVoxel: Double?
 
+  // ── live vectorize + whole-camera-view (structura/ar_view) ────────────────
+  /// The `start` argument `liveVectorize` (default FALSE): when true, the
+  /// throttled progress events carry the live*/camera* snapshot keys (Android
+  /// LiveVectorizeCodec.liveExtras parity). A flag-off session sends none of
+  /// those keys, ever.
+  private var liveVectorize = false
+  /// Monotonic live snapshot sequence — the `liveSeq` event key. Reset by
+  /// start (and teardown) so Dart's LiveSeqGate can drop stale events.
+  private var liveSeq = 0
+  /// Raw feature-point accumulator (Android FeaturePointCloud parity, see
+  /// FeaturePoints.swift). Fed from ARFrame.rawFeaturePoints every frame;
+  /// reset with the session.
+  private let featurePoints = FeaturePoints()
+  /// The latest live-overlay snapshot published by Dart through
+  /// `setLiveOverlay`. @Volatile equivalent: a reference replaced WHOLESALE
+  /// on the main thread (method-channel calls and the ARSession's default
+  /// delegate queue both land there). Nil = nothing to draw (also the state
+  /// after every clear: session close, cancel, new start, pause).
+  private var liveOverlay: LiveOverlayObjects?
+  /// The `setLiveSurfacePreview` flag: default TRUE, reset by every start,
+  /// written by the Details-panel switch through the channel. When on, the
+  /// accumulated scan is drawn as world-anchored points in the AR view.
+  private var liveSurfacePreviewEnabled = true
+  /// Weak registry of the live AR views (structura/ar_view). Views die with
+  /// their Flutter widgets — a deallocated view leaves the table by itself.
+  /// Mutated on the main thread only.
+  private let arViews = NSHashTable<ArView>.weakObjects()
+  /// Wire budget of the live snapshot in points (Android
+  /// LiveVectorizeCodec.livePointBudget): thinned by taking every k-th
+  /// point, k = ceil(total / budget).
+  private let livePointBudget = 20_000
+  /// At most this many tracked planes ride one live event (Android
+  /// LiveVectorizeCodec.maxLivePlanes).
+  private let maxLivePlanes = 16
+
   /// Structural plane anchors (ARKit's wall/floor/ceiling primitives) — the
   /// source for the finish/checkpoint `planes` JSON (Android
   /// collectPlanesJson parity). Needs `planeDetection` on the config.
@@ -109,6 +144,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// outdoor 0.5 m (bigger strides).
   private var keyframeSpacingMeters: Float = 0.35
 
+  /// The Flutter platform-view id of the AR camera view — must match the
+  /// Dart side's UiKitView viewType exactly.
+  static let arViewTypeId = "structura/ar_view"
+
   static func register(with registrar: FlutterPluginRegistrar) {
     let instance = StructuraCapturePlugin()
     let method = FlutterMethodChannel(name: "structura/capture",
@@ -117,6 +156,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let events = FlutterEventChannel(name: "structura/capture/events",
                                      binaryMessenger: registrar.messenger())
     events.setStreamHandler(instance)
+    // The whole-camera-view platform view: ONE ARSCNView sharing THIS
+    // instance's ARSession, so a single session drives both the scanning
+    // pipeline and the camera picture (see ArViewFactory.swift).
+    registrar.registerViewFactory(ArViewFactory(plugin: instance),
+                                  withId: arViewTypeId)
     instance.observeLifecycle()
   }
 
@@ -159,6 +203,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       sessionRunning = false
       sessionStats.onPause()
       session?.pause()
+      // A paused session never inherits provisional objects: clear the live
+      // overlay (Android clearLiveOverlay on the pause path).
+      clearLiveOverlay()
       emitStatus("Session paused — geometry kept. Resume to continue.",
                  state: CaptureState.paused)
       result(nil)
@@ -213,6 +260,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       framesSinceCoverage = 0
       lastSpatial = nil
       result(nil)
+    case "setLiveOverlay":
+      setLiveOverlay(call, result)
+    case "setLiveSurfacePreview":
+      setLiveSurfacePreview(call, result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -312,6 +363,20 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     checkpointLive = false
     sessionRunning = true
 
+    // ── live vectorize + whole-camera-view state (fresh scan) ──────────────
+    // The experimental live-fit flag: ON only when the caller asked for it —
+    // a flag-off session never sends any live* key (unchanged behaviour).
+    liveVectorize = args?["liveVectorize"] as? Bool ?? false
+    liveSeq = 0
+    featurePoints.reset()
+    liveSurfacePreviewEnabled = true
+    clearLiveOverlay()
+    // Attach the SAME session to every live AR view — one session drives
+    // both the scanning pipeline and the camera picture — and reset their
+    // previews (a new scan starts from an empty world).
+    forEachArView { $0.attachSession(session) }
+    forEachArView { $0.clearSurfacePoints() }
+
     // Keep the screen on while a capture is live (Android does this via the
     // activity's FLAG_KEEP_SCREEN_ON). Restored on EVERY close path:
     // tearDownSession (finish + cancel).
@@ -365,6 +430,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     frameCount += 1
 
+    // ── live vectorize: raw feature points (Android FeaturePointCloud parity)
+    // Accumulate per-identifier histories from ARKit's rawFeaturePoints —
+    // flag ON only, so a flag-off session does no extra work at all.
+    if liveVectorize, let cloud = frame.rawFeaturePoints {
+      featurePoints.add(identifiers: cloud.identifiers, points: cloud.points)
+    }
+
     // ── session stats (Android SessionStats.onFrame parity) ─────────────────
     // depthSeen here means "this frame carried LiDAR depth" — the iOS stand-in
     // for Android's fresh-depth signal: such a frame (while tracked) is the
@@ -412,6 +484,24 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         event["status"] = status
         event["state"] = state
       }
+    }
+    // ── whole-camera-view preview + live snapshot (structura/ar_view) ──────
+    // The surface preview redraws every 10th frame REGARDLESS of the
+    // liveVectorize flag (when enabled); the live* keys ride this same event
+    // only when start ran with liveVectorize AND tracking is normal — the
+    // existing keys above are never changed by any of this.
+    var liveSnapshot: (floats: [Float], count: Int)?
+    if liveSurfacePreviewEnabled {
+      liveSnapshot = makeLivePointsSnapshot()
+      if let s = liveSnapshot, s.count > 0 {
+        let floats = s.floats
+        forEachArView { $0.applySurfacePoints(floats, count: s.count) }
+      } else {
+        forEachArView { $0.clearSurfacePoints() }
+      }
+    }
+    if liveVectorize && sessionRunning && frame.camera.trackingState == .normal {
+      appendLiveExtras(to: &event, frame: frame, pointsSnapshot: liveSnapshot)
     }
     eventSink?(event)
   }
@@ -573,6 +663,181 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     eventSink?(event)
   }
 
+  // MARK: - Live vectorize + AR view (structura/ar_view)
+
+  /// The ARSession the AR views must render — the plugin's own session while
+  /// a capture is live, nil otherwise (a view created between scans attaches
+  /// at the next start).
+  func currentSession() -> ARSession? { session }
+
+  /// A platform view was created (main thread): remember it weakly.
+  func register(arView view: ArView) { arViews.add(view) }
+
+  /// The latest overlay snapshot — applied immediately by a view created
+  /// mid-session instead of waiting for the next fit.
+  var latestOverlay: LiveOverlayObjects? { liveOverlay }
+
+  /// Run [body] for every live AR view ON THE MAIN THREAD. The ARSession's
+  /// default delegate queue is the main queue, so this runs inline there;
+  /// the hop is a safety net if that ever changes (SceneKit node mutation
+  /// must stay on main). The weak table drops deallocated views by itself.
+  private func forEachArView(_ body: @escaping (ArView) -> Void) {
+    if Thread.isMainThread {
+      for v in arViews { body(v) }
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        for v in self.arViews { body(v) }
+      }
+    }
+  }
+
+  /// `setLiveOverlay` — the Phase 3 channel contract: Dart hands the AR view
+  /// each provisional object's closed outline in the scan world frame, its
+  /// class code and its confidence-derived alpha. Validation is strict and
+  /// typed: any malformed payload answers `invalid-overlay` and leaves the
+  /// currently drawn overlay UNCHANGED. An empty payload (points empty or all
+  /// counts zero) is valid and clears. Publishing is wholesale and immediate:
+  /// the snapshot reference is replaced on the main thread and the views
+  /// rebuild their overlay nodes from it.
+  private func setLiveOverlay(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    let snapshot: LiveOverlayObjects
+    do {
+      snapshot = try LiveOverlayCodec.parse(call.arguments as? [String: Any])
+    } catch let error as LiveOverlayCodec.InvalidOverlay {
+      result(FlutterError(code: LiveOverlayCodec.errorInvalid,
+                          message: error.message, details: nil))
+      return
+    } catch {
+      result(FlutterError(code: LiveOverlayCodec.errorInvalid,
+                          message: "Invalid overlay payload.", details: nil))
+      return
+    }
+    liveOverlay = snapshot
+    forEachArView { $0.applyOverlay(snapshot) }
+    result(nil)
+  }
+
+  /// `setLiveSurfacePreview` — the Details-panel switch for the whole-camera-
+  /// view surface preview: draw the accumulated scan as world-anchored points
+  /// in the AR view. Strict and typed like `setLiveOverlay`: a non-boolean
+  /// 'enabled' answers `invalid-argument` and leaves the flag UNCHANGED.
+  private func setLiveSurfacePreview(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool else {
+      result(FlutterError(code: "invalid-argument",
+                          message: "setLiveSurfacePreview needs a boolean 'enabled'.",
+                          details: nil))
+      return
+    }
+    liveSurfacePreviewEnabled = enabled
+    if !enabled {
+      forEachArView { $0.clearSurfacePoints() }
+    }
+    result(nil)
+  }
+
+  /// Drop the overlay everywhere: snapshot nil, nodes removed (Android
+  /// clearLiveOverlay parity — pause / finish / cancel / new start).
+  private func clearLiveOverlay() {
+    liveOverlay = nil
+    forEachArView { $0.clearOverlay() }
+  }
+
+  /// Walk every accumulated mesh anchor's vertices to WORLD space, decimated
+  /// by taking every k-th point with k = ceil(total / [livePointBudget]) —
+  /// at most 20,000 points (Android LiveVectorizeCodec stride/decimation
+  /// parity). Returns the interleaved xyz floats (world frame) and the kept
+  /// point count. Same vertex-buffer walking as the coverage pass above.
+  private func makeLivePointsSnapshot() -> (floats: [Float], count: Int) {
+    guard !meshAnchors.isEmpty else { return ([], 0) }
+    var total = 0
+    for a in meshAnchors.values { total += a.geometry.vertices.count }
+    guard total > 0 else { return ([], 0) }
+    let stride = max(1, (total + livePointBudget - 1) / livePointBudget)
+    var floats: [Float] = []
+    floats.reserveCapacity((total / stride + 1) * 3)
+    for a in meshAnchors.values {
+      let vBuf = a.geometry.vertices
+      let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+      var i = 0
+      while i < vBuf.count {
+        let v = vPtr.advanced(by: i * vBuf.stride)
+          .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+        let world = a.transform * SIMD4<Float>(v.0, v.1, v.2, 1)
+        floats.append(world.x); floats.append(world.y); floats.append(world.z)
+        i += stride
+      }
+    }
+    return (floats, floats.count / 3)
+  }
+
+  /// The currently tracked planes as the contract's {nx,ny,nz,cx,cy,cz} maps
+  /// (Android LiveVectorizeCodec.planeMaps parity): the plane's +Y axis
+  /// transformed by the anchor transform is the normal (ARKit orients plane
+  /// anchors with local +Y as the plane normal — same layout ARCore uses),
+  /// the anchor transform's translation is the centre. At most
+  /// [maxLivePlanes].
+  private func livePlaneMaps() -> [[String: Double]] {
+    var out: [[String: Double]] = []
+    out.reserveCapacity(min(planeAnchors.count, maxLivePlanes))
+    for p in planeAnchors.values {
+      guard out.count < maxLivePlanes else { break }
+      let t = p.transform
+      let n = t * SIMD4<Float>(0, 1, 0, 0)
+      let c = t.columns.3
+      out.append([
+        "nx": Double(n.x), "ny": Double(n.y), "nz": Double(n.z),
+        "cx": Double(c.x), "cy": Double(c.y), "cz": Double(c.z),
+      ])
+    }
+    return out
+  }
+
+  /// Attach the live-vectorize snapshot keys (Android LiveVectorizeCodec.
+  /// liveExtras parity) to the throttled progress event — called ONLY when
+  /// `start` ran with `liveVectorize: true` and tracking is normal:
+  ///   liveSeq, livePointCount, livePoints (float32 LE xyz bytes),
+  ///   livePlaneCount, livePlanes ({nx,ny,nz,cx,cy,cz} maps),
+  ///   liveFeatureCount, liveFeaturePoints (float32 LE xyz bytes of the
+  ///   robust feature-point means), cameraPosition, cameraForward.
+  private func appendLiveExtras(to event: inout [String: Any], frame: ARFrame,
+                                pointsSnapshot: (floats: [Float], count: Int)?) {
+    let snapshot = pointsSnapshot ?? makeLivePointsSnapshot()
+    let planes = livePlaneMaps()
+    let featureFloats = featurePoints.snapshot()
+    liveSeq += 1
+    event["liveSeq"] = liveSeq
+    event["livePointCount"] = snapshot.count
+    event["livePoints"] = FlutterStandardTypedData(bytes: float32LeData(snapshot.floats))
+    event["livePlaneCount"] = planes.count
+    event["livePlanes"] = planes
+    event["liveFeatureCount"] = featureFloats.count / 3
+    event["liveFeaturePoints"] = FlutterStandardTypedData(bytes: float32LeData(featureFloats))
+    // Camera pose at snapshot time (Android LiveSceneSnapshot parity): the
+    // world position (transform column 3) and the −Z viewing direction of
+    // the camera transform (a unit vector; normalised defensively).
+    let t = frame.camera.transform
+    let p = t.columns.3
+    event["cameraPosition"] = [Double(p.x), Double(p.y), Double(p.z)]
+    let fwd4 = t * SIMD4<Float>(0, 0, -1, 0)
+    let fwdRaw = SIMD3<Float>(fwd4.x, fwd4.y, fwd4.z)
+    let fwd = simd_length(fwdRaw) > 0 ? simd_normalize(fwdRaw) : SIMD3<Float>.zero
+    event["cameraForward"] = [Double(fwd.x), Double(fwd.y), Double(fwd.z)]
+  }
+
+  /// float32 LITTLE-ENDIAN bytes of an XYZ float array — the wire format of
+  /// the `livePoints`/`liveFeaturePoints` keys (Android
+  /// FeaturePointCloud.xyzFloat32Bytes parity). Same encoding style as
+  /// encodeStm1/encodeStc1 below.
+  private func float32LeData(_ floats: [Float]) -> Data {
+    var data = Data(capacity: floats.count * 4)
+    for f in floats {
+      var x = f.bitPattern.littleEndian
+      data.append(Data(bytes: &x, count: 4))
+    }
+    return data
+  }
+
   // MARK: - Finalize → result map
 
   /// Build the finish/checkpoint RESULT — identical keys both ways:
@@ -614,6 +879,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     checkpointLive = false
     sessionRunning = false
     lastState = nil
+    // Live state dies with the session: no snapshot, no features, no
+    // overlay — and every AR view detaches (a fresh never-run session
+    // replaces ours so no stale camera frame lingers after finish/cancel).
+    liveVectorize = false
+    liveSeq = 0
+    featurePoints.reset()
+    clearLiveOverlay()
+    forEachArView { v in
+      v.clearSurfacePoints()
+      v.detachSession()
+    }
     UIApplication.shared.isIdleTimerDisabled = false
   }
 
