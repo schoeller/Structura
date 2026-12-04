@@ -228,3 +228,16 @@ native folder picker writes the bytes (`structura/review_bundle` channel;
 platforms without an implementation throw `UnsupportedError`). SHA-256 is a
 small pure implementation (`reviewBundleSha256Hex`); `package:crypto` is
 dev-only and cross-checks it in `test/review_bundle_test.dart`.
+
+## 10. iPhone build and installation (unsigned)
+
+The iPhone app is built on a GitHub-hosted Mac by `.github/workflows/ios-build.yml`
+(branch `feat/ios-ci`, also runnable by hand). The result is the unsigned file
+`Structura-ios-unsigned.ipa`, which must be signed with a free Apple account on
+the user's computer before the iPhone accepts it (Sideloadly or AltStore; the
+signature expires after 7 days and is then renewed the same way).
+
+The iOS code compiled for the first time on 2026-12-04 (three compile errors
+were fixed in the plane detection of `StructuraCapturePlugin.swift`). It has
+NOT been run on an iPhone. Live fitting and the overlays during scanning are
+Android-only.
