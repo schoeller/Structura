@@ -148,7 +148,7 @@ final class ArView: NSObject, FlutterPlatformView {
       indices.append(Int32(i))
     }
     let source = SCNGeometrySource(vertices: vertices)
-    let element = SCNGeometryElement(indices: indices, primitiveType: .points)
+    let element = SCNGeometryElement(indices: indices, primitiveType: .point)
     let scale = UIScreen.main.scale
     element.pointSize = 3 * scale
     element.minimumPointScreenSpaceRadius = 1
@@ -314,7 +314,7 @@ enum LiveOverlayCodec {
       switch td.type {
       case .float32:
         return decodeFloats(td.data)
-      case .uint8: // Dart Uint8List carrying raw float32 bytes
+      case .uInt8: // Dart Uint8List carrying raw float32 bytes
         guard td.data.count % 4 == 0 else { return nil }
         return decodeFloats(td.data)
       default:
