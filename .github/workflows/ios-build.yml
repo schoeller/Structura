@@ -1,0 +1,54 @@
+name: iOS unsigned app
+
+# Builds the iPhone app on a GitHub-hosted Mac. The result is NOT signed with
+# an Apple developer certificate: it is an .ipa to be installed with a free
+# Apple account (Sideloadly / AltStore), which re-signs it on the user's side.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/ios-ci]
+  pull_request:
+    paths: ['ios/**', 'lib/**', 'pubspec.yaml', '.github/workflows/ios-build.yml']
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned iOS app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.4'
+          channel: stable
+          cache: true
+
+      - name: Flutter dependencies
+        run: flutter pub get
+
+      - name: CocoaPods
+        working-directory: ios
+        run: |
+          pod install --repo-update
+
+      - name: Build (unsigned)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package .ipa
+        run: |
+          rm -rf Payload Structura-ios-unsigned.ipa
+          cp -R build/ios/iphoneos/Runner.app Payload
+          zip -qr Structura-ios-unsigned.ipa Payload
+          ls -la Structura-ios-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Structura-ios-unsigned
+          path: Structura-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
