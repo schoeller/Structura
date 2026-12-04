@@ -42,7 +42,7 @@ jobs:
       - name: Package .ipa
         run: |
           rm -rf Payload Structura-ios-unsigned.ipa
-          cp -R build/ios/iphoneos/Runner.app Payload
+          mkdir -p Payload && cp -R build/ios/iphoneos/Runner.app Payload/
           zip -qr Structura-ios-unsigned.ipa Payload
           ls -la Structura-ios-unsigned.ipa
 
