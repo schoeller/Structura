@@ -645,30 +645,35 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       case .vertical: type = "VERTICAL"
       default: type = ny >= 0 ? "HORIZONTAL_UPWARD" : "HORIZONTAL_DOWNWARD"
       }
+      // Extent: width runs along the plane's local X, height along Z.
+      // `planeExtent` exists from iOS 16; earlier systems expose `extent`
+      // (deprecated but equivalent: x = width, z = height).
+      var extentX: Float, extentZ: Float
+      if #available(iOS 16.0, *) {
+        extentX = p.planeExtent.width
+        extentZ = p.planeExtent.height
+      } else {
+        extentX = p.extent.x
+        extentZ = p.extent.z
+      }
       var o: [String: Any] = [
         "type": type,
         "cx": Double(c.x), "cy": Double(c.y), "cz": Double(c.z),
         "nx": Double(n.x), "ny": Double(ny), "nz": Double(n.z),
-        // planeExtent.width runs along the plane's local X, .height along Z.
-        "extentX": Double(p.planeExtent.width),
-        "extentZ": Double(p.planeExtent.height),
+        "extentX": Double(extentX),
+        "extentZ": Double(extentZ),
       ]
       // Real outline geometry: the boundary polygon, transformed to world.
-      let geo = p.geometry
-      let boundary = geo.boundaryVertexCount
-      o["polygonVertices"] = boundary
-      if boundary >= 3 {
-        let vBuf = geo.vertices
-        let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+      // `boundaryVertices` is a plain array of SIMD3 points in the plane's
+      // local frame.
+      let boundary = p.geometry.boundaryVertices
+      o["polygonVertices"] = boundary.count
+      if boundary.count >= 3 {
         var poly: [Double] = []
-        poly.reserveCapacity(boundary * 3)
-        var i = 0
-        while i < boundary {
-          let v = vPtr.advanced(by: i * vBuf.stride)
-            .assumingMemoryBound(to: (Float, Float, Float).self).pointee
-          let world = t * SIMD4<Float>(v.0, v.1, v.2, 1)
+        poly.reserveCapacity(boundary.count * 3)
+        for v in boundary {
+          let world = t * SIMD4<Float>(v.x, v.y, v.z, 1)
           poly.append(Double(world.x)); poly.append(Double(world.y)); poly.append(Double(world.z))
-          i += 1
         }
         o["polygon"] = poly
       }
