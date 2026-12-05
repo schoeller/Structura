@@ -797,15 +797,17 @@ void main() {
         await tester.runAsync(() async {
           await tester.tap(find.text('Tag as road').first);
           var waited = 0;
+          // Generous bound: a slow CI runner can need several seconds for
+          // the sidecar save; this test failed once with a 1 s limit.
           while (find.text('Remove road tag').evaluate().isEmpty &&
-              waited < 100) {
+              waited < 600) {
             await tester.pump(const Duration(milliseconds: 25));
             await Future<void>.delayed(const Duration(milliseconds: 10));
             waited++;
           }
           // The save runs after the setState — poll the store until the tag
           // has actually reached the sidecar.
-          for (var i = 0; i < 100; i++) {
+          for (var i = 0; i < 400; i++) {
             final reloaded = await ScanStore.load(scan.id);
             if (reloaded.primitives!.any((o) => o.cls == VectorClass.road)) {
               return;
