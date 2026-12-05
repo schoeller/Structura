@@ -37,7 +37,7 @@ final class ArViewFactory: NSObject, FlutterPlatformViewFactory {
   }
 
   func create(withFrame frame: CGRect, viewIdentifier viewId: Int64,
-              arguments args: Any?) -> NSObject & FlutterPlatformView {
+              arguments args: Any?) -> FlutterPlatformView {
     return ArView(frame: frame, viewId: viewId, plugin: plugin)
   }
 
