@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Release: **v0.13.0** (scan quality batch measured on three real recordings).
+Date: 2026-12-02 · Release: **v0.14.0** (iPhone camera view, live fitting and overlays; not run on an iPhone).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -117,6 +117,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 | v0.11.0 | Vectorize Phase 3 (Android): provisional planes drawn as translucent shapes in the camera view; drift handling (dim and refit on tracking loss and on loop closure; correction at finish). Fixes from a full code review: recordings no longer lost at scan start, LAS point layout, damaged scans open without crashing, scan overwrite after a failed checkpoint, camera left on after Done, and others listed in 'Known issues from the code review'. Not yet device-validated |
 | v0.12.0 | Corridor fixes, measured on a real 20 m corridor recording: Room confidence cutoff 64 (was 128); plane fitter searches unassigned points, merges coplanar neighbours, hides noise objects, two-voxel band; live fit works from the first second when no planes are detected; soft confidence weighting available for replay, not a default. Real corridor points added as a test fixture. Decisions in DECISIONS.md (D6-D9) |
 | v0.13.0 | Scan quality batch, measured on three real recordings: recording syncs every 5 s instead of every frame; tracked feature points; ceiling class and height-band classing; merging of thick surfaces with a thickness cap; aim-to-fit preview; stabilising phase before capture; 3D view drawn on the graphics processor (full surfaces up to 400k triangles); scanned surface drawn across the camera view with a remembered switch. Not yet validated on a phone |
+| v0.14.0 | iPhone: camera view in the scan screen (was a placeholder), live fitting, plane overlays, scanned-surface preview, live-fitting switch; first iOS CI build and installation instructions (section 10). Compiled, not run on an iPhone. Android unchanged |
 
 ## 6. Open work (priority order)
 
@@ -231,13 +232,41 @@ dev-only and cross-checks it in `test/review_bundle_test.dart`.
 
 ## 10. iPhone build and installation (unsigned)
 
+### Building
 The iPhone app is built on a GitHub-hosted Mac by `.github/workflows/ios-build.yml`
-(branch `feat/ios-ci`, also runnable by hand). The result is the unsigned file
-`Structura-ios-unsigned.ipa`, which must be signed with a free Apple account on
-the user's computer before the iPhone accepts it (Sideloadly or AltStore; the
-signature expires after 7 days and is then renewed the same way).
+(on pushes to `main`, on every `v*` tag, and by hand). The result is the
+**unsigned** file `Structura-ios-unsigned.ipa`, offered as a workflow artifact
+for 14 days. It is not attached to the GitHub release page: download it from the
+"iOS unsigned app" workflow run for the tag.
 
-The iOS code compiled for the first time on 2026-12-04 (three compile errors
-were fixed in the plane detection of `StructuraCapturePlugin.swift`). It has
-NOT been run on an iPhone. Live fitting and the overlays during scanning are
-Android-only.
+GitHub sometimes has no free Mac available; such a run ends with "The job was
+not acquired by Runner" without building. Start it again with "Re-run jobs".
+
+### Installing on the iPhone (no paid developer account)
+The iPhone only runs apps signed with an Apple account. The free Apple ID is
+enough; the signature then lasts 7 days and is renewed the same way.
+
+With Sideloadly (Windows or macOS):
+1. Install Sideloadly from https://sideloadly.io and start it.
+2. Connect the iPhone by USB cable and trust the computer on the phone.
+3. Drag `Structura-ios-unsigned.ipa` into Sideloadly.
+4. Enter an Apple ID and its password (an app-specific password is needed when
+   two-factor authentication is on).
+5. Click Start. Sideloadly signs the app with the account and installs it.
+6. On the iPhone open Settings → General → VPN & Device Management and trust
+   the developer entry for the Apple ID. Then start Structura.
+
+With AltStore: install AltServer on the computer, install AltStore on the
+phone, then open the `.ipa` with AltStore. AltStore renews the signature in the
+background while the phone is on the same Wi-Fi as the computer.
+
+Limits of the free account: up to three apps signed at once, and a weekly limit
+on new signatures. After 7 days the app stops starting until it is signed again.
+A jailbreak is not needed.
+
+### Status of the iPhone app
+The iOS code compiled for the first time on 2026-12-04. It has **not been run on
+an iPhone**. Version 0.14.0 adds the camera view in the scan screen, live
+fitting, the plane overlays and the scanned-surface preview for the iPhone.
+Still open: memory grows with the length of a scan, and a checkpoint processes
+the whole scan on the main thread.

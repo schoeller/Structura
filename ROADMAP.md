@@ -26,6 +26,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ **v0.13.0** — scan quality batch: faster recording, tracked feature
   points, ceiling class, thick-surface merging, aim-to-fit preview,
   stabilising phase, graphics-processor rendering.
+- ✅ **v0.14.0** — iPhone app builds on GitHub CI; camera view, live fitting,
+  overlays and surface preview on iPhone (compiled, not run on a device).
 - ✅ **v0.8.0** — scan precision fixes, per-preset processing, 'Straighten walls'
   (with undo), opt-in 'Flatter walls' switch, report Accuracy section.
   Open: seam correction from loop drift, larger voxel grid, range-limit

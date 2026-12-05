@@ -11,7 +11,12 @@ data, and export to every tool you use.** One app, both platforms — iPhone
 
 ---
 
-## Why
+
+### iPhone (unsigned build)
+The iPhone app is built as an unsigned file by GitHub CI. It is installed with a
+free Apple account through Sideloadly or AltStore; see
+`docs/HANDOVER.md`, section 10, for the steps. The signature lasts 7 days.
+Why
 
 Good 3D capture is gate-kept behind expensive scanners and pro software. Modern
 phones already carry a depth sensor and enough compute to do it. Structura turns

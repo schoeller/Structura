@@ -6,7 +6,8 @@ name: iOS unsigned app
 on:
   workflow_dispatch:
   push:
-    branches: [feat/ios-ci, feat/ios-live]
+    branches: [feat/ios-ci, feat/ios-live, main]
+    tags: ["v*"]
   pull_request:
     paths: ['ios/**', 'lib/**', 'pubspec.yaml', '.github/workflows/ios-build.yml']
 
