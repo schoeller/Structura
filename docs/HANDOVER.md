@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-02 · Release: **v0.14.0** (iPhone camera view, live fitting and overlays; not run on an iPhone).
+Date: 2026-12-05 · Release: **v0.14.0** (iPhone camera view, live fitting and overlays; not run on an iPhone).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -55,6 +55,8 @@ tool/calibration/                Dart calibration harness (TUM/ETH3D PNG16 +
                                  PLY-GT loaders, fusion replica, NN metrics,
                                  --selftest)
 .github/workflows/android-apk.yml  CI: analyze/test/build/sign/release on tags
+.github/workflows/ios-build.yml    CI: unsigned iPhone .ipa on main, feature branches and tags
+DECISIONS.md                      every decision and threshold with the evidence behind it
 docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ```
 
@@ -80,11 +82,11 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
 ## 4. Verification commands
 
 ```bash
-flutter analyze   # 0 errors; issue count at baseline parity (65)
-flutter test      # about 573 test cases (invariants, store, capture UX, native→Dart fixtures, recording UX)
+flutter analyze   # 0 errors; issue count at baseline parity (58)
+flutter test --concurrency=2   # 671 test cases (invariants, store, capture UX, vectorize, native→Dart fixtures, recordings); lower concurrency avoids memory kills
 # Gradle needs the toolchain env vars from §3:
 export JAVA_HOME=$PWD/.toolchains/jdk17 ANDROID_HOME=$PWD/.toolchains/android-sdk
-(cd android && ./gradlew :app:testDebugUnitTest)  # about 187 tests: geometry/DDA/projective,
+(cd android && ./gradlew :app:testDebugUnitTest)  # 224 tests: geometry/DDA/projective,
 #   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
@@ -121,7 +123,37 @@ and the JVM suite run before the APK build on every push/PR/tag).
 
 ## 6. Open work (priority order)
 
-1. **Real-session R0 smoke gate (top)** — recording/replay primitives are
+### State on 2026-12-05 (start here)
+- `main` = tag `v0.14.0`; clean tree; all listed checks pass (58 analyzer issues,
+  671 Flutter tests, 224 JVM tests, both CI builds green for the tag).
+- **Nothing since v0.11.0 has been run on a phone.** v0.12–v0.14 were tuned on
+  three real recordings from a Pixel 7a (corridor, room, room scanned at the
+  ceiling) stored under `C:\work\structura\` on the owner's PC; slices of them
+  are committed as fixtures (`test/fixtures/*.f32`).
+- **Main technical finding:** the conversion of depth into points matches
+  Google's raw-depth sample; the distorted rooms come from the data. On plain
+  white surfaces the Pixel 7a's depth-from-motion is wrong by up to ~0.9 m with
+  high confidence (ceiling height varied 0.74–1.66 m in one scan; confidence
+  cutoff 200 did not help). ARCore's own plane detection was inconsistent too
+  (three ceiling planes 1 m apart). Conclusion: for blank surfaces a real depth
+  sensor is required. Options reviewed in the conversation: a used Galaxy
+  S20+/S20 Ultra (ARCore-supported ToF, no app work), an Orbbec Gemini 335/335L
+  USB depth camera (official Android SDK; needs an external-camera input in
+  the app), a phone-attached LiDAR such as the Unitree L2 (needs its own
+  positioning), or an iPhone Pro. None tested.
+- **iPhone:** the app builds unsigned on GitHub CI and installs with a free
+  Apple account (section 10) but has never been run. Open: memory grows with
+  scan length; a checkpoint runs on the main thread and can freeze the screen.
+- **Proposed, not built:** user-initiated "Check for updates" (Android could
+  download and install a release; iPhone can only notify). It would add
+  network use, which the privacy policy currently excludes.
+- Known flaky test: `vectorize_phase1_test.dart` road-tag persistence test
+  timed out once on a slow CI runner; its time limit was raised, unverified.
+
+1. **Real-session R0 smoke gate (top)** — install v0.14.0 on the Pixel 7a
+   and run the checklists of items 1–2: none of v0.12–v0.14 has been run on a
+   phone. Corridor with recording + live fitting on, room with the ceiling,
+   then send the review bundles. Recording/replay primitives are
    implemented and usable from Diagnostics (list, replay, baseline-vs-variant,
    share, delete). Record a short Pixel 7a session with confidence/YUV enabled:
    require nonzero recorded frames, zero append/close failures, empty buffer
