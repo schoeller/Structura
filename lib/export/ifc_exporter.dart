@@ -11,8 +11,9 @@ import '../vectorize/plane_objects.dart';
 ///
 /// Structure: IfcProject (metre + radian SI units in an IfcUnitAssignment)
 /// → IfcSite (RefLatitude / RefLongitude as IfcCompoundPlaneAngleMeasure and
-/// RefElevation — only when the scan is geotagged, otherwise the site is
-/// skipped and the building hangs straight off the project) → IfcBuilding →
+/// RefElevation — only when the scan is geotagged and the caller passed
+/// `includeLocation: true`; otherwise the site is skipped and the building
+/// hangs straight off the project) → IfcBuilding →
 /// IfcBuildingStorey (level 0) → one IfcBuildingElementProxy per
 /// [ScanPlaneInfo] (simple `Tag`/`Name`/`ObjectType` identification, no
 /// classification relationships) held together by IfcRelAggregates and one
@@ -60,13 +61,21 @@ import '../vectorize/plane_objects.dart';
 /// Everything is deterministic: entity ids `#1..N` in creation order, IFC
 /// GUIDs derived from a stable FNV-1a hash of [Scan.id] (never [Random]),
 /// timestamps from [Scan.createdAt].
-Uint8List encodeIfcPlanes(Scan scan) {
+///
+/// [includeLocation] gates the geotag, exactly like the PDF report and the
+/// review bundle (default FALSE): when it is off — or the scan carries no
+/// geotag — no IfcSite is written and the building hangs straight off the
+/// project, so the file's spatial structure holds no position on Earth.
+Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
   final w = _StepWriter();
 
   // Context: one model 3D representation context, metre/radian SI units.
   final origin = w.add('IFCCARTESIANPOINT', '(${_r(0)},${_r(0)},${_r(0)})');
   final identity = w.add('IFCAXIS2PLACEMENT3D', '$origin,\$,\$');
-  final north = w.add('IFCDIRECTION', '(${_r(0)},${_r(1)},${_r(0)})');
+  // TrueNorth is a 2D direction in the context's x-y plane (the IFC
+  // where-rule requires exactly 2 ratios); (0,1) = +Y is north, the
+  // default when the element is omitted.
+  final north = w.add('IFCDIRECTION', '(${_r(0)},${_r(1)})');
   final metre = w.add('IFCSIUNIT', '*,.LENGTHUNIT.,\$,.METRE.');
   final radian = w.add('IFCSIUNIT', '*,.PLANEANGLEUNIT.,\$,.RADIAN.');
   final units = w.add('IFCUNITASSIGNMENT', '($metre,$radian)');
@@ -80,10 +89,11 @@ Uint8List encodeIfcPlanes(Scan scan) {
         '$units',
   );
 
-  // Spatial hierarchy: site only when geotagged, building, then level 0.
+  // Spatial hierarchy: site only when the scan is geotagged AND the caller
+  // opted in to exporting its location, then building, then level 0.
   final String building;
   final String buildingPlacement;
-  if (scan.geo != null) {
+  if (scan.geo != null && includeLocation) {
     final geo = scan.geo!;
     final sitePlacement = w.add('IFCLOCALPLACEMENT', '\$,$identity');
     final site = w.add(

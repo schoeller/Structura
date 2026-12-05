@@ -24,6 +24,9 @@ ios/Runner.xcworkspace/xcuserdata/
 **/*.xcuserstate
 ios/Runner/GeneratedPluginRegistrant.*
 
+# Local toolchains (Flutter, Android SDK, JDK) — see docs/HANDOVER.md §3
+.toolchains/
+
 # Android
 android/.gradle/
 android/.kotlin/

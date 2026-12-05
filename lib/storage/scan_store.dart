@@ -168,8 +168,10 @@ class ScanStore {
       if (scan.processMetricsJson != null)
         'processMetrics': json.decode(scan.processMetricsJson!),
     };
-    await File(p.join(dir.path, 'scan.json'))
-        .writeAsString(json.encode(meta), flush: true);
+    await writeAtomically(
+      File(p.join(dir.path, 'scan.json')),
+      json.encode(meta),
+    );
 
     // GeoJSON sidecar for geotagged scans (lon, lat, alt — RFC 7946 order)
     if (scan.geo != null) {
@@ -647,21 +649,47 @@ class ScanStore {
     }
   }
 
+  /// Renames a saved scan: the name in `scan.json` and the GeoJSON sidecar's
+  /// title. Never throws — the same contract as [load]: an unreadable
+  /// `scan.json` (corrupt or not a JSON object) is skipped with a debug-mode
+  /// log instead of surfacing a decode error, and a corrupt sidecar is left
+  /// as it is while the metadata still takes the new name. A missing
+  /// `scan.json` (unsaved / simulated scan) is a no-op.
   static Future<void> rename(String id, String name) async {
     final base = await root();
     final metaFile = File(p.join(_scanDir(base, id).path, 'scan.json'));
     if (!await metaFile.exists()) return; // unsaved (simulated) scan — no-op
-    final j =
-        json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    Map<String, dynamic> j;
+    try {
+      final decoded = json.decode(await metaFile.readAsString());
+      if (decoded is! Map) {
+        throw const FormatException('scan.json is not a JSON object');
+      }
+      j = Map<String, dynamic>.from(decoded);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'StructuraStore: unreadable scan.json for $id not renamed: $e',
+        );
+      }
+      return;
+    }
     j['name'] = name;
-    await metaFile.writeAsString(json.encode(j), flush: true);
+    await writeAtomically(metaFile, json.encode(j));
     // Keep the GeoJSON sidecar's title in step too, when present.
     final geoFile = File(p.join(_scanDir(base, id).path, 'scan.geojson'));
     if (await geoFile.exists()) {
-      final g =
-          json.decode(await geoFile.readAsString()) as Map<String, dynamic>;
-      (g['properties'] as Map<String, dynamic>)['name'] = name;
-      await geoFile.writeAsString(json.encode(g), flush: true);
+      try {
+        final g =
+            json.decode(await geoFile.readAsString()) as Map<String, dynamic>;
+        (g['properties'] as Map<String, dynamic>)['name'] = name;
+        await writeAtomically(geoFile, json.encode(g));
+      } catch (e) {
+        // A corrupt sidecar must not undo the (already written) rename.
+        if (kDebugMode) {
+          debugPrint('StructuraStore: scan.geojson for $id not renamed: $e');
+        }
+      }
     }
   }
 
@@ -723,7 +751,61 @@ class ScanStore {
     await f.writeAsString(json.encode(j), flush: true);
   }
 
+  /// Whether scanned points are hidden behind nearer objects in the camera
+  /// view (faded where the phone's live depth shows a nearer surface).
+  /// Default FALSE — experimental, Android only, never validated on a phone,
+  /// so a missing/corrupt settings file must never turn it on.
+  static Future<bool> pointOcclusionEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return false;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['pointOcclusion'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setPointOcclusionEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['pointOcclusion'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
   // ── helpers ──────────────────────────────────────────────────────────────
+
+  /// The temp-file suffix [writeAtomically] writes beside its target.
+  static const String _tmpSuffix = '.tmp';
+
+  /// Crash-safe text write: [contents] goes to `<target>.tmp` in the SAME
+  /// directory (so the rename never crosses a file system) and is then
+  /// renamed over [target]. A crash mid-write therefore leaves the previous
+  /// file intact and at worst a stale `.tmp` beside it — never a half-written
+  /// `scan.json`, which [list] would silently skip. If the temporary file or
+  /// the rename fails (a file system that refuses it), the method falls back
+  /// to the plain direct write, so a successful write stays successful.
+  /// Temp files are best-effort cleaned up; I/O errors of the fallback write
+  /// itself propagate as before.
+  static Future<void> writeAtomically(File target, String contents) async {
+    final tmp = File('${target.path}$_tmpSuffix');
+    try {
+      await tmp.writeAsString(contents, flush: true);
+      await tmp.rename(target.path);
+    } catch (_) {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {
+        // A leftover .tmp is harmless (nothing reads it).
+      }
+      await target.writeAsString(contents, flush: true);
+    }
+  }
 
   /// The persisted capture preset: the explicit `preset` key when it names a
   /// known value; otherwise derived from the stored diagnostics'

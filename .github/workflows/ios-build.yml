@@ -3,6 +3,9 @@ name: iOS unsigned app
 # Builds the iPhone app on a GitHub-hosted Mac. The result is NOT signed with
 # an Apple developer certificate: it is an .ipa to be installed with a free
 # Apple account (Sideloadly / AltStore), which re-signs it on the user's side.
+# It runs on pushes to `feat/ios-ci`, `feat/ios-live` and `main`, on `v*` tags,
+# on pull requests that touch ios/, lib/, pubspec.yaml or this file, and by
+# hand. Mac minutes cost money, so the dependency steps retry on their own.
 on:
   workflow_dispatch:
   push:
@@ -21,21 +24,37 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # Third-party actions are pinned to the commit the listed tag points to
+      # (resolved with the GitHub API on 2026-12-05). Bump the hash and the
+      # comment together.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.35.4'
           channel: stable
           cache: true
 
-      - name: Flutter dependencies
-        run: flutter pub get
+      - name: Flutter dependencies (with retries)
+        # Same treatment as the Android workflow's NDK install: a transient
+        # network failure on the hosted Mac must not waste a paid run.
+        run: |
+          for i in 1 2 3; do
+            flutter pub get && exit 0
+            echo "attempt $i failed — retrying in 10s"
+            sleep 10
+          done
+          exit 1
 
-      - name: CocoaPods
+      - name: CocoaPods (with retries)
         working-directory: ios
         run: |
-          pod install --repo-update
+          for i in 1 2 3; do
+            pod install --repo-update && exit 0
+            echo "attempt $i failed — retrying in 10s"
+            sleep 10
+          done
+          exit 1
 
       - name: Build (unsigned)
         run: flutter build ios --release --no-codesign
@@ -55,7 +74,7 @@ jobs:
           zip -qr Structura-ios-unsigned.ipa Payload
           ls -la Structura-ios-unsigned.ipa
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Structura-ios-unsigned
           path: Structura-ios-unsigned.ipa

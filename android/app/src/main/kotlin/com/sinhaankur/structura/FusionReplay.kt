@@ -239,11 +239,15 @@ object FusionReplay {
         var integrated = 0
         var failed = 0
         var integrationMs = 0f
-        // Pose/depth pair gate state (mirrors the renderer's live gate):
-        // the fresh-depth interval EMA (α = 0.2, ms) is measured from the
-        // packets' own depth timestamps; 0 = not yet sampled = gate open.
+        // Pose/depth pair gate state (mirrors the renderer's live gate).
+        // The fresh-depth interval EMA (α = 0.2) is kept EXACTLY as live
+        // keeps it: in the grid's [FusionCounters.depthIntervalMsAvg], as an
+        // integer-truncated ×100 value updated through [FusionCounters.emaMs]
+        // from the packets' own depth timestamps. An unquantized double here
+        // gated boundary frames differently from live; 0 = not yet sampled =
+        // gate open.
+        val intervalEma = grid.counters.depthIntervalMsAvg
         var lastDepthTs = 0L
-        var intervalEmaMs = 0.0
         // LIVE VECTORIZE (Phase 3 GOAL B): the replay emits the SAME live
         // snapshot sequence live capture would have produced at the recording
         // cadence — the counter/sequence live state mirrors [ScanFusion]'s
@@ -256,21 +260,21 @@ object FusionReplay {
             // Fresh-depth interval EMA FIRST — the live renderer updates the
             // same EMA (counters.emaMs on depthIntervalMsAvg) before it
             // evaluates the gate on the current frame, so replay measures
-            // the interval the gate is allowed to assume identically.
+            // the interval the gate is allowed to assume identically: same
+            // float interval, same ×100 truncating EMA, same ÷100 read-back.
             if (lastDepthTs != 0L && p.depthTimestampNanos > lastDepthTs) {
-                val intervalMs = (p.depthTimestampNanos - lastDepthTs) / 1e6
-                intervalEmaMs = if (intervalEmaMs == 0.0) intervalMs
-                else intervalEmaMs * 0.8 + intervalMs * 0.2
+                val intervalMs = (p.depthTimestampNanos - lastDepthTs) / 1e6f
+                grid.counters.emaMs(intervalEma, intervalMs)
             }
             if (p.depthTimestampNanos != 0L) lastDepthTs = p.depthTimestampNanos
             // The gate needs BOTH timestamps: a packet with frameTimestampNanos
             // == 0 carries no camera-frame timestamp (synthetic/legacy
             // recordings) and is never gated on it.
             if (applied.rejectStalePoseDepthPairs &&
-                intervalEmaMs > 0.0 && p.frameTimestampNanos != 0L
+                intervalEma.get() > 0L && p.frameTimestampNanos != 0L
             ) {
                 val gapMs = Math.abs(p.frameTimestampNanos - p.depthTimestampNanos) / 1e6
-                if (gapMs > 2.0 * intervalEmaMs) {
+                if (gapMs > 2.0 * (intervalEma.get() / 100.0)) {
                     grid.counters.stalePairSkipped.incrementAndGet()
                     onPacketConsumed(p)
                     continue

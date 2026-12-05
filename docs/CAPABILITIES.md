@@ -40,7 +40,7 @@
 ## D. Interact (view + use it)
 | Capability | Structura | Notes |
 |---|---|---|
-| 3D viewport (orbit/solid/wire/points) | ✅ | software renderer; web reference viewer built |
+| 3D viewport (orbit/solid/wire/points) | ✅ | projection and depth sort on the CPU, triangles drawn by the graphics processor (up to 400k); web reference viewer built |
 | Measure (tap-two-points, area, bbox) | ⬜ | real metric measures in-viewport |
 | Edit (crop, delete region, re-orient) | ⬜ | clean up a scan by hand |
 | **AR mode — view the house in your room** | ⬜ | **you asked for this.** Place the scan at real scale via ARKit + AR Quick Look (USDZ), or a live `ARView`: walk around your captured condo as a hologram, or drop a scanned object onto your real desk |

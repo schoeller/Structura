@@ -83,8 +83,9 @@ import '../model/scan.dart';
 /// Points are stored in the scan's own ARCore world frame (gravity-aligned,
 /// Y-up, metres), which is simply the E57 file-level coordinate system: per
 /// §8.4.3.1(2) the `pose` element is then omitted and the identity transform
-/// is implied. When the scan is geotagged, the WGS84 origin and yaw are
-/// recorded in the standard `coordinateMetadata` String (Table 12) — E57 v1.0
+/// is implied. When the scan is geotagged AND the caller opted in
+/// (`includeLocation`), the WGS84 origin and yaw are recorded in the
+/// standard `coordinateMetadata` String (Table 12) — E57 v1.0
 /// has no machine-readable CRS registry, so EPSG:4979 context is conveyed
 /// descriptively rather than as a typed CRS element. Nothing is invented.
 ///
@@ -118,7 +119,16 @@ const int _gpsEpochSeconds = 315964800; // 1980-01-06T00:00:00Z (E57 DateTime)
 /// [maxPointsPerVector3D] bounds the chunk size (defaults to
 /// [maxPointsPerE57Vector3D]); it exists so tests can exercise multi-chunk
 /// files without building million-point clouds.
-Uint8List encodeE57PointCloud(Scan scan, {int maxPointsPerVector3D = maxPointsPerE57Vector3D}) {
+///
+/// [includeLocation] gates the geotag, exactly like the PDF report and the
+/// review bundle (default FALSE): `coordinateMetadata` is written only when
+/// it is true AND the scan carries a geotag — the opt-out file is
+/// byte-identical to the export of an un-geotagged scan.
+Uint8List encodeE57PointCloud(
+  Scan scan, {
+  int maxPointsPerVector3D = maxPointsPerE57Vector3D,
+  bool includeLocation = false,
+}) {
   if (maxPointsPerVector3D < 1) {
     throw RangeError.range(maxPointsPerVector3D, 1, null, 'maxPointsPerVector3D');
   }
@@ -199,6 +209,7 @@ Uint8List encodeE57PointCloud(Scan scan, {int maxPointsPerVector3D = maxPointsPe
     boundsPerChunk,
     hasColors,
     (int logicalStart) => logicalToPhysical(logicalStart),
+    includeLocation: includeLocation,
   );
   var xmlBytes = utf8.encode(xmlText);
   // libE57Format pads the XML section with spaces to a multiple of 4 bytes.
@@ -380,8 +391,9 @@ String _buildXml(
   List<_SectionPlan> sections,
   List<_Bounds> bounds,
   bool hasColors,
-  int Function(int logicalStart) physicalOffsetOf,
-) {
+  int Function(int logicalStart) physicalOffsetOf, {
+  required bool includeLocation,
+}) {
   final sb = StringBuffer();
   sb.write('<?xml version="1.0" encoding="UTF-8"?>\n');
   sb.write('<e57Root type="Structure"\n');
@@ -407,7 +419,9 @@ String _buildXml(
   sb.write(
       '    <isAtomicClockReferenced type="Integer">0</isAtomicClockReferenced>\n',);
   sb.write('  </creationDateTime>\n');
-  if (scan.geo != null) {
+  // The GPS origin leaves the device only when the caller opted in (the
+  // same per-export choice the PDF report and review bundle offer).
+  if (scan.geo != null && includeLocation) {
     final geo = scan.geo!;
     sb.write(
       '  <coordinateMetadata type="String">'

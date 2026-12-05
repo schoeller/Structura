@@ -147,6 +147,58 @@ List<ScanPlaneInfo> _roomDetectedPlanes() => [
       _plane('HORIZONTAL_UPWARD', [0, 0, 0], [0, 1, 0]),
     ];
 
+  /// Scene (a) closed with a ceiling: the two walls now span the full room
+  /// height, under a 4 × 3 m ceiling at y = 2.5 (normal −y).
+  MeshData _closedRoomScene() {
+    final b = _MeshBuilder();
+    b.grid(
+      origin: [-2, 0, -1.5],
+      uAxis: [0, 0, 0.01],
+      vAxis: [0.01, 0, 0],
+      stepsU: 300,
+      stepsV: 400,
+    ); // floor, normal +y
+    b.grid(
+      origin: [-2, 2.5, -1.5],
+      uAxis: [0.01, 0, 0],
+      vAxis: [0, 0, 0.01],
+      stepsU: 400,
+      stepsV: 300,
+    ); // ceiling, normal −y
+    b.grid(
+      origin: [-2, 0, -1],
+      uAxis: [0, 0.01, 0],
+      vAxis: [0, 0, 0.01],
+      stepsU: 250,
+      stepsV: 200,
+    ); // wall x = −2, normal +x
+    b.grid(
+      origin: [2, 0, -1],
+      uAxis: [0, 0, 0.01],
+      vAxis: [0, 0.01, 0],
+      stepsU: 200,
+      stepsV: 250,
+    ); // wall x = +2, normal −x
+    return b.build();
+  }
+
+  List<ScanPlaneInfo> _closedRoomDetectedPlanes() => [
+        _plane('VERTICAL', [-2, 1.25, 0], [1, 0, 0]),
+        _plane('VERTICAL', [2, 1.25, 0], [-1, 0, 0]),
+        _plane('HORIZONTAL_UPWARD', [0, 0, 0], [0, 1, 0]),
+        _plane('HORIZONTAL_DOWNWARD', [0, 2.5, 0], [0, -1, 0]),
+      ];
+
+  /// [mesh] plus one loose vertex (no triangle uses it) at [position].
+  MeshData _withStrayVertex(MeshData mesh, List<double> position) {
+    final positions = Float32List(mesh.positions.length + 3)
+      ..setAll(0, mesh.positions);
+    positions[mesh.positions.length] = position[0];
+    positions[mesh.positions.length + 1] = position[1];
+    positions[mesh.positions.length + 2] = position[2];
+    return MeshData(positions: positions, indices: mesh.indices);
+  }
+
 ScanPlaneInfo _plane(String type, List<double> c, List<double> n) =>
     ScanPlaneInfo(
       type: type,
@@ -573,6 +625,89 @@ void main() {
       );
       final r = fitPlanes(empty, _roomDetectedPlanes(), scanId: 'h2');
       expect(r.objects, isEmpty);
+    });
+  });
+
+  // ── (h') a non-finite vertex must not decide the height bands ─────────────
+
+  group('scene h′ — one ±∞ vertex among finite geometry', () {
+    final detected = _closedRoomDetectedPlanes();
+    final clean = fitPlanes(_closedRoomScene(), detected, scanId: 'h-inf');
+
+    List<VectorClass> classesAtHeight(PlaneFitResult r, double y) => [
+          for (final o in r.objects)
+            if ((o.frame.centroid.y - y).abs() < 0.05) o.cls,
+        ];
+
+    test('the closed room classes floor, ceiling and both walls', () {
+      expect(clean.objects, hasLength(4));
+      expect(
+        _classesOf(clean),
+        unorderedEquals([
+          VectorClass.ground,
+          VectorClass.ceiling,
+          VectorClass.wall,
+          VectorClass.wall,
+        ]),
+      );
+    });
+
+    test('the same room plus one vertex at y = ∞ classes the same way', () {
+      // One stray infinite height used to make the mesh's height range
+      // infinite and the mid-height ∞ — the ceiling then failed "at or
+      // above mid-height" and passed "below mid-height", so it classed as
+      // GROUND. The bounds now read finite heights only.
+      final r = fitPlanes(
+        _withStrayVertex(_closedRoomScene(), const [0.3, double.infinity, 0.4]),
+        detected,
+        scanId: 'h-inf',
+      );
+
+      expect(r.objects, hasLength(4));
+      expect(_classesOf(r), unorderedEquals(_classesOf(clean)));
+      expect(classesAtHeight(r, 2.5), [VectorClass.ceiling]);
+      expect(classesAtHeight(r, 0), [VectorClass.ground]);
+      // Everything else about the fit is the finite room's.
+      for (final o in r.objects) {
+        final c = clean.objects.firstWhere((c) => c.id == o.id);
+        expect(o.frame.centroid.y, closeTo(c.frame.centroid.y, 1e-6));
+        expect(o.normal.dot(c.normal), closeTo(1, 1e-6));
+      }
+      expect(r.pointCount, clean.pointCount + 1);
+    });
+
+    test('the same room plus one vertex at y = −∞ classes the same way', () {
+      final r = fitPlanes(
+        _withStrayVertex(
+          _closedRoomScene(),
+          const [0.3, double.negativeInfinity, 0.4],
+        ),
+        detected,
+        scanId: 'h-inf',
+      );
+      expect(_classesOf(r), unorderedEquals(_classesOf(clean)));
+      expect(classesAtHeight(r, 2.5), [VectorClass.ceiling]);
+      expect(classesAtHeight(r, 0), [VectorClass.ground]);
+    });
+
+    test('fewer than 3 finite heights → no objects, points unclaimed', () {
+      // Two finite vertices and one at y = ∞: nothing is left to class by
+      // height.
+      final r = fitPlanes(
+        MeshData(
+          positions: Float32List.fromList(const [
+            0, 0, 0, //
+            1, 0, 0, //
+            0, 5, 0, // y replaced by +∞ below
+          ])..[7] = double.infinity,
+          indices: Uint32List(0),
+        ),
+        detected,
+        scanId: 'h-inf',
+      );
+      expect(r.objects, isEmpty);
+      expect(r.pointCount, 3);
+      expect(r.unclaimedPointCount, 3);
     });
   });
 

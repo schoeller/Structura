@@ -158,17 +158,26 @@ class CaptureChannel {
   Future<void> pause() =>
       simulate ? Future<void>.value() : _method.invokeMethod('pause');
 
-  /// Resume a paused session AND answer the "Continue scanning" gate: returns
-  /// true when a live checkpoint session exists (a [checkpoint] was taken and
-  /// neither finish nor cancel has closed it) and the ARCore session is
-  /// currently running; false when there is none to continue — idle, finished,
-  /// cancelled, or paused. Calling this on a running checkpointed session is
-  /// a pure probe; when not running it also raises the ordinary unpause
-  /// request, so the pre-checkpoint pause/resume flow keeps working.
-  Future<bool> resume() async {
+  /// Probe for a live checkpoint session AND — only when [unpause] is true —
+  /// resume a session the USER paused. Returns true when a live checkpoint
+  /// session exists (a [checkpoint] was taken and neither finish nor cancel
+  /// has closed it) and the ARCore session is currently running; false when
+  /// there is none to continue — idle, finished, cancelled, or paused.
+  ///
+  /// The two jobs are kept apart by the `unpause` argument (always sent; the
+  /// native side reads `argument<Boolean>("unpause") == true`):
+  ///   - `unpause: false` (the default) is a PURE PROBE. It answers whether
+  ///     the session can be continued and changes nothing — in particular it
+  ///     never re-runs a session the user paused. This is what the
+  ///     "Continue scanning" gate is decided on.
+  ///   - `unpause: true` is the explicit user Resume: on a paused session it
+  ///     raises the ordinary unpause request, so the pre-checkpoint
+  ///     pause/resume flow keeps working.
+  Future<bool> resume({bool unpause = false}) async {
     if (simulate) return false;
     try {
-      return await _method.invokeMethod<bool>('resume') ?? false;
+      return await _method.invokeMethod<bool>('resume', {'unpause': unpause}) ??
+          false;
     } on PlatformException {
       return false;
     } on MissingPluginException {
@@ -343,6 +352,28 @@ class CaptureChannel {
       // iOS / old builds: no preview method — silence is the contract.
     } on PlatformException {
       // The preview is cosmetic: a failure never disturbs the capture.
+    }
+  }
+
+  /// Toggle the occlusion of the camera-view surface preview: scanned points
+  /// are faded out wherever the phone's live depth shows a nearer real
+  /// surface (native `drawWorldPoints`, Android only, default OFF). Sent
+  /// after every successful [start] (the native side re-arms its default OFF
+  /// at start) and whenever the user flips the Details-panel switch.
+  ///
+  /// Never throws into the UI: [MissingPluginException] (iOS, which has no
+  /// implementation, or an older Android build without the method) and
+  /// [PlatformException] are both swallowed — an experimental cosmetic toggle
+  /// must never disturb a live capture — and it is a no-op in simulate mode
+  /// (there is no native view).
+  Future<void> setPointOcclusion(bool enabled) async {
+    if (simulate) return;
+    try {
+      await _method.invokeMethod('setPointOcclusion', {'enabled': enabled});
+    } on MissingPluginException {
+      // iOS / old builds: no occlusion method — silence is the contract.
+    } on PlatformException {
+      // The occlusion is experimental and cosmetic: a failure is swallowed.
     }
   }
 
@@ -1015,6 +1046,20 @@ class MeshCodec {
     o += 4;
     final hasNormals = flags & 0x1 != 0;
     final hasColors = flags & 0x2 != 0;
+    // Bounded allocation: the buffers below are sized straight from the u32
+    // counts, so check the blob against them BEFORE allocating — a truncated
+    // blob, or one declaring 0xFFFFFFFF vertices, must not become a
+    // multi-gigabyte allocation.
+    _checkBlobLength(
+      blob,
+      'mesh',
+      16 +
+          vCount * 12 +
+          (hasNormals ? vCount * 12 : 0) +
+          (hasColors ? vCount * 4 : 0) +
+          iCount * 4,
+      '$vCount vertices, $iCount indices, flags $flags',
+    );
 
     final positions = Float32List(vCount * 3);
     for (var i = 0; i < positions.length; i++) {
@@ -1064,6 +1109,17 @@ class MeshCodec {
     o += 4;
     final hasColors = flags & 0x1 != 0;
     final hasConf = flags & 0x2 != 0;
+    // Same bounded-allocation check as [decodeMesh]: confidence is one f32
+    // per point, colours four bytes.
+    _checkBlobLength(
+      blob,
+      'cloud',
+      12 +
+          pCount * 12 +
+          (hasColors ? pCount * 4 : 0) +
+          (hasConf ? pCount * 4 : 0),
+      '$pCount points, flags $flags',
+    );
 
     final positions = Float32List(pCount * 3);
     for (var i = 0; i < positions.length; i++) {
@@ -1087,5 +1143,26 @@ class MeshCodec {
       }
     }
     return PointCloud(positions: positions, colors: colors, confidence: conf);
+  }
+
+  /// Guards the allocation the header counts ask for: every typed buffer in
+  /// [decodeMesh]/[decodeCloud] is sized straight from the u32 counts, so a
+  /// truncated blob — or a hostile one declaring 0xFFFFFFFF vertices — must
+  /// fail here, with a typed and descriptive error, instead of becoming a
+  /// multi-gigabyte allocation that ends in an out-of-memory. [needed] is
+  /// the exact byte length a well-formed blob with these counts and flags
+  /// must have; [detail] names them for the message.
+  static void _checkBlobLength(
+    Uint8List blob,
+    String kind,
+    int needed,
+    String detail,
+  ) {
+    if (blob.length < needed) {
+      throw FormatException(
+        'truncated $kind blob: the header declares $detail, which needs '
+        '$needed bytes, but the blob holds ${blob.length}',
+      );
+    }
   }
 }

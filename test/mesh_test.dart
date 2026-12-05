@@ -6,6 +6,7 @@ import 'package:structura/export/exporters.dart';
 import 'package:structura/export/gltf_exporter.dart';
 import 'package:structura/mesh/optimize.dart';
 import 'package:structura/model/scan.dart';
+import 'package:vector_math/vector_math_64.dart';
 
 /// A unit cube (8 verts, 12 tris) as a tiny fixture. Enough to exercise the
 /// exporters + optimizer without a device.
@@ -35,6 +36,58 @@ void main() {
       expect(dims.x, closeTo(1, 1e-6));
       expect(dims.y, closeTo(1, 1e-6));
       expect(dims.z, closeTo(1, 1e-6));
+    });
+
+    test('bounds skip non-finite vertices: one ±inf/NaN vertex no longer '
+        'poisons either corner', () {
+      MeshData withPositions(List<double> xyz) => MeshData(
+            positions: Float32List.fromList(xyz),
+            indices: Uint32List(0),
+          );
+      // +inf used to become the maximum.
+      final inf = withPositions([
+        0, 0, 0, //
+        1, 1, 1, //
+        double.infinity, 0.5, 0.5,
+      ]);
+      var (min, max) = inf.bounds();
+      expect((min.x, min.y, min.z), (0.0, 0.0, 0.0));
+      expect((max.x, max.y, max.z), (1.0, 1.0, 1.0));
+      // NaN compares false against everything, so it used to slip past every
+      // update and leave +inf / -inf in the corners.
+      final nan = withPositions([
+        double.nan, double.nan, double.nan, //
+        -1, 2, -3, //
+        4, -5, 6, //
+      ]);
+      (min, max) = nan.bounds();
+      expect((min.x, min.y, min.z), (-1.0, -5.0, -3.0));
+      expect((max.x, max.y, max.z), (4.0, 2.0, 6.0));
+      // A vertex with only ONE bad coordinate is skipped as a whole: its
+      // finite coordinates must not leak into the box.
+      final halfBad = withPositions([
+        0, 0, 0, //
+        10, double.negativeInfinity, 10, //
+        1, 1, 1, //
+      ]);
+      (min, max) = halfBad.bounds();
+      expect((min.x, min.y, min.z), (0.0, 0.0, 0.0));
+      expect((max.x, max.y, max.z), (1.0, 1.0, 1.0));
+      // Nothing finite left → two zero vectors, exactly like an empty mesh.
+      final none = withPositions([
+        double.nan, 0, 0, //
+        double.infinity, double.negativeInfinity, double.nan, //
+      ]);
+      (min, max) = none.bounds();
+      expect(min, Vector3.zero());
+      expect(max, Vector3.zero());
+      // …and no NaN/infinity escapes into the derived dimensions either.
+      final d = none.dimensions();
+      expect(d.x.isFinite && d.y.isFinite && d.z.isFinite, isTrue);
+      // A fully finite mesh is bounded exactly as before.
+      (min, max) = _cube().bounds();
+      expect(min, Vector3.zero());
+      expect((max.x, max.y, max.z), (1.0, 1.0, 1.0));
     });
   });
 

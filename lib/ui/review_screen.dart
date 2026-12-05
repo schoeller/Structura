@@ -86,31 +86,44 @@ class _ReviewScreenState extends State<ReviewScreen>
     super.dispose();
   }
 
+  /// True while the Discard confirmation dialog is up. Set synchronously
+  /// before the dialog is awaited, so two taps on Discard in the same frame
+  /// open exactly ONE dialog (a stacked second one would survive the first
+  /// pop). Released on the dialog's every exit path.
+  bool _discardDialogOpen = false;
+
   Future<void> _discard() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Discard this scan?'),
-        content: const Text(
-          'The mesh, point cloud and report are deleted permanently. '
-          'This cannot be undone.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
+    if (_discardDialogOpen) return;
+    _discardDialogOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Discard this scan?'),
+          content: const Text(
+            'The mesh, point cloud and report are deleted permanently. '
+            'This cannot be undone.',
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
             ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Discard'),
-          ),
-        ],
-      ),
-    );
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Discard'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _discardDialogOpen = false;
+    }
     if (confirmed != true || !mounted) return;
     try {
       await ScanStore.delete(widget.scan.id);

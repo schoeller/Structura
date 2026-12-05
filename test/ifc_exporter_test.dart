@@ -107,9 +107,14 @@ void main() {
       expect(text, contains("'Wall'"), reason: 'Name = surface kind');
     });
 
-    test('geotagged scan: IfcSite with RefLatitude/RefLongitude/RefElevation',
-        () {
-      final text = _text(encodeIfcPlanes(_scan(planes: [_wall], geo: _geo())));
+    test('geotagged scan + includeLocation: IfcSite with '
+        'RefLatitude/RefLongitude/RefElevation', () {
+      final text = _text(
+        encodeIfcPlanes(
+          _scan(planes: [_wall], geo: _geo()),
+          includeLocation: true,
+        ),
+      );
       expect(text, contains('IFCSITE('));
       expect(text, contains('(48,51,30,240000)'), reason: '48.8584° N');
       expect(text, contains('(2,17,40,200000)'), reason: '2.2945° E');
@@ -130,6 +135,65 @@ void main() {
         2,
         reason: 'project→building, building→storey',
       );
+    });
+  });
+
+  group('IFC location is opt-in (same gate as the PDF report / review bundle)',
+      () {
+    test('geotagged scan WITHOUT the flag: no IfcSite and no position', () {
+      final text = _text(encodeIfcPlanes(_scan(planes: [_wall], geo: _geo())));
+      expect(text.contains('IFCSITE('), isFalse);
+      expect(text.contains('RefLatitude'), isFalse);
+      expect(text.contains('(48,51,30,240000)'), isFalse);
+      expect(text.contains('(2,17,40,200000)'), isFalse);
+      expect(
+        'IFCRELAGGREGATES('.allMatches(text).length,
+        2,
+        reason: 'project→building, building→storey — as on an untagged scan',
+      );
+    });
+
+    test('flag OFF on a geotagged scan is byte-identical to an un-geotagged '
+        'export of the same planes', () {
+      expect(
+        encodeIfcPlanes(_scan(planes: [_wall, _legacyFloor], geo: _geo())),
+        encodeIfcPlanes(_scan(planes: [_wall, _legacyFloor])),
+      );
+    });
+
+    test('flag ON on an un-geotagged scan changes nothing', () {
+      expect(
+        encodeIfcPlanes(_scan(planes: [_wall]), includeLocation: true),
+        encodeIfcPlanes(_scan(planes: [_wall])),
+      );
+    });
+
+    test('the flag defaults to OFF', () {
+      final byDefault = encodeIfcPlanes(_scan(planes: [_wall], geo: _geo()));
+      expect(_text(byDefault).contains('IFCSITE('), isFalse);
+    });
+  });
+
+  group('IFC geometric representation context', () {
+    test('TrueNorth is a 2-ratio IfcDirection (0,1) — the where-rule forbids '
+        'a third ratio', () {
+      final text = _text(encodeIfcPlanes(_scan(planes: [_wall])));
+      // The context is the only entity that takes a TrueNorth: its LAST
+      // argument is the reference to the direction.
+      final context = RegExp(
+        r'IFCGEOMETRICREPRESENTATIONCONTEXT\([^;]*\);',
+      ).firstMatch(text)![0]!;
+      final refs = RegExp(r'#\d+').allMatches(context).toList();
+      final northRef = refs.last[0]!;
+      final north = RegExp(
+        '${RegExp.escape('$northRef=IFCDIRECTION((')}([^)]*)\\)\\);',
+      ).firstMatch(text)!;
+      final ratios = north.group(1)!.split(',');
+      expect(ratios, hasLength(2), reason: 'exactly 2 ratios for TrueNorth');
+      expect(ratios.map(double.parse), [0.0, 1.0]);
+      // Pinned literally, so a regression to three ratios cannot hide.
+      expect(text, contains('IFCDIRECTION((0.,1.0));'));
+      expect(text, isNot(contains('IFCDIRECTION((0.,1.0,0.))')));
     });
   });
 

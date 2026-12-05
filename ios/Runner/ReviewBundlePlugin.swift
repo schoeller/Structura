@@ -80,13 +80,14 @@ final class ReviewBundlePlugin: NSObject, FlutterPlugin, UIDocumentPickerDelegat
       "appBuild": (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "unknown",
       "deviceManufacturer": "Apple",
       "deviceModel": deviceModelIdentifier(),
-      // The Dart manifest builder copies this map verbatim into "app"; the
-      // Android-named key is populated with the iOS version so no platform
-      // row ever shows an empty value.
+      // The Android-named key is kept for manifest parity, but it carries an
+      // honest label: iOS has no ARCore, and ARKit ships with iOS (it has no
+      // separate version number), so this states the engine and the iOS
+      // version it runs on instead of passing the iOS version off as ARKit's.
       "androidRelease": "iOS \(version)",
       "osVersion": version,
       "iosVersion": version,
-      "arcoreVersion": "ARKit \(version)",
+      "arcoreVersion": "ARKit (ARSession, iOS \(version))",
       "supportedDepthApi": depthLabel,
     ]
   }

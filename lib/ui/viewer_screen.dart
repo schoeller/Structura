@@ -13,6 +13,7 @@ import '../model/scan.dart';
 import '../storage/scan_store.dart';
 import '../vectorize/persistence.dart';
 import '../vectorize/plane_objects.dart';
+import 'export_location_sheet.dart';
 import 'mesh_view.dart';
 import 'theme.dart';
 
@@ -911,15 +912,28 @@ class _ViewerScreenState extends State<ViewerScreen> {
   }
 
   Future<void> _doExport(ExportFormat f) async {
+    // Location is opt-in for exports, exactly like the PDF report and the
+    // review bundle: for the two formats that can carry the scan's GPS
+    // position (E57 coordinateMetadata, the IFC IfcSite) a geotagged scan is
+    // asked FIRST — a dismissal exports nothing.
+    var includeLocation = false;
+    if (_scan.geo != null && formatCarriesLocation(f)) {
+      final choice = await _askExportIncludeLocation(f);
+      if (choice == null || !mounted) return; // dismissed: nothing exported
+      includeLocation = choice;
+    }
     setState(() => _busy = true);
     try {
-      await _export.shareToTools(_scan, f);
+      await _export.shareToTools(_scan, f, includeLocation: includeLocation);
     } catch (e) {
       _toast('Export failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  Future<bool?> _askExportIncludeLocation(ExportFormat f) =>
+      askExportIncludeLocation(context, f);
 
   Future<void> _saveToPhotos() async {
     setState(() => _busy = true);

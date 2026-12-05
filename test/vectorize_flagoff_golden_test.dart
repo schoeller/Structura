@@ -143,7 +143,10 @@ void main() {
     final ifc = encodeIfcPlanes(goldenScan());
     expect(
       _sha(ifc),
-      '5dd94b4b7323012d5894f435ae97ee0419dda1086602272c219d2f621bcef03e',
+      // Digest updated by the TrueNorth fix: the direction now carries the
+      // two ratios the IFC where-rule requires ((0.,1.0) — it was
+      // (0.,1.0,0.)); that line is the only byte that changed.
+      'c471d72111cad5e43931aa29a802658b9ba0ee0fbc9fe8fbc0f2fa0a7bd7ea8e',
       reason: 'the IFC 4x3 plane deliverable is untouched by the vectorize '
           'flag',
     );

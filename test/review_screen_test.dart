@@ -535,6 +535,39 @@ void main() {
   });
 
   testWidgets(
+      'a double tap on Discard opens exactly ONE confirmation dialog',
+      (tester) async {
+    final host = await pumpHost(tester, theme: lightTheme, scan: makeScan());
+
+    // Two taps with no pump between them: the tooltip button is still on
+    // screen until the next build, so the second tap really reaches it.
+    await tester.tap(find.byTooltip('Discard scan'));
+    await tester.tap(find.byTooltip('Discard scan'));
+    await tester.pumpAndSettle();
+
+    // Before the guard a second, stacked dialog sat on top of the first;
+    // cancelling the visible one then revealed the one underneath.
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.text('Discard this scan?'), findsOneWidget);
+    expect(find.text('Cancel'), findsOneWidget);
+
+    // Cancel closes it — and no second dialog is left underneath.
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(host.result, isNull);
+
+    // The guard is released: Discard asks again afterwards.
+    await tester.tap(find.byTooltip('Discard scan'));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard this scan?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets(
       'export: toolbar action opens the sheet; completing it builds '
       'and saves via the channel, showing a Saved snackbar', (tester) async {
     mockBundleChannel();

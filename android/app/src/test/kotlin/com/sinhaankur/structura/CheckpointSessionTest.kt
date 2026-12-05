@@ -196,4 +196,121 @@ class CheckpointSessionTest {
         assertFalse("open alone never continues an old checkpoint",
             liveness.canContinue(true))
     }
+
+    // ── `resume`: probe versus explicit user Resume (ResumeGate) ───────────
+
+    /** The plugin's `resume` body in miniature, driven through the pure
+     *  [StructuraCapturePlugin.ResumeGate] decision the method delegates to.
+     *  The plugin itself needs an Activity, so its fields are modelled here. */
+    private class ResumeModel {
+        var hasSession = true
+        var sessionRunning = true
+        var lifecyclePaused = false
+        val liveness = StructuraCapturePlugin.CheckpointLiveness()
+        var pausedByUser = false
+        var resumeRequested = false
+
+        fun checkpoint() = liveness.onCheckpointRequested()
+
+        /** The `pause` channel method. */
+        fun userPause() {
+            pausedByUser = true
+            sessionRunning = false // the renderer's glAckSessionPaused
+        }
+
+        /** The `resume` channel method; returns what Dart receives. */
+        fun resume(unpause: Boolean?): Boolean {
+            val d = StructuraCapturePlugin.ResumeGate.decide(
+                unpause = unpause == true,
+                hasSession = hasSession,
+                sessionRunning = sessionRunning,
+                lifecyclePaused = lifecyclePaused,
+                continuable = liveness.hasOpenSession() && liveness.canContinue(sessionRunning),
+            )
+            if (d.raiseUnpause) {
+                resumeRequested = true
+                pausedByUser = false
+            }
+            return d.live
+        }
+    }
+
+    @Test
+    fun aProbeNeverUnpausesAUserPausedSession() {
+        val m = ResumeModel()
+        m.liveness.onSessionOpened()
+        m.checkpoint()
+        assertTrue("a running checkpoint session continues", m.resume(unpause = null))
+
+        m.userPause()
+        // Dart probes after every checkpoint — any number of times.
+        repeat(5) {
+            assertFalse("a paused session is not continuable right now", m.resume(unpause = null))
+        }
+        assertFalse("the probe raised no unpause request", m.resumeRequested)
+        assertTrue("…and did not hand the user's pause to the lifecycle", m.pausedByUser)
+    }
+
+    @Test
+    fun aRealUserResumeStillUnpausesAfterProbesHaveRun() {
+        val m = ResumeModel()
+        m.liveness.onSessionOpened()
+        m.checkpoint()
+        m.userPause()
+        repeat(5) { m.resume(unpause = null) }
+
+        // The call itself still answers the gate honestly (paused → false)…
+        assertFalse(m.resume(unpause = true))
+        // …and raises the unpause request the probes never raised.
+        assertTrue(m.resumeRequested)
+        assertFalse("the lifecycle owns the pause again", m.pausedByUser)
+
+        // …and once the renderer verified the resume, the gate is live again.
+        m.sessionRunning = true
+        assertTrue(m.resume(unpause = null))
+    }
+
+    @Test
+    fun anExplicitUnpauseIsRefusedWhereAProbeIsRefusedToo() {
+        // A RUNNING session: a redundant resume would re-anchor the stats.
+        val running = ResumeModel().apply { liveness.onSessionOpened(); checkpoint() }
+        assertTrue(running.resume(unpause = true))
+        assertFalse(running.resumeRequested)
+
+        // A lifecycle-paused session belongs to the Activity lifecycle.
+        val backgrounded = ResumeModel().apply { liveness.onSessionOpened(); checkpoint() }
+        backgrounded.lifecyclePaused = true
+        backgrounded.sessionRunning = false
+        assertFalse(backgrounded.resume(unpause = true))
+        assertFalse("the lifecycle un-pauses it on foreground itself", backgrounded.resumeRequested)
+
+        // A closed session: never a ghost continuation.
+        val closed = ResumeModel().apply { liveness.onSessionOpened(); checkpoint() }
+        closed.hasSession = false
+        closed.liveness.onSessionClosed()
+        assertFalse(closed.resume(unpause = true))
+        assertFalse(closed.resume(unpause = null))
+        assertFalse(closed.resumeRequested)
+
+        // A non-boolean `unpause` argument is not an unpause request.
+        assertFalse(StructuraCapturePlugin.ResumeGate.decide(
+            unpause = false, hasSession = true, sessionRunning = false,
+            lifecyclePaused = false, continuable = false).raiseUnpause)
+        assertEquals("unpause", StructuraCapturePlugin.ResumeGate.ARG_UNPAUSE)
+    }
+
+    // ── FinishRequest.fail reports whether it settled the request ──────────
+
+    @Test
+    fun failReportsOnlyTheFirstSettlement() {
+        val req = request()
+        var failed = 0
+        req.onFail = { _, _ -> failed++ }
+        req.onFirstSettle = { failed += 10 }
+        assertTrue("the first failure settles the request", req.fail("finish-timeout", "t"))
+        assertTrue(req.isSettled)
+        assertFalse("a second failure changes nothing", req.fail("cancelled", "c"))
+        assertEquals(11, failed)
+        assertEquals("the first failure released every waiter", 0L, req.latch.count)
+    }
 }

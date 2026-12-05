@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-05 · Release: **v0.14.0** (iPhone camera view, live fitting and overlays; not run on an iPhone).
+Date: 2026-12-05 · Release: **v0.15.0** (fixes from the code review of 2026-12-05 and an optional hiding of scanned points behind nearer objects; nothing in it has run on a phone).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -9,14 +9,17 @@ Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 ## 1. What Structura is
 
 A Flutter + ARCore 3D-scanning app for civil-engineering use: indoor
-structural-plane recognition with metric dimensions, outdoor georeferenced
-site context (opt-in VPS), measurement, DXF/PLY/OBJ/STL/GLB export. A
-depth-fusion "approximate mesh" mode is retained but explicitly labeled —
-it is **not** metrology (see §7).
+structural-plane recognition with metric dimensions, optional georeferenced
+site context, measurement, and export to DXF/PLY/OBJ/STL/GLB/LAS/E57/IFC plus
+a PDF report. Outdoor georeferencing through a visual positioning system (VPS)
+is planned, not built. A depth-fusion "approximate mesh" mode is retained but
+explicitly labeled — it is **not** metrology (see §7).
 
 **Two quality paths by design** (decision log in `docs/QUALITY-REVIEW.md`):
-1. **Recognition/registration path** (precision) — ARCore planes, markers,
-   semantics (outdoor), VPS (opt-in). This is the product direction.
+1. **Recognition/registration path** (precision) — ARCore planes and,
+   later, markers and on-device element recognition. This is the product
+   direction. Planned, not started: ARCore Scene Semantics (outdoor only) and
+   an opt-in VPS outdoor module (§6, items 7 and 8). Neither has any code yet.
 2. **Depth-fusion path** (approximate) — TSDF + Surface-Nets meshing of
    ARCore raw depth. Validated to ~voxel-size accuracy by the calibration
    harness; limited by depth-from-motion physics on this hardware.
@@ -25,40 +28,90 @@ it is **not** metrology (see §7).
 
 ```
 lib/
-  capture/capture_channel.dart   MethodChannel contract (start/pause/finish,
-                                 planes, presets) + MeshCodec (STM1/STC1)
+  capture/capture_channel.dart   MethodChannel contract (start/pause/resume/
+                                 finish, planes, presets) + MeshCodec (STM1/STC1);
+                                 capture_preset.dart (Room/Object/Outdoor),
+                                 coverage.dart, self_test.dart,
+                                 synthetic_scan.dart (simulated scan)
   model/scan.dart                Scan, MeshData, PointCloud, ScanGeo, ScanPlaneInfo
-  storage/scan_store.dart        persistence (scan.json + stm1/stc1 + thumb + geojson),
-                                 geotag settings, root injectable for tests
-  mesh/                          ScanProcessor (cleanup pipeline), MeshOptimizer,
-                                 dedrift (wired into ScanProcessor; auto-merge
-                                 OFF by default, analysis always reported),
-                                 splat/coverage/summary
+  model/capture_report.dart      the capture report shown in Review and as PDF
+  storage/scan_store.dart        persistence (scan.json + stm1/stc1 + thumb +
+                                 geojson), geotag settings, root injectable
+                                 for tests
+  mesh/                          scan_processor.dart (cleanup pipeline),
+                                 optimize.dart (MeshOptimizer), dedrift.dart
+                                 (wired into ScanProcessor; auto-merge OFF by
+                                 default, analysis always reported),
+                                 straighten.dart / regularize.dart ("Straighten
+                                 walls"), splat.dart / scan_summary.dart,
+                                 vertex_colorizer.dart, llm_namer.dart
+  vectorize/                     plane_fit.dart + plane_objects.dart (the fitter
+                                 and its options), live_fit.dart +
+                                 live_fit_isolate.dart (live fitting during a
+                                 scan), live_aim.dart (aim-to-fit preview),
+                                 live_overlay.dart (overlay payload),
+                                 coverage_verdict.dart ("is more scanning
+                                 needed?"), persistence.dart (primitives.json)
+  review/                        review_bundle.dart + review_bundle_formats.dart
+                                 (the local review-bundle zip)
+  export/                        exporters.dart (OBJ/PLY/STL/DXF),
+                                 gltf_exporter.dart, las_exporter.dart (LAS 1.4),
+                                 e57_exporter.dart (E57), ifc_exporter.dart
+                                 (IFC 4x3), report_pdf.dart (PDF scan report),
+                                 export_service.dart (share sheet + Photos)
+  ar/ar_service.dart             AR Quick Look / Scene Viewer launch
   ui/                            home (scan grid, geotag toggle), capture
                                  (presets, HUD, status line), viewer (shade modes,
-                                 measure tool, planes list, export sheet)
-  export/                        OBJ/PLY/STL/GLB/DXF encoders + share sheet
-  ar/ar_service.dart             AR Quick Look / Scene Viewer launch
-android/.../structura/
+                                 measure tool, planes list, export sheet),
+                                 review screen + review-bundle sheet, diagnostics
+                                 and recordings panels
+android/app/src/main/kotlin/com/sinhaankur/structura/
   ScanFusion.kt                  TSDF voxel fusion + Surface-Nets extraction
                                  (worker thread; grid + codec state)
+  FusionCore.kt                  pure fusion core: CaptureSettings, TsdfGrid,
+                                 integration, live overlay codec
+  FusionReplay.kt                replay of a recording through the shared
+                                 fusion + extraction path
+  Recording.kt                   STR1 frame recording (write + read, versions)
+  SurfaceExtractor.kt            Surface-Nets extraction (mesh + cloud)
+  SpatialCoverage.kt             sector/floor/ceiling coverage maths
+  LoopClosureTracker.kt          walked path + seam offset measurement
   ArDepthRenderer.kt             GL loop: camera bg, raw-depth/confidence/camera-
                                  image copies, fusion feed, plane collection at
                                  finish, lifecycle state machine (GL-thread-only
                                  ARCore calls)
   ArDepthView.kt                 platform view (RGBA8+depth16 EGL, hybrid comp)
   StructuraCapturePlugin.kt      channel methods, async finish handshake,
-                                 STM1/STC1 encoders (companion), geotag plane JSON
+                                 STM1/STC1 encoders (companion), geotag plane
+                                 JSON, ARCore availability + install path
+  ReviewBundlePlugin.kt          folder picker that writes the review zip
   ScanFusionSelfTest.kt          staged synthetic roundtrip self-test (engine —
                                  see §6: UI wiring is open)
+  MainActivity.kt                plugin and platform-view registration
+ios/Runner/
+  Runner.xcodeproj/project.pbxproj  the Xcode project (tracked); iOS deployment
+                                 target 14.0
+  StructuraCapturePlugin.swift   ARKit LiDAR scene-reconstruction capture: live
+                                 fitting keys, overlays, planes, session
+                                 statistics, diagnostics
+  ArViewFactory.swift, FeaturePoints.swift, SessionStats.swift,
+  SpatialCoverage.swift, StructuraArPlugin.swift, ReviewBundlePlugin.swift
 tool/calibration/                Dart calibration harness (TUM/ETH3D PNG16 +
                                  PLY-GT loaders, fusion replica, NN metrics,
                                  --selftest)
-.github/workflows/android-apk.yml  CI: analyze/test/build/sign/release on tags
-.github/workflows/ios-build.yml    CI: unsigned iPhone .ipa on main, feature branches and tags
+scripts/                         launcher-icon helper
+.github/workflows/android-apk.yml  CI: analyze/test/build/sign/release
+.github/workflows/ios-build.yml    CI: unsigned iPhone .ipa
 DECISIONS.md                      every decision and threshold with the evidence behind it
-docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
+ROADMAP.md                        status, ordered build, known limitations
+PRIVACY.md                        privacy policy
+docs/                            ARCHITECTURE, CAPABILITIES, COMPUTE-ACCELERATION,
+                                 EVALUATION-PLAN, HANDOVER, IOS-CAPTURE-SPEC,
+                                 QUALITY-REVIEW, SPLATTING-SPEC, VECTORIZE-BRIEF
 ```
+
+(File list taken from `ls` on 2026-12-05. The one-line descriptions of the
+files added to this map in that review are short; read them against the code.)
 
 ## 3. Toolchain + local setup
 
@@ -76,17 +129,22 @@ docs/                            ARCHITECTURE, QUALITY-REVIEW, ROADMAP, PRIVACY
   password: `~/.config/structura/`. Local builds without the env fall back to
   debug signing (do not mix local + CI installs on one phone).
 - **Workflow**: analyze → test → NDK install (retries) → signed release build →
-  artifact; `v*` tags additionally publish a GitHub Release.
+  artifact. The Android workflow runs on pushes to `main` and
+  `correctness-and-replay`, on every pull request, on `v*` tags and by hand;
+  `v*` tags additionally publish a GitHub Release.
   Release: bump `pubspec.yaml` version → push tag `vX.Y.Z`.
+- **Third-party actions** in both workflows are pinned to the full commit
+  hash behind the tag in the comment. To bump one, resolve the new tag to its
+  commit with the GitHub API and change the hash and the comment together.
 
 ## 4. Verification commands
 
 ```bash
 flutter analyze   # 0 errors; issue count at baseline parity (58)
-flutter test --concurrency=2   # 671 test cases (invariants, store, capture UX, vectorize, native→Dart fixtures, recordings); lower concurrency avoids memory kills
+flutter test --concurrency=2   # 728 test cases (invariants, store, capture UX, vectorize, native→Dart fixtures, recordings); lower concurrency avoids memory kills
 # Gradle needs the toolchain env vars from §3:
 export JAVA_HOME=$PWD/.toolchains/jdk17 ANDROID_HOME=$PWD/.toolchains/android-sdk
-(cd android && ./gradlew :app:testDebugUnitTest)  # 224 tests: geometry/DDA/projective,
+(cd android && ./gradlew :app:testDebugUnitTest)  # 258 tests: geometry/DDA/projective,
 #   convergence, Surface-Nets/compaction, packet ownership, recording/replay/finish
 flutter build apk --release
 dart run tool/calibration/main.dart --selftest   # harness maths check
@@ -97,12 +155,18 @@ dart run tool/calibration/main.dart --selftest   # harness maths check
 ```
 
 Both suites are HARD GATES in `.github/workflows/android-apk.yml` (Dart tests
-and the JVM suite run before the APK build on every push/PR/tag).
+and the JVM suite run before the APK build). That workflow runs on pushes to
+`main` and `correctness-and-replay`, on every pull request, on `v*` tags and by
+hand — not on every push to every branch. The iPhone workflow
+(`ios-build.yml`) runs on pushes to `feat/ios-ci`, `feat/ios-live` and `main`,
+on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
+`pubspec.yaml` or the workflow file itself.
 
 ## 5. Release history
 
 | Tag | Content |
 |-----|---------|
+| v0.15.0 | Fixes from the code review of 2026-12-05. None of it has run on a phone. Exports: LAS 1.4 header bounds in the specified order; IFC TrueNorth with two ratios; typed errors instead of crashes for infinite coordinates in LAS and GLB; a length check before the mesh decoder allocates; scan names the PDF font cannot draw are printed as escaped code points; E57 and IFC exports ask whether to include the location (default off). Storage: `scan.json` is written through a temporary file and renamed. Capture screen: the back gesture asks before it discards a live or unsaved scan; Finish cannot be sent twice; the `resume` probe after a checkpoint no longer restarts a session the user paused (only the Resume button does). Android: recordings store seven more fusion settings (older recordings still replay); a failed write stops the recording instead of leaving a torn block; the finish timeout closes the camera session; replay uses the same frame-time average as live capture; ceilings get their own overlay colour; scanned points are cleared when a new scan starts or the graphics context is recreated. New, off by default, Android only: scanned points fade out where the phone's depth shows a nearer surface (Details panel; DECISIONS.md R12). Sharing a frame recording asks for confirmation first. iPhone (compiled nowhere yet): mesh indices read at the width ARKit reports; the result is encoded off the main thread; the photo-library usage string for saving to an album. 3D view: painting a smaller scan after a larger one no longer crashes. CI: actions pinned to commit hashes; retries in the iOS workflow. Documentation: README, ROADMAP, PRIVACY, ARCHITECTURE, IOS-CAPTURE-SPEC and DECISIONS corrected; GPU review added to COMPUTE-ACCELERATION.md. |
 | v0.1.0–v0.1.1 | CI APK pipeline; honest ARCore diagnostics + install path |
 | v0.1.2 | depth-render fixes, Object/Room groundwork |
 | v0.1.3 | scan persistence (auto-save, grid, rename/delete) + opt-in GPS geotagging (ARCore-world → ENU, no VPS) |
@@ -124,8 +188,9 @@ and the JVM suite run before the APK build on every push/PR/tag).
 ## 6. Open work (priority order)
 
 ### State on 2026-12-05 (start here)
-- `main` = tag `v0.14.0`; clean tree; all listed checks pass (58 analyzer issues,
-  671 Flutter tests, 224 JVM tests, both CI builds green for the tag).
+- `main` = tag `v0.15.0`; clean tree; all listed checks pass locally (58 analyzer issues,
+  728 Flutter tests, 258 JVM tests). Nothing in v0.12–v0.15 has run on a phone; the
+  iPhone code of v0.15.0 has not been compiled anywhere yet.
 - **Nothing since v0.11.0 has been run on a phone.** v0.12–v0.14 were tuned on
   three real recordings from a Pixel 7a (corridor, room, room scanned at the
   ceiling) stored under `C:\work\structura\` on the owner's PC; slices of them
@@ -150,7 +215,7 @@ and the JVM suite run before the APK build on every push/PR/tag).
 - Known flaky test: `vectorize_phase1_test.dart` road-tag persistence test
   timed out once on a slow CI runner; its time limit was raised, unverified.
 
-1. **Real-session R0 smoke gate (top)** — install v0.14.0 on the Pixel 7a
+1. **Real-session R0 smoke gate (top)** — install v0.15.0 on the Pixel 7a
    and run the checklists of items 1–2: none of v0.12–v0.14 has been run on a
    phone. Corridor with recording + live fitting on, room with the ceiling,
    then send the review bundles. Recording/replay primitives are
@@ -211,17 +276,56 @@ and the JVM suite run before the APK build on every push/PR/tag).
 
 ### Known issues from the code review
 
-- **Large scans can run out of memory during meshing.** At the voxel cap the
-  fusion grid + extraction transiently allocate about 96 MB; low-RAM devices
-  may not survive the peak.
-- **The four newest scan settings are not stored in recordings**
-  (`edgeThresholdRelative`, `edgeThresholdMinMeters`,
-  `missingConfidenceWeight`, `rejectStalePoseDepthPairs` — absent from the
-  STR1 settings block in `Recording.kt`), so replays of such sessions run
+- **Large scans can run out of memory during meshing.** At the voxel cap
+  (1.5 million entries, `hardVoxelCap`) the fusion grid alone holds about
+  148 MB of heap, measured with a probe on a desktop JVM; the mesh extraction
+  that follows needs memory on top of that. Low-RAM phones may not survive
+  the peak. (An earlier figure of about 96 MB for grid + extraction was too
+  low.)
+- **Older frame recordings do not contain every fusion setting.** Recordings
+  made before this branch do not store seven fusion settings:
+  `edgeThresholdRelative`, `edgeThresholdMinMeters`,
+  `missingConfidenceWeight`, `rejectStalePoseDepthPairs`, `confidenceMode`,
+  `confidenceSoftExponent` and `confidenceSoftFloor`. Recordings written by
+  this branch store all of them (new settings-block version). Old recordings
+  still open, but a replay of one of those sessions runs the seven settings
   with the defaults, not the values the live capture used.
-- **iOS cannot be built from this repository** — there is no
-  `ios/Runner.xcodeproj` / `project.pbxproj`, so all Swift code is
-  uncompiled until an Xcode project is restored or regenerated.
+
+### Known limitations
+
+- **iPhone — point cloud.** The point cloud of a finished scan comes from the
+  last camera frame only. On Android it comes from the whole fused scan, so
+  an iPhone point cloud covers only what the camera saw at the end.
+- **iPhone — no loop-closure measurement.** The seam offset between the two
+  ends of a 360° scan is measured on Android only; an iPhone scan carries no
+  loop measurement.
+- **iPhone — keyframes.** The camera images used for vertex colour are kept
+  within a memory budget (at most 24 keyframes); older ones are dropped.
+- **iPhone — mesh encoding.** The mesh is encoded off the main thread, and
+  the width of its triangle index follows the index width ARKit reports
+  (`bytesPerIndex`).
+- **iPhone — photo library.** `NSPhotoLibraryUsageDescription` is declared
+  because "Save to Photos" writes into a named album ("Structura"), which
+  iOS treats as access to the photo library, not as add-only.
+- **Plane fitter — outlines.** An object's outline is its convex hull. An
+  L-shaped wall is therefore exported with its inner corner cut off.
+- **Plane fitter — "extent captured".** The live verdict's "extent captured"
+  is relative: each plane's point density is compared with the densest plane
+  of the same fitting pass. Early in a scan, when the first small patch of a
+  wall is the densest surface there is, it counts as fully captured, so the
+  verdict can say "enough" too early. Keep scanning and check the result
+  after the scan.
+- **USDZ export and "View in AR"** are not available on either platform: the
+  native `structura/export` channel has no handler on Android or iOS, and the
+  Dart side reports a typed `ExportException`.
+- **iPhone app status.** The iOS code is compiled by `.github/workflows/
+  ios-build.yml` (deployment target iOS 14.0) and installs, but it has never
+  been run on an iPhone. Everything in it is "compiled, not device-tested".
+- **Android — hiding points behind nearer objects.** A switch in the capture
+  screen's Details panel ("Hide points behind nearer objects", off by
+  default) fades scanned points where the phone's live depth shows a nearer
+  surface. It has never run on a phone: its tolerances are starting values
+  and it may hide or show points wrongly.
 
 ## 7. Honest limits (do not regress these expectations)
 
@@ -238,7 +342,9 @@ and the JVM suite run before the APK build on every push/PR/tag).
   over the previous build directly. Local builds are debug-signed — don't mix.
 - **CI flake**: AGP NDK auto-install can download corrupt zips; the workflow
   preinstalls NDK with retries (keep the version in sync with
-  `app/build.gradle`'s `ndkVersion`).
+  `app/build.gradle`'s `ndkVersion`). The iPhone workflow retries
+  `flutter pub get` and `pod install --repo-update` the same way, because
+  Mac minutes are paid.
 - **GeoJSON sidecar** (`scan.geojson`) travels with geotagged scans; DXF and
   geometry exports are per-scan via the share sheet.
 
@@ -266,7 +372,8 @@ dev-only and cross-checks it in `test/review_bundle_test.dart`.
 
 ### Building
 The iPhone app is built on a GitHub-hosted Mac by `.github/workflows/ios-build.yml`
-(on pushes to `main`, on every `v*` tag, and by hand). The result is the
+(on pushes to `main`, `feat/ios-ci` and `feat/ios-live`, on every `v*` tag, on
+pull requests that touch the iOS or Dart code, and by hand). The result is the
 **unsigned** file `Structura-ios-unsigned.ipa`, offered as a workflow artifact
 for 14 days. It is not attached to the GitHub release page: download it from the
 "iOS unsigned app" workflow run for the tag.

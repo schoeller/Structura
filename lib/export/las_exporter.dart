@@ -88,6 +88,21 @@ Uint8List encodeLasPointCloud(Scan scan) {
     count = scan.mesh.vertexCount;
   }
 
+  // --- finiteness guard (before any arithmetic) -----------------------------
+  // The int32 quantisation below rounds (x − minX) / scale, which throws a
+  // raw UnsupportedError on NaN/infinity — and a single non-finite vertex
+  // would already have poisoned the bounds. Same guard, same typed failure
+  // as the E57 exporter.
+  for (var i = 0; i < count; i++) {
+    final x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    if (!x.isFinite || !y.isFinite || !z.isFinite) {
+      throw ArgumentError(
+        'LAS export requires finite coordinates '
+        '(found NaN/infinity at point $i in the scan geometry)',
+      );
+    }
+  }
+
   // --- bounds (one pass), then a scale that cannot overflow int32 ----------
   var minX = 0.0, minY = 0.0, minZ = 0.0, maxX = 0.0, maxY = 0.0, maxZ = 0.0;
   if (count > 0) {
@@ -169,12 +184,15 @@ Uint8List encodeLasPointCloud(Scan scan) {
   bd.setFloat64(155, minX, Endian.little); // x/y/z offset = minimum
   bd.setFloat64(163, minY, Endian.little);
   bd.setFloat64(171, minZ, Endian.little);
-  bd.setFloat64(179, maxX, Endian.little); // max bounds
-  bd.setFloat64(187, maxY, Endian.little);
-  bd.setFloat64(195, maxZ, Endian.little);
-  bd.setFloat64(203, minX, Endian.little); // min bounds
-  bd.setFloat64(211, minY, Endian.little);
-  bd.setFloat64(219, minZ, Endian.little);
+  // The ASPRS order is MaxX, MinX, MaxY, MinY, MaxZ, MinZ (not all maxima
+  // then all minima) — readers such as laspy take their header.mins/maxs
+  // from exactly these offsets.
+  bd.setFloat64(179, maxX, Endian.little); // MaxX
+  bd.setFloat64(187, minX, Endian.little); // MinX
+  bd.setFloat64(195, maxY, Endian.little); // MaxY
+  bd.setFloat64(203, minY, Endian.little); // MinY
+  bd.setFloat64(211, maxZ, Endian.little); // MaxZ
+  bd.setFloat64(219, minZ, Endian.little); // MinZ
   bd.setUint64(227, 0, Endian.little); // start of waveform packet record
   bd.setUint64(235, 0, Endian.little); // start of first extended VLR
   bd.setUint32(243, 0, Endian.little); // number of extended VLRs

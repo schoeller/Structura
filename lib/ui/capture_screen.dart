@@ -14,6 +14,7 @@ import 'package:vector_math/vector_math_64.dart' show Vector3;
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
 import 'coverage_compass.dart';
+import 'export_location_sheet.dart';
 import '../export/export_service.dart';
 import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
 import '../mesh/scan_processor.dart';
@@ -560,6 +561,21 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// unless the user switched it off.
   bool _liveSurfacePreview = true;
 
+  /// Whether the camera-view surface preview hides scanned points behind
+  /// nearer real objects (faded where the phone's live depth shows a nearer
+  /// surface): the user's persisted choice, loaded in [_prepare], applied
+  /// after every successful start and toggled live from the Details panel.
+  /// Default OFF — experimental, and it has never run on a phone.
+  bool _pointOcclusion = false;
+
+  /// The occlusion switch exists on Android only — the one platform whose
+  /// native renderer draws the surface preview from the phone's live depth
+  /// (the same gating as the flatter-walls switch on the setup sheet: never
+  /// web, never iOS). The channel call itself is harmless elsewhere (the
+  /// missing native method is swallowed).
+  bool get _pointOcclusionAvailable =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   /// Stale-snapshot gate: the native side repeats `liveSeq` on ordinary
   /// progress events; only a GREATER sequence may re-fit.
   final LiveSeqGate _liveSeqGate = LiveSeqGate();
@@ -725,6 +741,60 @@ class _CaptureScreenState extends State<CaptureScreen>
         _ => true,
       };
 
+  /// True once this screen closed its native session itself — cancel on
+  /// Close / a confirmed back gesture / Discard, finish on Done — or found
+  /// it gone (a failed checkpoint tears it down natively). The route is on
+  /// its way out or retrying, and [dispose] must not send a second cancel
+  /// for a session that is already closed. Reset by every fresh start.
+  bool _nativeSessionClosed = false;
+
+  /// True while a native capture session may still be open behind this
+  /// screen: starting, recording or paused (geometry may exist), a checkpoint
+  /// in flight ([_finishBusy]), a live checkpoint session, or the unsaved
+  /// state (the checkpoint session stays live when only the SAVE failed).
+  /// Read by [dispose], which must never leave such a session behind.
+  bool get _nativeSessionOpen =>
+      !_nativeSessionClosed &&
+      (_checkpointLive ||
+          _finishBusy ||
+          _unsavedScan != null ||
+          switch (_phase) {
+            CapturePhase.starting ||
+            CapturePhase.recording ||
+            CapturePhase.paused =>
+              true,
+            _ => false,
+          });
+
+  /// True when the system back gesture must not simply pop this route, and
+  /// takes the Close button's path instead (see the [PopScope] in [build]):
+  /// a live session (starting/recording/paused) or an unsaved scan would be
+  /// dropped without a word, a checkpoint in flight (finishing) would be
+  /// torn down mid-extraction, a live checkpoint session the user came back
+  /// from ([_checkpointLive], also while the error panel is up after a
+  /// failed checkpoint on that session) would stay running, and after an
+  /// error the session and its recording need Close's cleanup. Only
+  /// preparing and choosing — nothing started, nothing to clean up — pop.
+  bool get _backTakesClosePath =>
+      _unsavedScan != null ||
+      _checkpointLive ||
+      switch (_phase) {
+        CapturePhase.starting ||
+        CapturePhase.recording ||
+        CapturePhase.paused ||
+        CapturePhase.finishing ||
+        CapturePhase.error =>
+          true,
+        _ => false,
+      };
+
+  /// Close the native session without waiting for it — for paths that
+  /// cannot await ([dispose], a native start that completed after dispose).
+  /// A cancel that throws is swallowed: nothing is left to report it to.
+  void _cancelNativeSession() {
+    unawaited(_channel.cancel().catchError((Object _) {}));
+  }
+
   /// The single mutation point for a pure phase move (see the transition
   /// table on [CapturePhase]). Moves that also touch the clock re-run
   /// [capturePhaseTransition] inside their own setState.
@@ -774,11 +844,19 @@ class _CaptureScreenState extends State<CaptureScreen>
       Navigator.of(context).pop();
       return;
     }
-    // The persisted camera-view surface preview: read BEFORE anything can
-    // start, so the follow-up send after `start` carries the user's real
-    // choice from the very first session on this screen. The getter never
-    // throws (missing/corrupt settings read as the default ON).
-    _liveSurfacePreview = await ScanStore.liveSurfacePreviewEnabled();
+    // The persisted camera-view surface settings: read BEFORE anything can
+    // start, so the follow-up sends after `start` carry the user's real
+    // choices from the very first session on this screen. Both reads are
+    // issued together so they share ONE disk round trip (each real I/O reply
+    // needs an event-loop turn; a second sequential read would delay the
+    // start by one more). The getters never throw (missing/corrupt settings
+    // read as the defaults: preview ON, occlusion OFF).
+    final previewSettings = await Future.wait([
+      ScanStore.liveSurfacePreviewEnabled(),
+      ScanStore.pointOcclusionEnabled(),
+    ]);
+    _liveSurfacePreview = previewSettings[0];
+    _pointOcclusion = previewSettings[1];
     if (!mounted) return;
     final preset = widget.preset;
     if (preset != null) {
@@ -850,6 +928,8 @@ class _CaptureScreenState extends State<CaptureScreen>
     _integratedCount = 0;
     _status = null;
     _statusState = null;
+    // A fresh generation opens a new native session: it is open again.
+    _nativeSessionClosed = false;
     _appliedConfig = null;
     _integrationMode = null;
     _counters = null;
@@ -946,10 +1026,19 @@ class _CaptureScreenState extends State<CaptureScreen>
       });
       return;
     }
+    // Disposed while the native start was still in flight: the session
+    // opened AFTER dispose ran, so dispose's own guard could not close it.
+    // Close it here — nothing can observe it any more.
+    if (!mounted) {
+      _cancelNativeSession();
+      return;
+    }
     // The camera-view surface preview: the native start re-armed its default
     // ON — re-apply the user's persisted choice right after start succeeded.
     // Failures are swallowed inside the channel method (cosmetic toggle).
     await _channel.setLiveSurfacePreview(_liveSurfacePreview);
+    // (The occlusion switch is re-applied below, once the events are
+    // subscribed — it only has to land after `start`.)
     // (Geotag fix is already in _scanGeo — see above, before start.)
     // A retry starts a fresh generation on the SAME screen: the previous
     // subscription (if any) must be cancelled BEFORE re-subscribing, or it
@@ -957,8 +1046,11 @@ class _CaptureScreenState extends State<CaptureScreen>
     // events would flow into a dead state, and a 0→1 re-activation (and its
     // native `listen`) would never fire again for this session.
     await _sub?.cancel();
-    _sub = _channel.events().listen(_onEvent);
+    // Checked AFTER the await, before the new subscription exists: a screen
+    // disposed while the cancel was pending must never gain a listener no
+    // one can reach (dispose already ran).
     if (!mounted) return;
+    _sub = _channel.events().listen(_onEvent);
     setState(() {
       _phase = capturePhaseTransition(_phase, CaptureAction.started);
       _elapsedSeconds = 0;
@@ -968,6 +1060,12 @@ class _CaptureScreenState extends State<CaptureScreen>
     // [kStabilisationDuration]) — the elapsed clock starts afterwards.
     _beginStabilisation();
     _startElapsedTicker();
+    // The occlusion switch re-arms at its default OFF at start too: re-apply
+    // the persisted choice once the session is up (it only has to land after
+    // `start`; sending it here keeps the start → events-subscription sequence
+    // above exactly as it was). Failures are swallowed inside the channel
+    // method (iOS has no implementation).
+    await _channel.setPointOcclusion(_pointOcclusion);
   }
 
   /// Open the stabilising window at capture start: the elapsed clock and the
@@ -1012,6 +1110,22 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
     if (!mounted) return;
     await _channel.setLiveSurfacePreview(on);
+  }
+
+  /// Flip the occlusion of the camera-view surface preview (the Details-panel
+  /// switch): persist the choice for future sessions AND apply it to the live
+  /// native view immediately — the GL thread's next frame honours the new
+  /// flag. A failed settings write must never disturb the live capture; the
+  /// in-session flag below is applied regardless.
+  Future<void> _setPointOcclusion(bool on) async {
+    setState(() => _pointOcclusion = on);
+    try {
+      await ScanStore.setPointOcclusionEnabled(on);
+    } catch (_) {
+      // Keep capture running; the persisted choice just stays stale.
+    }
+    if (!mounted) return;
+    await _channel.setPointOcclusion(on);
   }
 
   /// Position + heading for the geotag, only when the user opted in. Any
@@ -1460,7 +1574,9 @@ class _CaptureScreenState extends State<CaptureScreen>
     _startElapsedTicker();
     if (_stabilising) _restartStabiliseWindow();
     try {
-      await _channel.resume();
+      // The explicit user Resume: unlike the pure `resume()` probes, this
+      // one asks native to un-pause the session.
+      await _channel.resume(unpause: true);
     } catch (e) {
       if (!mounted) return;
       _clearLiveOverlay();
@@ -1476,7 +1592,31 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// (whose Discards would cancel the session twice).
   bool _emptyFinishDialogOpen = false;
 
-  /// Finish + process + save + review. An empty field never reaches the
+  /// True while [_finish] is in flight, from the first synchronous line to
+  /// the last exit. Re-entrancy guard like [_starting]: two taps on Finish
+  /// within one frame (the control is still on screen until the next build)
+  /// must run exactly ONE native checkpoint — the second call is dropped
+  /// while the first is still awaiting. Released on every exit path
+  /// (finally): success, a native error, and the empty-finish dialog alike.
+  /// Also read by [dispose]: a screen torn down while the flag is set may
+  /// still have an open native session.
+  bool _finishBusy = false;
+
+  /// Finish + process + save + review. Guarded against re-entrancy: a
+  /// double tap produces one checkpoint. The body is [_finishScan].
+  Future<void> _finish() async {
+    if (_finishBusy) return;
+    _finishBusy = true;
+    try {
+      await _finishScan();
+    } finally {
+      _finishBusy = false;
+    }
+  }
+
+  /// The guarded body of [_finish].
+  ///
+  /// An empty field never reaches the
   /// channel: the user is asked whether to keep scanning or discard (a silent
   /// empty archive is the worst outcome). The channel call is a CHECKPOINT,
   /// not a teardown: the mesh is extracted exactly like `finish` did, but the
@@ -1487,7 +1627,7 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// stays put in the explicit unsaved state (Retry / Export / Discard)
   /// instead of navigating away — one failed write must never lose a finished
   /// capture.
-  Future<void> _finish() async {
+  Future<void> _finishScan() async {
     if (_emptyFinishDialogOpen) return; // Finish disabled while the dialog is up
     if (!_geometryExists) {
       await _confirmEmptyFinish();
@@ -1566,6 +1706,8 @@ class _CaptureScreenState extends State<CaptureScreen>
         _errorDetail = f.explanation;
         _processStage = null;
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
+        // Torn down natively already: dispose must not cancel it again.
+        _nativeSessionClosed = true;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1584,6 +1726,8 @@ class _CaptureScreenState extends State<CaptureScreen>
         _errorDetail = 'Could not finish the scan: $e';
         _processStage = null;
         _phase = capturePhaseTransition(_phase, CaptureAction.failed);
+        // Torn down natively already: dispose must not cancel it again.
+        _nativeSessionClosed = true;
       });
       return;
     }
@@ -1755,8 +1899,14 @@ class _CaptureScreenState extends State<CaptureScreen>
         });
         try {
           await _channel.finish();
-          // Finalization succeeded — the session is closed for good.
-          if (mounted) setState(() => _checkpointLive = false);
+          // Finalization succeeded — the session is closed for good (by
+          // this finish, so dispose does not cancel it again).
+          if (mounted) {
+            setState(() {
+              _checkpointLive = false;
+              _nativeSessionClosed = true;
+            });
+          }
         } catch (e) {
           // The user chose Done: the scan is saved, so a failed
           // finalization must still pop — reported, not swallowed.
@@ -1773,6 +1923,8 @@ class _CaptureScreenState extends State<CaptureScreen>
         setState(() {
           _checkpointLive = false;
           _checkpointScan = null;
+          // Closed by the cancel below: dispose must not repeat it.
+          _nativeSessionClosed = true;
         });
         try {
           await _channel.cancel();
@@ -1937,6 +2089,8 @@ class _CaptureScreenState extends State<CaptureScreen>
       _unsavedRawCloudBlob = null;
       _checkpointLive = false;
       _checkpointScan = null;
+      // Closed by the cancel below: dispose must not repeat it.
+      _nativeSessionClosed = true;
     });
     try {
       await _channel.cancel();
@@ -2017,11 +2171,27 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// Share the unsaved scan's mesh via the system share sheet — the same
   /// [ExportService] path the viewer uses.
+  Future<bool?> _askExportIncludeLocation(ExportFormat f) =>
+      askExportIncludeLocation(context, f);
+
   Future<void> _exportUnsavedAs(ExportFormat format) async {
     final scan = _unsavedScan;
     if (scan == null) return;
+    // Location is opt-in for the two formats that can carry the geotag (E57,
+    // IFC) — the same ask the viewer makes. A dismissal exports nothing.
+    var includeLocation = false;
+    if (scan.geo != null &&
+        (format == ExportFormat.e57 || format == ExportFormat.ifc)) {
+      final choice = await _askExportIncludeLocation(format);
+      if (choice == null || !mounted) return;
+      includeLocation = choice;
+    }
     try {
-      await _export.shareToTools(scan, format);
+      await _export.shareToTools(
+        scan,
+        format,
+        includeLocation: includeLocation,
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2065,12 +2235,13 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
   }
 
-  /// Top-left Close. With an unsaved processed scan, route to the same
-  /// confirmed discard the unsaved panel offers (no save, no navigation with
-  /// geometry in hand). On a live session with geometry, confirm the discard
-  /// first; otherwise close immediately as today. (An errored session closes
-  /// immediately too: the field is already gone, so "discard?" would be a
-  /// lie about something that can still be kept.)
+  /// Top-left Close — and the system back gesture while a decision is needed
+  /// (see the [PopScope] in [build]). With an unsaved processed scan, route
+  /// to the same confirmed discard the unsaved panel offers (no save, no
+  /// navigation with geometry in hand). On a live session with geometry,
+  /// confirm the discard first; otherwise close immediately as today. (An
+  /// errored session closes immediately too: the field is already gone, so
+  /// "discard?" would be a lie about something that can still be kept.)
   Future<void> _onCloseTapped() async {
     if (_unsavedScan != null) {
       await _discardUnsaved();
@@ -2114,6 +2285,8 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// trap the user on a dying session either.
   Future<void> _cancel() async {
     _checkpointLive = false;
+    // Closed here and now: dispose must not cancel it a second time.
+    _nativeSessionClosed = true;
     final savedScan = _checkpointScan;
     _checkpointScan = null;
     final recordingDir = _recordDir;
@@ -2155,14 +2328,17 @@ class _CaptureScreenState extends State<CaptureScreen>
     // fire-and-forget discipline as the session cancel below (dispose
     // cannot await). A no-op when the flag was off.
     _clearLiveOverlay();
-    // A live checkpoint must never outlive this screen without the user's
-    // decision. The normal paths close it explicitly (finish on Done/Scan
-    // again, cancel on Discard/Close), but if this route is torn down anyway
-    // — e.g. the navigator itself is disposed while the review is on top —
-    // close the native session here, fire-and-forget: dispose cannot await.
-    if (_checkpointLive) {
+    // An open native session must never outlive this screen without the
+    // user's decision. The normal paths close it explicitly (finish on
+    // Done/Scan again, cancel on Discard/Close, and the PopScope asks before
+    // a back gesture leaves a live session), but if this route is torn down
+    // anyway — e.g. the navigator itself is disposed while the review is on
+    // top — close the native session here, fire-and-forget: dispose cannot
+    // await. Covers a live scan, a checkpoint in flight, a live checkpoint
+    // session and the unsaved state alike (see [_nativeSessionOpen]).
+    if (_nativeSessionOpen) {
       _checkpointLive = false;
-      unawaited(_channel.cancel());
+      _cancelNativeSession();
     }
     super.dispose();
   }
@@ -2178,6 +2354,29 @@ class _CaptureScreenState extends State<CaptureScreen>
             state: _statusState,
             phase: _phase,
           );
+    return PopScope<Object?>(
+      // The system back gesture must never silently drop a scan or leave a
+      // session running (see the pattern in ReviewScreen): wherever the
+      // Close button does more than pop, the pop is intercepted and takes
+      // that same path — the same confirmation, in the same words, and on
+      // confirm the same cancel. Programmatic pops (the exits below) are
+      // not affected by canPop.
+      canPop: !_backTakesClosePath,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        // A checkpoint is in flight and nothing is unsaved: Close is
+        // disabled then too, so the gesture is held here. Popping now would
+        // tear the screen down mid-extraction and lose the scan silently;
+        // the review that opens on top asks its own question.
+        if (_phase == CapturePhase.finishing && _unsavedScan == null) return;
+        _onCloseTapped();
+      },
+      child: _buildHud(context, chip),
+    );
+  }
+
+  /// The HUD itself (everything inside the [PopScope] built by [build]).
+  Widget _buildHud(BuildContext context, CaptureStatusKind chip) {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -2249,6 +2448,9 @@ class _CaptureScreenState extends State<CaptureScreen>
                         record: _record,
                         liveSurfacePreview: _liveSurfacePreview,
                         onLiveSurfacePreview: _setLiveSurfacePreview,
+                        pointOcclusion: _pointOcclusion,
+                        pointOcclusionAvailable: _pointOcclusionAvailable,
+                        onPointOcclusion: _setPointOcclusion,
                         appliedConfig: _appliedConfig,
                         integrationMode: _integrationMode,
                         rawStatus: _status,
@@ -2744,6 +2946,9 @@ class _DetailsPanel extends StatelessWidget {
     required this.record,
     required this.liveSurfacePreview,
     required this.onLiveSurfacePreview,
+    required this.pointOcclusion,
+    required this.pointOcclusionAvailable,
+    required this.onPointOcclusion,
     this.appliedConfig,
     this.integrationMode,
     this.rawStatus,
@@ -2765,6 +2970,15 @@ class _DetailsPanel extends StatelessWidget {
   /// persists the choice for future sessions.
   final bool liveSurfacePreview;
   final ValueChanged<bool> onLiveSurfacePreview;
+
+  /// Whether the surface preview hides scanned points behind nearer real
+  /// objects (faded where the phone's live depth shows a nearer surface),
+  /// whether the switch is offered at all (Android only), and its toggle.
+  /// The switch is disabled while the surface preview itself is off — there
+  /// are no points to hide then.
+  final bool pointOcclusion;
+  final bool pointOcclusionAvailable;
+  final ValueChanged<bool> onPointOcclusion;
 
   /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
   final String? appliedConfig;
@@ -2874,6 +3088,30 @@ class _DetailsPanel extends StatelessWidget {
                 ),
               ),
             ),
+            // The occlusion switch, directly under the surface-preview one:
+            // Android only, disabled while the preview itself is off.
+            if (pointOcclusionAvailable)
+              SizedBox(
+                width: double.infinity,
+                child: SwitchListTile(
+                  value: pointOcclusion,
+                  // The native side fades points only while the preview is
+                  // drawn; the control follows that dependency.
+                  onChanged: liveSurfacePreview ? onPointOcclusion : null,
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Hide points behind nearer objects (experimental)',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                  subtitle: const Text(
+                    'Fades scanned points where the phone measures a '
+                    'nearer surface in front of them. Off by default; '
+                    'points stay visible wherever the depth is uncertain.',
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                ),
+              ),
           ],
         ),
       ),

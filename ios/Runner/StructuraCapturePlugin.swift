@@ -1,6 +1,7 @@
 import Foundation
 import Flutter
 import ARKit
+import simd
 import UIKit
 
 /// iOS capture bridge — ARKit LiDAR Scene Reconstruction.
@@ -42,6 +43,20 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// `checkpoint`, cleared by finish/cancel (and by a fresh start). The other
   /// half of the honest `resume()` answer.
   private var checkpointLive = false
+
+  /// The USER pressed pause (the `pause` method). Mirrors the ordinary
+  /// pause/resume lifecycle only; it is NOT the gate for the `resume()` answer
+  /// (that is `checkpointLive`/`sessionRunning`/`lifecyclePaused`). Reset by
+  /// start and by every close path (tearDownSession).
+  private var userPaused = false
+
+  /// Serial background queue for the finish/checkpoint result encoding: the
+  /// mesh fusion + STM1 encode run off the main thread, and a SERIAL queue
+  /// keeps two overlapping finish/checkpoint calls from interleaving (their
+  /// results are delivered in call order). Everything a job reads is a
+  /// value-type snapshot taken on the main thread first (see snapshotForResult).
+  private let encodeQueue = DispatchQueue(label: "structura.capture.encode",
+                                          qos: .userInitiated)
 
   /// Session-quality accumulator (durationMs/trackingMs/trackingLostTransitions/
   /// depthMs/freshDepthFrames — Android SessionStats parity). Serialized into
@@ -139,6 +154,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// grey-scan problem we set out to fix). Bounded, sampled by travel distance.
   private var keyframes: [ColorSampler] = []
   private var lastKeyframePosition: SIMD3<Float>?
+  /// Count cap of the keyframe ring. Each retained keyframe owns a deep
+  /// copy of the frame's Y + CbCr planes (about 4 MB at 1920×1440), so the
+  /// ring holds at most about 96 MB — bounded, not growing with the scan.
   private let maxKeyframes = 24
   /// Set per mode in start(): room 0.35 m, object 0.2 m (finer detail),
   /// outdoor 0.5 m (bigger strides).
@@ -200,6 +218,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       start(arguments: call.arguments as? [String: Any])
       result(nil)
     case "pause":
+      userPaused = true
       sessionRunning = false
       sessionStats.onPause()
       session?.pause()
@@ -210,14 +229,20 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                  state: CaptureState.paused)
       result(nil)
     case "resume":
-      // Two jobs, honestly separated (Android parity): still resumes a
-      // PAUSED session (the ordinary pause/resume lifecycle), and answers the
-      // Dart "Continue scanning" gate — true ONLY when a live checkpoint
-      // session exists AND the ARSession is actually running right now. A
-      // finished/cancelled/lifecycle-suspended capture answers false.
+      // Two jobs, honestly separated (Android parity): answers the Dart
+      // "Continue scanning" gate — true ONLY when a live checkpoint session
+      // exists AND the ARSession is actually running right now (a finished/
+      // cancelled/lifecycle-suspended capture answers false) — and, ONLY when
+      // the call carries `unpause: true` (the explicit Resume button),
+      // re-runs a paused ARSession. A probe (no argument, sent after every
+      // checkpoint) NEVER calls session.run: a session the USER paused stays
+      // paused until they press Resume.
       let live = session != nil && checkpointLive && sessionRunning && !lifecyclePaused
-      if !live && session != nil && !sessionRunning && !lifecyclePaused {
+      let unpause = (call.arguments as? [String: Any])?["unpause"] as? Bool
+        ?? (call.arguments as? Bool) ?? false
+      if unpause && !live && session != nil && !sessionRunning && !lifecyclePaused {
         if let cfg = makeConfig() { session?.run(cfg) }
+        userPaused = false
         sessionRunning = true
         sessionStats.onResume(nowNanos: SessionStats.nowNanos())
         // ARKit needs a moment to re-localise after run(); the next didUpdate
@@ -236,9 +261,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                             details: nil))
         return
       }
-      let payload = buildResult()
+      // Snapshot everything the result needs ON the main thread, then tear the
+      // session down at once: a second finish/cancel during the background
+      // encode sees no open session, and the encoder only ever reads its own
+      // value-type snapshot.
+      let snapshot = snapshotForResult()
       tearDownSession()
-      result(payload)
+      deliverResult(from: snapshot, result)
     case "checkpoint":
       // Same RESULT keys as finish — but the ARSession, the accumulated
       // geometry/anchors and the keep-screen-on flag all stay alive so
@@ -249,9 +278,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                             details: nil))
         return
       }
-      let payload = buildResult()
+      let snapshot = snapshotForResult()
       checkpointLive = true
-      result(payload)
+      deliverResult(from: snapshot, result)
     case "cancel":
       // Close WITHOUT a result: discard everything.
       tearDownSession()
@@ -361,6 +390,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     framesSinceCoverage = 0
     lastSpatial = nil
     checkpointLive = false
+    userPaused = false
     sessionRunning = true
 
     // ── live vectorize + whole-camera-view state (fresh scan) ──────────────
@@ -568,8 +598,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   /// Snapshot a posed color sampler for this frame, evicting the oldest when full
-  /// so memory stays bounded (a ColorSampler copies the small pose + intrinsics;
-  /// it does NOT retain the ARFrame's pixel buffers — it reads them now).
+  /// so memory stays bounded (a ColorSampler deep-copies the frame's Y + CbCr
+  /// planes — several MB each — and never retains the ARFrame itself).
   private func captureKeyframe(frame: ARFrame, at pos: SIMD3<Float>) {
     let sampler = ColorSampler(frame: frame, retainPixels: true)
     keyframes.append(sampler)
@@ -840,29 +870,117 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   // MARK: - Finalize → result map
 
-  /// Build the finish/checkpoint RESULT — identical keys both ways:
-  ///   id, quality, gravityAligned, mesh, pointCloud?, planes?, diagnostics?
-  /// (recordingPath is never present on iOS — frame recording is not ported).
-  /// Used by `checkpoint` as-is (nothing is torn down) and by `finish` before
-  /// tearDownSession().
-  private func buildResult() -> [String: Any] {
+  /// A value-type copy of ONE ARMeshAnchor's geometry, taken on the main
+  /// thread (see snapshotMeshAnchors): the background encode never touches an
+  /// ARKit object, only these plain arrays.
+  private struct MeshAnchorSnapshot {
+    let transform: simd_float4x4
+    /// Anchor-space xyz, 3 floats per vertex (same order as the geometry).
+    let positions: [Float]
+    /// Anchor-space xyz normals, 3 floats per vertex.
+    let normals: [Float]
+    /// The raw face index bytes, exactly as ARKit laid them out
+    /// (`bytesPerIndex` bytes per index, little-endian).
+    let faceBytes: [UInt8]
+    let bytesPerIndex: Int
+  }
+
+  /// Everything a finish/checkpoint RESULT is built from, copied ON THE MAIN
+  /// THREAD before the session state can change again. After this returns,
+  /// the background encoder reads only this snapshot: plain arrays plus
+  /// ColorSampler instances, which are immutable after init (all `let`, deep
+  /// pixel copies) and therefore safe to read from another thread.
+  private struct ResultSnapshot {
+    let samplers: [ColorSampler]
+    let anchors: [MeshAnchorSnapshot]
+    let cloudBlob: Data?
+    let planesJson: String?
+    let diagnosticsJson: String
+  }
+
+  /// Copy the geometry of every accumulated mesh anchor into plain arrays.
+  /// Runs on the main thread; the copies are memcpys of the vertex/normal/
+  /// face buffers, cheap next to the per-vertex colour lookup they feed.
+  private func snapshotMeshAnchors() -> [MeshAnchorSnapshot] {
+    var out: [MeshAnchorSnapshot] = []
+    out.reserveCapacity(meshAnchors.count)
+    for anchor in meshAnchors.values {
+      let geo = anchor.geometry
+      let vBuf = geo.vertices
+      let nBuf = geo.normals
+      let fBuf = geo.faces
+      let vCount = vBuf.count
+      var positions = [Float](repeating: 0, count: vCount * 3)
+      var normals = [Float](repeating: 0, count: vCount * 3)
+      if vCount > 0 {
+        let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+        let nPtr = nBuf.buffer.contents().advanced(by: nBuf.offset)
+        for i in 0..<vCount {
+          let v = vPtr.advanced(by: i * vBuf.stride)
+            .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+          positions[i * 3] = v.0; positions[i * 3 + 1] = v.1; positions[i * 3 + 2] = v.2
+          let n = nPtr.advanced(by: i * nBuf.stride)
+            .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+          normals[i * 3] = n.0; normals[i * 3 + 1] = n.1; normals[i * 3 + 2] = n.2
+        }
+      }
+      let faceByteCount = fBuf.count * fBuf.indexCountPerPrimitive * fBuf.bytesPerIndex
+      var faceBytes = [UInt8](repeating: 0, count: faceByteCount)
+      if faceByteCount > 0 {
+        let fPtr = fBuf.buffer.contents().advanced(by: fBuf.offset)
+        faceBytes.withUnsafeMutableBytes { dst in
+          if let base = dst.baseAddress {
+            base.copyMemory(from: fPtr, byteCount: faceByteCount)
+          }
+        }
+      }
+      out.append(MeshAnchorSnapshot(transform: anchor.transform,
+                                    positions: positions, normals: normals,
+                                    faceBytes: faceBytes, bytesPerIndex: fBuf.bytesPerIndex))
+    }
+    return out
+  }
+
+  /// Take the result snapshot on the main thread (main thread only).
+  private func snapshotForResult() -> ResultSnapshot {
     // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
     // view that saw it), not just the last frame — so the entire space is colored,
     // not only the final field of view. Falls back to lastFrame if no keyframes.
     var samplers = keyframes
     if samplers.isEmpty, let f = lastFrame { samplers = [ColorSampler(frame: f, retainPixels: true)] }
-    let meshBlob = fuseMeshToBlob(samplers: samplers)
+    // The point cloud reads the retained frame's depth pixel buffers and a
+    // live (non-retained) ColorSampler, so it is fused HERE, on the main
+    // thread, exactly as before; only the mesh fusion moves to the background.
     let cloudBlob = lastFrame.flatMap { fuseCloudToBlob(frame: $0) }
-    var result: [String: Any] = [
-      "id": UUID().uuidString,
-      "quality": "lidar",
-      "gravityAligned": true, // ARKit world Y is gravity-aligned
-      "mesh": FlutterStandardTypedData(bytes: meshBlob),
-    ]
-    if let cloudBlob { result["pointCloud"] = FlutterStandardTypedData(bytes: cloudBlob) }
-    if let planesJson = buildPlanesJson() { result["planes"] = planesJson }
-    result["diagnostics"] = buildDiagnosticsJson()
-    return result
+    return ResultSnapshot(samplers: samplers,
+                          anchors: snapshotMeshAnchors(),
+                          cloudBlob: cloudBlob,
+                          planesJson: buildPlanesJson(),
+                          diagnosticsJson: buildDiagnosticsJson())
+  }
+
+  /// Fuse + encode the mesh snapshot on `encodeQueue`, then answer the method
+  /// call on the main thread with the same result map as before:
+  ///   id, quality, gravityAligned, mesh, pointCloud?, planes?, diagnostics
+  /// (recordingPath is never present on iOS — frame recording is not ported).
+  private func deliverResult(from snapshot: ResultSnapshot, _ result: @escaping FlutterResult) {
+    encodeQueue.async { [self] in
+      let meshBlob = fuseMeshToBlob(samplers: snapshot.samplers, anchors: snapshot.anchors)
+      DispatchQueue.main.async {
+        var map: [String: Any] = [
+          "id": UUID().uuidString,
+          "quality": "lidar",
+          "gravityAligned": true, // ARKit world Y is gravity-aligned
+          "mesh": FlutterStandardTypedData(bytes: meshBlob),
+        ]
+        if let cloudBlob = snapshot.cloudBlob {
+          map["pointCloud"] = FlutterStandardTypedData(bytes: cloudBlob)
+        }
+        if let planesJson = snapshot.planesJson { map["planes"] = planesJson }
+        map["diagnostics"] = snapshot.diagnosticsJson
+        result(map)
+      }
+    }
   }
 
   /// Close everything: the ARSession, the accumulated geometry/anchors, the
@@ -877,6 +995,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     keyframes.removeAll()
     lastKeyframePosition = nil
     checkpointLive = false
+    userPaused = false
     sessionRunning = false
     lastState = nil
     // Live state dies with the session: no snapshot, no features, no
@@ -985,12 +1104,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         "\"sessionStats\":\(sessionStats.toJson())}"
   }
 
-  /// Concatenate every ARMeshAnchor's geometry (transformed to world space) into
+  /// Concatenate every mesh anchor's geometry (transformed to world space) into
   /// the STM1 layout the Dart MeshCodec decodes. Normals always included. Each
   /// vertex is colored by the BEST keyframe that saw it (in front, in-frame,
   /// facing the camera, nearest) — so the whole space gets color, not just the
   /// last view. A vertex no keyframe saw stays neutral grey (honest, not invented).
-  private func fuseMeshToBlob(samplers: [ColorSampler]) -> Data {
+  ///
+  /// Pure function of its arguments (runs on `encodeQueue`, off the main
+  /// thread): it reads nothing but the snapshot arrays and the immutable
+  /// ColorSampler instances handed to it.
+  private func fuseMeshToBlob(samplers: [ColorSampler], anchors: [MeshAnchorSnapshot]) -> Data {
     var positions: [Float] = []
     var normals: [Float] = []
     var colors: [UInt8] = []
@@ -998,25 +1121,19 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     var base: UInt32 = 0
     let wantColor = !samplers.isEmpty
 
-    for anchor in meshAnchors.values {
-      let geo = anchor.geometry
+    for anchor in anchors {
       let transform = anchor.transform
-      let vBuf = geo.vertices
-      let nBuf = geo.normals
-      let vCount = vBuf.count
-
-      let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
-      let nPtr = nBuf.buffer.contents().advanced(by: nBuf.offset)
+      let vCount = anchor.positions.count / 3
 
       for i in 0..<vCount {
-        let v = vPtr.advanced(by: i * vBuf.stride)
-          .assumingMemoryBound(to: (Float, Float, Float).self).pointee
-        let world = transform * SIMD4<Float>(v.0, v.1, v.2, 1)
+        let v = SIMD3<Float>(anchor.positions[i * 3], anchor.positions[i * 3 + 1],
+                             anchor.positions[i * 3 + 2])
+        let world = transform * SIMD4<Float>(v.x, v.y, v.z, 1)
         positions.append(world.x); positions.append(world.y); positions.append(world.z)
 
-        let n = nPtr.advanced(by: i * nBuf.stride)
-          .assumingMemoryBound(to: (Float, Float, Float).self).pointee
-        let wn = transform * SIMD4<Float>(n.0, n.1, n.2, 0)
+        let n = SIMD3<Float>(anchor.normals[i * 3], anchor.normals[i * 3 + 1],
+                             anchor.normals[i * 3 + 2])
+        let wn = transform * SIMD4<Float>(n.x, n.y, n.z, 0)
         normals.append(wn.x); normals.append(wn.y); normals.append(wn.z)
 
         if wantColor {
@@ -1027,14 +1144,30 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         }
       }
 
-      // faces: geometry.faces is a triangle index buffer (UInt32 typically)
-      let faces = geo.faces
-      let idxPtr = faces.buffer.contents()
-      let idxCount = faces.count * faces.indexCountPerPrimitive
-      for i in 0..<idxCount {
-        let idx = idxPtr.advanced(by: i * faces.bytesPerIndex)
-          .assumingMemoryBound(to: UInt32.self).pointee
-        indices.append(base + idx)
+      // faces: geometry.faces is a triangle index buffer whose index width is
+      // `bytesPerIndex` — 4 (UInt32), 2 (UInt16) or 1 (UInt8) byte(s) per
+      // index. The bytes are assembled little-endian explicitly, so no
+      // alignment assumption is made. Any OTHER width is unknown terrain:
+      // this anchor's faces are skipped (its vertices stay valid; the next
+      // anchor's indices still start at its own vertex base).
+      let bpi = anchor.bytesPerIndex
+      if bpi == 4 || bpi == 2 || bpi == 1 {
+        let b = anchor.faceBytes
+        let idxCount = b.count / bpi
+        for i in 0..<idxCount {
+          let o = i * bpi
+          let idx: UInt32
+          switch bpi {
+          case 4:
+            idx = UInt32(b[o]) | (UInt32(b[o + 1]) << 8)
+              | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+          case 2:
+            idx = UInt32(b[o]) | (UInt32(b[o + 1]) << 8)
+          default:
+            idx = UInt32(b[o])
+          }
+          indices.append(base + idx)
+        }
       }
       base += UInt32(vCount)
     }
@@ -1064,24 +1197,28 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   /// STM1 blob: magic, vCount, iCount, flags, positions, normals, [colors], indices.
+  /// Written into ONE preallocated byte array by index (no per-element append).
   private func encodeStm1(positions: [Float], normals: [Float],
                           colors: [UInt8]?, indices: [UInt32]) -> Data {
     let vCount = UInt32(positions.count / 3)
     let iCount = UInt32(indices.count)
     var flags: UInt32 = 0x1 // bit0 = has normals
     if colors != nil { flags |= 0x2 } // bit1 = has colors
-    var data = Data()
-    func put32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
-    func putF(_ v: Float) { var x = v.bitPattern.littleEndian; data.append(Data(bytes: &x, count: 4)) }
-    put32(0x53544D31) // 'STM1'
-    put32(vCount)
-    put32(iCount)
-    put32(flags)
-    for f in positions { putF(f) }
-    for f in normals { putF(f) }
-    if let colors { data.append(contentsOf: colors) }
-    for i in indices { put32(i) }
-    return data
+    var bytes = [UInt8](repeating: 0, count: 16 + (positions.count + normals.count) * 4
+                                      + (colors?.count ?? 0) + indices.count * 4)
+    var o = 0
+    putLe32(0x53544D31, into: &bytes, at: o); o += 4 // 'STM1'
+    putLe32(vCount, into: &bytes, at: o); o += 4
+    putLe32(iCount, into: &bytes, at: o); o += 4
+    putLe32(flags, into: &bytes, at: o); o += 4
+    for f in positions { putLe32(f.bitPattern, into: &bytes, at: o); o += 4 }
+    for f in normals { putLe32(f.bitPattern, into: &bytes, at: o); o += 4 }
+    if let colors {
+      for (k, c) in colors.enumerated() { bytes[o + k] = c }
+      o += colors.count
+    }
+    for i in indices { putLe32(i, into: &bytes, at: o); o += 4 }
+    return Data(bytes)
   }
 
   // MARK: - Point cloud (STC1) from sceneDepth
@@ -1159,20 +1296,32 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   /// STC1 blob: magic, pCount, flags, positions, [colors], [confidence].
+  /// Written into ONE preallocated byte array by index (no per-element append).
   private func encodeStc1(positions: [Float], colors: [UInt8], confidence: [Float]) -> Data {
     let pCount = UInt32(positions.count / 3)
     let flags: UInt32 = 0x1 | 0x2 // bit0 colors, bit1 confidence
-    var data = Data()
-    func put32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
-    func putF(_ v: Float) { var x = v.bitPattern.littleEndian; data.append(Data(bytes: &x, count: 4)) }
-    put32(0x53544331) // 'STC1'
-    put32(pCount)
-    put32(flags)
-    for f in positions { putF(f) }
-    data.append(contentsOf: colors)
-    for c in confidence { putF(c) }
-    return data
+    var bytes = [UInt8](repeating: 0, count: 12 + positions.count * 4
+                                      + colors.count + confidence.count * 4)
+    var o = 0
+    putLe32(0x53544331, into: &bytes, at: o); o += 4 // 'STC1'
+    putLe32(pCount, into: &bytes, at: o); o += 4
+    putLe32(flags, into: &bytes, at: o); o += 4
+    for f in positions { putLe32(f.bitPattern, into: &bytes, at: o); o += 4 }
+    for (k, c) in colors.enumerated() { bytes[o + k] = c }
+    o += colors.count
+    for c in confidence { putLe32(c.bitPattern, into: &bytes, at: o); o += 4 }
+    return Data(bytes)
   }
+}
+
+/// Write `value` LITTLE-ENDIAN into the 4 bytes at `offset` of `bytes`
+/// (the wire byte order of the STM1/STC1 blobs, whatever the host is).
+@inline(__always)
+private func putLe32(_ value: UInt32, into bytes: inout [UInt8], at offset: Int) {
+  bytes[offset] = UInt8(truncatingIfNeeded: value)
+  bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+  bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+  bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
 }
 
 /// Samples a captured camera frame (YCbCr) at a projected world point, returning
@@ -1182,8 +1331,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 /// true` and it DEEP-COPIES the Y + CbCr planes at init (into `Data`) plus the
 /// pose/intrinsics it needs, so it never touches the ARFrame again. This is
 /// essential — ARKit recycles a frame's pixel buffers, so holding an ARFrame
-/// across delegate callbacks would read freed memory / crash. The copy is small
-/// (~a few MB per keyframe, bounded by maxKeyframes).
+/// across delegate callbacks would read freed memory / crash. The copy is a
+/// few MB per keyframe (the full Y + CbCr planes — the sampler reads both, so
+/// neither can be dropped), bounded by the keyframe count cap.
 @available(iOS 13.4, *)
 final class ColorSampler {
   private let width: Int

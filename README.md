@@ -7,7 +7,7 @@ data, and export to every tool you use.** One app, both platforms — iPhone
 > Point your phone at a room, a building facade, a machine, a sculpture. Structura
 > reconstructs a real, measured 3D mesh on-device — no cloud, no account — then
 > lets you trim it, decimate it, measure it, and share it as OBJ, glTF/GLB,
-> PLY, or STL.
+> PLY, LAS, E57, IFC or STL.
 
 ---
 
@@ -37,7 +37,7 @@ never faked, on-device and private by default.
 | **Optimize** | Decimate (quadric edge-collapse), remove floating islands, fill small holes, weld duplicate verts, cap texture size — with a live triangle/size budget. |
 | **Measure** | Tap two points for a distance; area + bounding-box dimensions of the whole scan. |
 | **Review** | Post-capture 3D/Report review: inspect the mesh, read the measured capture report (session stats, frames, planes), and keep, re-scan, or discard. |
-| **Export** | **OBJ (+MTL) · glTF/GLB · binary PLY · STL · DXF** (planes as CAD 3DFACE). USDZ is **not implemented** — the native `structura/export` channel has no handler on either platform. |
+| **Export** | **OBJ (+MTL) · glTF/GLB · binary PLY (mesh or point cloud) · STL · DXF** (planes as CAD 3DFACE) · **LAS 1.4** (point cloud) · **E57** (ASTM E2807 point cloud) · **IFC 4x3** (fitted planes as building elements) · **PDF scan report**. USDZ is **not implemented** — the native `structura/export` channel has no handler on either platform, so "View in AR" is unavailable too. |
 | **Share** | System share sheet to any app, **plus save a render straight to Photos.** |
 
 Everything runs **on-device and offline.** Nothing is uploaded.
@@ -48,7 +48,7 @@ Everything runs **on-device and offline.** Nothing is uploaded.
 |--|-----|---------|
 | Capture API | ARKit Scene Reconstruction (LiDAR) | ARCore Depth API (ToF where present, depth-from-motion otherwise) |
 | Best devices | iPhone Pro / iPad Pro (LiDAR) | Pixel / Samsung with depth; ARCore-supported phones |
-| Min OS | Not pinned in this repository (there is no Xcode project; the Swift code is written against iOS 13.4+ APIs) | Android 7.0 (API 24 — `minSdk` in `android/app/build.gradle`) |
+| Min OS | iOS 14.0 (`IPHONEOS_DEPLOYMENT_TARGET` in `ios/Runner.xcodeproj/project.pbxproj`); LiDAR scene capture needs a LiDAR device | Android 7.0 (API 24 — `minSdk` in `android/app/build.gradle`) |
 
 > **USDZ / "View in AR" today:** the native `structura/export` USDZ converter has
 > no implementation on either platform, so USDZ export is not available and
@@ -103,9 +103,12 @@ device with a depth sensor.
 
 ## Privacy
 
-On-device only. No account, no analytics, no network calls for capture or
-processing. Camera + depth are used solely to build your scan; Photos access is
-only used when *you* save an export. See [`PRIVACY.md`](PRIVACY.md).
+On-device only. No account, no analytics, no network code in Structura itself
+for capture or processing. Camera + depth are used solely to build your scan;
+Photos access is only used when *you* save an export. On Android, starting a
+scan lets Google Play Services for AR check that it is installed and up to
+date, and may open Google Play to install or update it; that is a Google
+component. See [`PRIVACY.md`](PRIVACY.md).
 
 ## License
 

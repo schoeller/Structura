@@ -263,6 +263,48 @@ void main() {
     expect(latin1.decode(bytes), isNot(contains('\u2014')));
   });
 
+  test('non-Latin scan names print as visible \\uXXXX escapes, never as '
+      'blank boxes and never as an exception', () async {
+    // The bundled font only draws WinAnsi: CJK, Cyrillic, Arabic and emoji
+    // used to be laid out as the empty .notdef box, silently dropping the
+    // name from the printed report. package:pdf draws one word per text
+    // operator, so the words are joined back with spaces.
+    final cjk = pdfWords(await buildUncompressed(makeScan()..name = '浴室 2'))
+        .join(' ');
+    expect(cjk, contains(r'Scan: \u6D74\u5BA4 2'));
+    expect(
+      cjk.codeUnits.any((c) => c > 0xFF),
+      isFalse,
+      reason: 'nothing outside latin1 reaches the content streams',
+    );
+
+    final emoji =
+        pdfWords(await buildUncompressed(makeScan()..name = 'House 🏠'))
+            .join(' ');
+    // Supplementary-plane code point → \u{X} (the surrogate pair is one rune).
+    expect(emoji, contains(r'Scan: House \u{1F3E0}'));
+    expect(
+      emoji,
+      isNot(contains(r'\uD83C')),
+      reason: 'not escaped as two surrogates',
+    );
+
+    // A mixed name: every undrawable code point escaped, the rest verbatim.
+    final mixed = pdfWords(
+      await buildUncompressed(makeScan()..name = 'Скан-🧪 测试'),
+    ).join(' ');
+    expect(mixed, contains(r'\u0421\u043A\u0430\u043D-\u{1F9EA} \u6D4B\u8BD5'));
+  });
+
+  test('names the font CAN draw (Latin-1) still print as their glyphs',
+      () async {
+    final words =
+        pdfWords(await buildUncompressed(makeScan()..name = 'Café Ø° ±5'));
+    // é, Ø, ° and ± are WinAnsi: present as their latin1 bytes, not escaped.
+    expect(words, containsAll(['Caf\xE9', '\xD8\xB0', '\xB15']));
+    expect(words.where((w) => w.contains(r'\u')), isEmpty);
+  });
+
   test('the preset line ("Captured as …") and voxel fill print when measured',
       () async {
     final scan = makeScan(

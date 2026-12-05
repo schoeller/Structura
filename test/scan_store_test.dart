@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/model/scan.dart';
 import 'package:structura/storage/scan_store.dart';
@@ -265,6 +266,270 @@ void main() {
     );
     expect((await ScanStore.load('test-1')).primitives, isNull);
   });
+
+  group('scan.json is written atomically', () {
+    Future<File> metaFile() async =>
+        File('${(await ScanStore.root()).path}/test-1/scan.json');
+    File tmpFile(Directory root) => File('${root.path}/test-1/scan.json.tmp');
+
+    test('save lands the metadata via a temp file + rename: no .tmp is left '
+        'behind and nothing else in the directory changed', () async {
+      await ScanStore.save(makeScan());
+      expect(tmpFile(tmp).existsSync(), isFalse);
+      final names = Directory(p.join(tmp.path, 'test-1'))
+          .listSync()
+          .map((e) => e.path.split(Platform.pathSeparator).last)
+          .toSet();
+      // Only the files a save is documented to write — no temp leftovers.
+      const written = {
+        'mesh.stm1',
+        'cloud.stc1',
+        'thumb.png',
+        'scan.json',
+        'scan.geojson',
+      };
+      expect(names.difference(written), isEmpty);
+      expect((await ScanStore.load('test-1')).name, 'Test scan');
+    });
+
+    test('rename also leaves no temp file behind', () async {
+      await ScanStore.save(makeScan());
+      await ScanStore.rename('test-1', 'Renamed');
+      expect(tmpFile(tmp).existsSync(), isFalse);
+      expect((await ScanStore.load('test-1')).name, 'Renamed');
+    });
+
+    test('when the temp file cannot be written, the direct write takes over '
+        '(the metadata still lands, no partial temp file survives)', () async {
+      await ScanStore.save(makeScan());
+      await IOOverrides.runZoned(
+        () => ScanStore.rename('test-1', 'Fallback name'),
+        createFile: (path) => _FlakyFile(
+          path,
+          failWrites: (p) => p.endsWith('scan.json.tmp'),
+        ),
+      );
+      final j = json.decode(await (await metaFile()).readAsString());
+      expect(j['name'], 'Fallback name');
+      expect(tmpFile(tmp).existsSync(), isFalse);
+    });
+
+    test('a write that fails entirely leaves the previous scan.json intact '
+        'and surfaces the I/O error to the caller', () async {
+      await ScanStore.save(makeScan());
+      final before = await (await metaFile()).readAsString();
+
+      // Both the temp write and the fallback write fail — as on a full disk.
+      await expectLater(
+        IOOverrides.runZoned(
+          () => ScanStore.save(makeScan()..name = 'Never written'),
+          createFile: (path) => _FlakyFile(
+            path,
+            failWrites: (p) => p.contains('scan.json'),
+          ),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final after = await (await metaFile()).readAsString();
+      expect(after, before, reason: 'the previous metadata is untouched');
+      expect(tmpFile(tmp).existsSync(), isFalse);
+      final list = await ScanStore.list();
+      expect(list.single.name, 'Test scan');
+    });
+  });
+
+  group('never-throw contract', () {
+    test('renaming a scan whose scan.json is corrupt does not throw and '
+        'leaves the file as it was', () async {
+      await ScanStore.save(makeScan());
+      final meta = File('${(await ScanStore.root()).path}/test-1/scan.json');
+      const corrupt = '{ not json';
+      await meta.writeAsString(corrupt, flush: true);
+
+      await ScanStore.rename('test-1', 'Renamed'); // must not throw
+
+      expect(
+        await meta.readAsString(),
+        corrupt,
+        reason: 'a corrupt file is never rewritten into a half-true scan',
+      );
+      expect(
+        File(p.join((await ScanStore.root()).path, 'test-1', 'scan.json.tmp'))
+            .existsSync(),
+        isFalse,
+      );
+    });
+
+    test('renaming a scan.json that is valid JSON but not an object does not '
+        'throw either', () async {
+      await ScanStore.save(makeScan());
+      final meta = File('${(await ScanStore.root()).path}/test-1/scan.json');
+      await meta.writeAsString('[1, 2, 3]', flush: true);
+      await ScanStore.rename('test-1', 'Renamed');
+      expect(await meta.readAsString(), '[1, 2, 3]');
+    });
+
+    test('a corrupt scan.geojson does not undo the rename', () async {
+      await ScanStore.save(makeScan());
+      final geo = File('${(await ScanStore.root()).path}/test-1/scan.geojson');
+      await geo.writeAsString('not json', flush: true);
+      await ScanStore.rename('test-1', 'Renamed');
+      expect((await ScanStore.load('test-1')).name, 'Renamed');
+      expect(await geo.readAsString(), 'not json');
+    });
+
+    test('a blob header declaring 0xFFFFFFFF points fails typed, before any '
+        'allocation (mesh and cloud)', () {
+      // 16 bytes: a whole STM1 header and nothing else.
+      final meshHeader = ByteData(16)
+        ..setUint32(0, MeshCodec.meshMagic, Endian.little)
+        ..setUint32(4, 0xFFFFFFFF, Endian.little) // vCount
+        ..setUint32(8, 0xFFFFFFFF, Endian.little) // iCount
+        ..setUint32(12, 0, Endian.little); // flags
+      expect(
+        () => MeshCodec.decodeMesh(meshHeader.buffer.asUint8List()),
+        throwsA(
+          isA<FormatException>()
+              .having(
+                (e) => e.message,
+                'message',
+                contains('truncated mesh blob'),
+              )
+              .having((e) => e.message, 'count', contains('4294967295')),
+        ),
+      );
+
+      final cloudHeader = ByteData(12)
+        ..setUint32(0, MeshCodec.cloudMagic, Endian.little)
+        ..setUint32(4, 0xFFFFFFFF, Endian.little) // pCount
+        ..setUint32(8, 3, Endian.little); // colours + confidence
+      expect(
+        () => MeshCodec.decodeCloud(cloudHeader.buffer.asUint8List()),
+        throwsA(
+          isA<FormatException>()
+              .having(
+                (e) => e.message,
+                'message',
+                contains('truncated cloud blob'),
+              )
+              .having((e) => e.message, 'count', contains('4294967295')),
+        ),
+      );
+    });
+
+    test('the flag bits widen the expected length: a blob that only fits the '
+        'positions is still rejected when normals/colours are declared', () {
+      // 1 vertex, 0 indices, flags = normals + colours → 16 + 12 + 12 + 4
+      // bytes needed; the blob carries only the header + 12 positions bytes.
+      final short = ByteData(28)
+        ..setUint32(0, MeshCodec.meshMagic, Endian.little)
+        ..setUint32(4, 1, Endian.little)
+        ..setUint32(8, 0, Endian.little)
+        ..setUint32(12, 3, Endian.little);
+      expect(
+        () => MeshCodec.decodeMesh(short.buffer.asUint8List()),
+        throwsA(isA<FormatException>()),
+      );
+      // Same counts, no flags → exactly the blob's length: decodes.
+      short.setUint32(12, 0, Endian.little);
+      expect(MeshCodec.decodeMesh(short.buffer.asUint8List()).vertexCount, 1);
+    });
+
+    test('such a header on disk degrades to an empty mesh / null cloud on '
+        'load, exactly like a truncated blob', () async {
+      await ScanStore.save(makeScan());
+      final dir = Directory('${(await ScanStore.root()).path}/test-1');
+      final hostile = ByteData(16)
+        ..setUint32(0, MeshCodec.meshMagic, Endian.little)
+        ..setUint32(4, 0xFFFFFFFF, Endian.little)
+        ..setUint32(8, 0, Endian.little)
+        ..setUint32(12, 0, Endian.little);
+      await File('${dir.path}/mesh.stm1')
+          .writeAsBytes(hostile.buffer.asUint8List(), flush: true);
+      await File('${dir.path}/cloud.stc1').writeAsBytes(
+        hostile.buffer.asUint8List().sublist(0, 12),
+        flush: true,
+      );
+
+      final loaded = await ScanStore.load('test-1'); // must not throw
+      expect(loaded.mesh.vertexCount, 0);
+      expect(loaded.pointCloud, isNull);
+      expect(loaded.name, 'Test scan');
+    });
+  });
+}
+
+/// A [File] whose writes fail on demand (simulates a full disk / a path that
+/// cannot be created), used through [IOOverrides]. Everything else is
+/// forwarded to the real file; an unexpected member is a test bug and throws.
+class _FlakyFile implements File {
+  _FlakyFile(this.path, {required this.failWrites});
+
+  @override
+  final String path;
+  final bool Function(String path) failWrites;
+
+  /// The real file. `File(path)` is intercepted inside the overridden zone
+  /// (and a nested `runZoned` would inherit the outer creators), so it is
+  /// created under a bare [IOOverrides] whose defaults build the real ones.
+  File get _real =>
+      IOOverrides.runWithIOOverrides(() => File(path), _RealIoOverrides());
+
+  void _guard(String op) {
+    if (failWrites(path)) {
+      throw FileSystemException('simulated write failure ($op)', path);
+    }
+  }
+
+  @override
+  Future<File> writeAsString(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) async {
+    _guard('writeAsString');
+    return _real.writeAsString(
+      contents,
+      mode: mode,
+      encoding: encoding,
+      flush: flush,
+    );
+  }
+
+  @override
+  Future<File> writeAsBytes(
+    List<int> bytes, {
+    FileMode mode = FileMode.write,
+    bool flush = false,
+  }) async {
+    _guard('writeAsBytes');
+    return _real.writeAsBytes(bytes, mode: mode, flush: flush);
+  }
+
+  @override
+  Future<bool> exists() => _real.exists();
+
+  @override
+  Future<File> rename(String newPath) async {
+    _guard('rename');
+    return _real.rename(newPath);
+  }
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) async {
+    _guard('delete');
+    return _real.delete(recursive: recursive);
+  }
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) =>
+      _real.readAsString(encoding: encoding);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw StateError('_FlakyFile does not forward ${invocation.memberName}');
 }
 
 /// A minimal fitted object, shaped like the fitter's output (only the fields
@@ -309,3 +574,7 @@ extension on Scan {
         geo: geo,
       );
 }
+
+/// An [IOOverrides] with every default: `File(path)` under it is the real
+/// file, whatever the surrounding zone intercepts.
+class _RealIoOverrides extends IOOverrides {}

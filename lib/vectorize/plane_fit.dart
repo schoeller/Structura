@@ -373,11 +373,26 @@ PlaneFitResult fitPlanes(
   // level whenever one low surface dominates the vertex count. The lower
   // and upper QUARTERS of the same range bound the drift-wall band: a
   // plane classed there is neither a floor nor a ceiling candidate.
-  final (boundsMin, boundsMax) = mesh.bounds();
-  final midHeight = (boundsMin.y + boundsMax.y) / 2;
-  final heightRange = boundsMax.y - boundsMin.y;
-  final lowerQuarter = boundsMin.y + heightRange / 4;
-  final upperQuarter = boundsMax.y - heightRange / 4;
+  //
+  // The bounds read FINITE heights only. One ±Inf y (a stray vertex of a
+  // bad frame) would otherwise make the range and with it the mid-height
+  // infinite: a ceiling then fails "at or above mid-height" and passes
+  // "below it", so it classed as ground (and with −∞ the floor as
+  // ceiling). Fewer than 3 finite points leave nothing to class by height:
+  // no objects, as in the degenerate paths above.
+  final (minY, maxY, finiteCount) = _finiteHeightBounds(mesh.positions);
+  if (finiteCount < 3) {
+    return PlaneFitResult(
+      objects: const [],
+      pointCount: pointCount,
+      unclaimedPointCount: pointCount,
+      voxelSizeMeters: o.voxelSizeMeters,
+    );
+  }
+  final midHeight = (minY + maxY) / 2;
+  final heightRange = maxY - minY;
+  final lowerQuarter = minY + heightRange / 4;
+  final upperQuarter = maxY - heightRange / 4;
   // The height-band classing boundaries, applied only after every exact
   // tilt rule has failed: the BOTTOM band is the lowest
   // [PlaneFitOptions.heightBandGroundFraction] of the range, the TOP band
@@ -388,9 +403,9 @@ PlaneFitResult fitPlanes(
   // cannot: a ceiling is the room's TOP surface even where it slopes, a
   // floor its BOTTOM surface.
   final groundBandTopY =
-      boundsMin.y + PlaneFitOptions.heightBandGroundFraction * heightRange;
+      minY + PlaneFitOptions.heightBandGroundFraction * heightRange;
   final ceilingBandBottomY =
-      boundsMax.y - PlaneFitOptions.heightBandCeilingFraction * heightRange;
+      maxY - PlaneFitOptions.heightBandCeilingFraction * heightRange;
 
   // Feature points join the working point set as HIGH-TRUST members: they
   // are appended after the mesh vertices and tagged in [featureMask]. Every
@@ -2155,6 +2170,29 @@ bool _outlinesTouch(_Region a, _Region b, double voxel) {
 }
 
 // ── feature-point helpers ────────────────────────────────────────────────────
+
+/// The mesh's vertical bounds over FINITE heights only: `(minY, maxY,
+/// count)` where [count] is how many vertices have a finite y. A vertex
+/// whose y is ±Inf or NaN takes no part in the bounds; without this, one
+/// such vertex makes the height range infinite or NaN, and the mid-height
+/// with it, so near-horizontal planes class by the wrong half (a ceiling
+/// as ground).
+/// With no finite vertex the bounds are `(0, 0, 0)`.
+(double, double, int) _finiteHeightBounds(Float32List positions) {
+  var minY = double.infinity;
+  var maxY = double.negativeInfinity;
+  var count = 0;
+  final n = positions.length ~/ 3;
+  for (var v = 0; v < n; v++) {
+    final y = positions[v * 3 + 1];
+    if (!y.isFinite) continue;
+    count++;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  if (count == 0) return (0, 0, 0);
+  return (minY, maxY, count);
+}
 
 /// Sanitised feature points: finite xyz triples only; a truncated tail and
 /// any non-finite coordinate drop the point. Empty when [raw] is null.
