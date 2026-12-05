@@ -927,7 +927,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       let faceByteCount = fBuf.count * fBuf.indexCountPerPrimitive * fBuf.bytesPerIndex
       var faceBytes = [UInt8](repeating: 0, count: faceByteCount)
       if faceByteCount > 0 {
-        let fPtr = fBuf.buffer.contents().advanced(by: fBuf.offset)
+        // ARGeometryElement has no `offset` (unlike ARGeometrySource): the
+        // index buffer starts at the start of its metal buffer.
+        let fPtr = fBuf.buffer.contents()
         faceBytes.withUnsafeMutableBytes { dst in
           if let base = dst.baseAddress {
             base.copyMemory(from: fPtr, byteCount: faceByteCount)
