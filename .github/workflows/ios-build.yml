@@ -39,6 +39,14 @@ jobs:
       - name: Build (unsigned)
         run: flutter build ios --release --no-codesign
 
+      - name: Full compiler output (only useful when the build failed)
+        if: failure()
+        working-directory: ios
+        run: |
+          xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO build > /tmp/xcodebuild.log 2>&1 || true
+          grep -n -A12 "error:" /tmp/xcodebuild.log | head -120
+
       - name: Package .ipa
         run: |
           rm -rf Payload Structura-ios-unsigned.ipa
