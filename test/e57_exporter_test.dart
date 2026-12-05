@@ -293,7 +293,10 @@ void main() {
   });
 
   group('XML section (§8)', () {
-    final bytes = encodeE57PointCloud(_scan(cloud: _cloud(), geo: _geo()));
+    final bytes = encodeE57PointCloud(
+      _scan(cloud: _cloud(), geo: _geo()),
+      includeLocation: true,
+    );
     final f = _E57File(bytes);
 
     test('starts with the exact XML declaration, no BOM or leading space', () {
@@ -376,6 +379,48 @@ void main() {
     test('un-geotagged scan omits coordinateMetadata', () {
       final plain = _E57File(encodeE57PointCloud(_scan(cloud: _cloud())));
       expect(plain.xml.contains('coordinateMetadata'), isFalse);
+    });
+  });
+
+  group('location is opt-in (same gate as the PDF report / review bundle)',
+      () {
+    test('geotagged scan WITHOUT the flag: no coordinateMetadata, no GPS '
+        'numbers anywhere in the XML', () {
+      final f = _E57File(
+        encodeE57PointCloud(_scan(cloud: _cloud(), geo: _geo())),
+      );
+      expect(f.xml.contains('coordinateMetadata'), isFalse);
+      // The position must not leak through any other element either.
+      expect(f.xml.contains('48.8584'), isFalse, reason: 'latitude');
+      expect(f.xml.contains('2.2945'), isFalse, reason: 'longitude');
+      expect(f.xml.contains('lat='), isFalse);
+      expect(f.xml.contains('EPSG:4979'), isFalse);
+    });
+
+    test('flag OFF on a geotagged scan is byte-identical to an un-geotagged '
+        'export of the same geometry', () {
+      final off = encodeE57PointCloud(_scan(cloud: _cloud(), geo: _geo()));
+      final untagged = encodeE57PointCloud(_scan(cloud: _cloud()));
+      expect(off, untagged);
+    });
+
+    test('flag ON on an un-geotagged scan changes nothing (there is no '
+        'position to write)', () {
+      final on = encodeE57PointCloud(
+        _scan(cloud: _cloud()),
+        includeLocation: true,
+      );
+      expect(on, encodeE57PointCloud(_scan(cloud: _cloud())));
+    });
+
+    test('the flag defaults to OFF', () {
+      final byDefault = encodeE57PointCloud(
+        _scan(cloud: _cloud(), geo: _geo()),
+      );
+      expect(
+        _E57File(byDefault).xml.contains('coordinateMetadata'),
+        isFalse,
+      );
     });
   });
 

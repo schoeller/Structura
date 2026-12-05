@@ -312,13 +312,18 @@ class LiveVectorizeTest {
         assertEquals("flag defaults to OFF", false, fusion.liveVectorize)
         fusion.configure(fusion.settings)
         queue.drain()
+        // A configure publishes ONE empty snapshot: the "new scan, nothing
+        // drawn yet" clear for the renderer's point preview.
+        assertEquals("configure clears the preview", listOf(0), snapshots)
 
         // 65 integrated frames cross the 30-frame snapshot cadence twice.
         repeat(65) { i ->
             assertTrue(fusion.submit(scenePacket(fusion, i % 6)))
             queue.drain()
         }
-        assertEquals("inset snapshots unchanged", 2, snapshots.size)
+        assertEquals("inset snapshots unchanged (plus the configure clear)",
+            listOf(0, snapshots[1], snapshots[2]), snapshots)
+        assertTrue(snapshots.drop(1).all { it > 0 })
         assertEquals("no live events with the flag OFF", 0, live.seqs.size)
     }
 
@@ -334,7 +339,8 @@ class LiveVectorizeTest {
         fusion.livePlanesProvider = { providerPlanes }
         fusion.setLiveSnapshotListener(live)
         var snapshotCount = 0
-        fusion.setSnapshotListener { _, _ -> snapshotCount++ }
+        // Only REAL snapshots count here: the empty configure clear is not one.
+        fusion.setSnapshotListener { _, count -> if (count > 0) snapshotCount++ }
         fusion.liveVectorize = true
         fusion.configure(fusion.settings)
         queue.drain()
@@ -382,5 +388,45 @@ class LiveVectorizeTest {
         }
         assertEquals(listOf(1, 1), live.seqs)
         assertNotNull(live.payloads[1])
+    }
+
+    @Test
+    fun configurePublishesAnEmptyPreviewSnapshot_NeverALiveEvent() {
+        val queue = InlineQueue()
+        val fusion = newFusion(queue)
+        val live = LiveRecorder()
+        val preview = ArrayList<Int>()
+        fusion.liveVectorize = true
+        fusion.setLiveSnapshotListener(live)
+        fusion.setSnapshotListener { data, count ->
+            preview.add(count)
+            if (count == 0) assertTrue(data.isEmpty())
+        }
+        fusion.configure(fusion.settings)
+        queue.drain()
+
+        // The renderer's point preview is told to clear …
+        assertEquals("one empty snapshot per configure", listOf(0), preview)
+        // …and the live sequence is untouched: no event, and the next real
+        // snapshot is still liveSeq 1.
+        assertEquals(emptyList<Int>(), live.seqs)
+        repeat(ScanFusion.liveSnapshotFrames) { i ->
+            assertTrue(fusion.submit(scenePacket(fusion, i % 6)))
+            queue.drain()
+        }
+        assertEquals(listOf(1), live.seqs)
+        assertEquals(listOf(0, preview[1]), preview)
+        assertTrue(preview[1] > 0)
+
+        // Without a surface-preview listener a configure publishes nothing
+        // (and must not throw): the live listener alone is never told.
+        val bareQueue = InlineQueue()
+        val bare = newFusion(bareQueue)
+        val bareLive = LiveRecorder()
+        bare.liveVectorize = true
+        bare.setLiveSnapshotListener(bareLive)
+        bare.configure(bare.settings)
+        bareQueue.drain()
+        assertEquals(emptyList<Int>(), bareLive.seqs)
     }
 }

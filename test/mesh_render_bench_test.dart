@@ -195,4 +195,30 @@ void main() {
     }
     print(rows.join('\n'));
   });
+
+  test('a smaller mesh painted after a larger one is sorted correctly', () {
+    // The depth sort reuses one scratch buffer sized for the largest mesh
+    // painted so far. It must only sort the live prefix: stale entries past
+    // the current triangle count hold indices of the earlier, larger mesh
+    // and used to be sorted into the live slots (RangeError on the index
+    // buffer of the smaller mesh).
+    final big = _heightfield(200); // 80,000 triangles
+    final small = _heightfield(100); // 20,000 triangles
+    MeshRender.prepareTriangles(big, _frameFor(big), mode: ShadeMode.solid);
+    for (final mode in [ShadeMode.solid, ShadeMode.wireframe]) {
+      final batch = MeshRender.prepareTriangles(
+        small,
+        _frameFor(small),
+        mode: mode,
+      );
+      expect(batch.triangleCount, small.triangleCount);
+    }
+    // And the larger one still paints correctly afterwards.
+    final again = MeshRender.prepareTriangles(
+      big,
+      _frameFor(big),
+      mode: ShadeMode.solid,
+    );
+    expect(again.triangleCount, big.triangleCount);
+  });
 }

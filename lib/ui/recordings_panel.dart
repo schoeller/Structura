@@ -24,7 +24,8 @@ typedef RecordingShareHandler = Future<void> Function(
 /// recordings (complete vs salvage-partial, with the meta sidecar's health),
 /// replay a selected recording — optionally BASELINE vs ONE changed setting —
 /// and share/delete. Privacy is stated in place: a recording persistently
-/// stores full-colour camera frames, depth, poses, and session metadata.
+/// stores full-colour camera frames, depth, poses, and session metadata, and
+/// sharing it asks for confirmation first.
 class RecordingsPanel extends StatefulWidget {
   const RecordingsPanel({
     super.key,
@@ -416,7 +417,43 @@ class _RecordingsPanelState extends State<RecordingsPanel> {
     }
   }
 
+  /// True while the share confirmation is up: two taps on Share in the same
+  /// frame must open one dialog and start one share.
+  bool _shareDialogOpen = false;
+
   Future<void> _share(_RecordingEntry e) async {
+    // The recording leaves the device only after an explicit OK: it holds
+    // the camera images of everything the camera saw during that scan, so
+    // the user confirms at the moment of sharing, not just at recording.
+    if (_shareDialogOpen) return;
+    _shareDialogOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Share this recording?'),
+          content: const Text(
+            'The recording contains the camera images and depth frames of '
+            'that scan, along with its session metadata. Anyone you share it '
+            'with can view the camera images.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Share'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _shareDialogOpen = false;
+    }
+    if (confirmed != true || !mounted) return;
     const subject = 'Structura STR1 recording and diagnostics';
     try {
       final extras = <File>[];

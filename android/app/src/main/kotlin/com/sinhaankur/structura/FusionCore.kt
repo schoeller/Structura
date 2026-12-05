@@ -2181,12 +2181,15 @@ object LiveOverlayCodec {
     /** The MethodChannel error code for any rejected overlay payload. */
     const val ERROR_INVALID = "invalid-overlay"
 
-    /** Class codes of the channel contract. */
+    /** Class codes of the channel contract — the values lib/vectorize/
+     *  live_overlay.dart (`_classCode`) sends. A ceiling is its own class (5),
+     *  not an unclassified plane. */
     const val CLASS_GROUND = 0
     const val CLASS_ROAD = 1
     const val CLASS_WALL = 2
     const val CLASS_SHEET_PILE = 3
     const val CLASS_UNCLASSIFIED_PLANE = 4
+    const val CLASS_CEILING = 5
 
     /**
      * The single GLOBAL overlay opacity multiplier — this is where it lives:
@@ -2206,6 +2209,10 @@ object LiveOverlayCodec {
         0x4C / 255f, 0xC2 / 255f, 0xFF / 255f)                       // brand cyan 0x4CC2FF
     val COLOR_SHEET_PILE = floatArrayOf(1.000f, 0.757f, 0.043f)      // amber
     val COLOR_UNCLASSIFIED = floatArrayOf(1f, 1f, 1f)                // white
+    // Ceiling: a light blue-violet — blue dominant with a red lift, so it
+    // reads apart from the wall cyan (green-dominant blue) and from the
+    // unclassified white it used to fall back to.
+    val COLOR_CEILING = floatArrayOf(0.729f, 0.620f, 1.000f)         // blue-violet
 
     /** Colour of one class; ANY unknown code draws as unclassified white. */
     fun classColour(classCode: Int): FloatArray = when (classCode) {
@@ -2213,6 +2220,7 @@ object LiveOverlayCodec {
         CLASS_ROAD -> COLOR_ROAD
         CLASS_WALL -> COLOR_WALL
         CLASS_SHEET_PILE -> COLOR_SHEET_PILE
+        CLASS_CEILING -> COLOR_CEILING
         else -> COLOR_UNCLASSIFIED
     }
 

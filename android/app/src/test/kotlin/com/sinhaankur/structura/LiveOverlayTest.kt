@@ -202,6 +202,38 @@ class LiveOverlayTest {
             LiveOverlayCodec.classColour(LiveOverlayCodec.CLASS_UNCLASSIFIED_PLANE))
         assertRgb(floatArrayOf(1f, 1f, 1f), LiveOverlayCodec.classColour(99))
         assertRgb(floatArrayOf(1f, 1f, 1f), LiveOverlayCodec.classColour(-1))
+        // Ceiling (the code Dart's _classCode sends for a ceiling): a light
+        // blue-violet of its own — no longer the unclassified white, and
+        // clearly apart from the wall cyan and the sheet-pile amber.
+        assertEquals(5, LiveOverlayCodec.CLASS_CEILING)
+        val ceiling = LiveOverlayCodec.classColour(LiveOverlayCodec.CLASS_CEILING)
+        assertRgb(LiveOverlayCodec.COLOR_CEILING, ceiling)
+        assertTrue("blue dominant", ceiling[2] > ceiling[0] && ceiling[2] > ceiling[1])
+        assertTrue("violet: more red than green", ceiling[0] > ceiling[1])
+        assertTrue("light", ceiling[1] > 0.5f)
+        assertRgb(floatArrayOf(1f, 1f, 1f), LiveOverlayCodec.classColour(6))
+        val wall = LiveOverlayCodec.classColour(LiveOverlayCodec.CLASS_WALL)
+        assertTrue("distinct from the wall cyan",
+            (ceiling[0] - wall[0]) * (ceiling[0] - wall[0]) +
+                (ceiling[1] - wall[1]) * (ceiling[1] - wall[1]) +
+                (ceiling[2] - wall[2]) * (ceiling[2] - wall[2]) > 0.1f)
+        val amber = LiveOverlayCodec.classColour(LiveOverlayCodec.CLASS_SHEET_PILE)
+        assertTrue("distinct from the sheet-pile amber",
+            (ceiling[0] - amber[0]) * (ceiling[0] - amber[0]) +
+                (ceiling[1] - amber[1]) * (ceiling[1] - amber[1]) +
+                (ceiling[2] - amber[2]) * (ceiling[2] - amber[2]) > 0.1f)
+    }
+
+    @Test
+    fun ceilingClassCodeIsAcceptedByTheOverlayPayload() {
+        // Code 5 is a valid class: the strict payload parser must not reject it.
+        val snapshot = LiveOverlayCodec.parse(
+            points = floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f),
+            counts = intArrayOf(3),
+            classCodes = intArrayOf(LiveOverlayCodec.CLASS_CEILING),
+            alphas = floatArrayOf(0.8f),
+        )
+        assertEquals(LiveOverlayCodec.CLASS_CEILING, snapshot.classCodes.single())
     }
 
     @Test

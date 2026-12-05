@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -91,11 +92,28 @@ void main() {
     polygonVertices: 4,
   );
 
-  Scan scan({bool mesh = true, bool cloud = true, bool planes = true}) => Scan(
+  final geo = ScanGeo(
+    latitude: 48.8584,
+    longitude: 2.2945,
+    altitude: 33.0,
+    horizontalAccuracy: 4.0,
+    headingDegrees: 90,
+    worldYawOffsetDegrees: 90,
+    capturedAt: DateTime(2026, 1, 1),
+  );
+
+  Scan scan({
+    bool mesh = true,
+    bool cloud = true,
+    bool planes = true,
+    ScanGeo? geo,
+  }) =>
+      Scan(
         id: 'viewer-export-test',
         createdAt: DateTime(2026, 1, 1),
         quality: CaptureQuality.depthFromMotion,
         name: 'Viewer Export Probe',
+        geo: geo,
         mesh: mesh
             ? MeshData(
                 positions: Float32List.fromList(
@@ -119,6 +137,9 @@ void main() {
     required Scan scan,
     required String option,
     ArService? ar,
+    /// Runs after the option row was tapped — before the wait for the share
+    /// call — so a test can answer an intermediate dialog.
+    Future<void> Function()? afterTap,
   }) async {
     sharedCalls.clear();
     await tester.pumpWidget(
@@ -136,6 +157,8 @@ void main() {
     await tester.ensureVisible(find.text(option));
     await tester.pumpAndSettle();
     await tester.tap(find.text(option));
+    await tester.pumpAndSettle();
+    await afterTap?.call();
     // The export chain interleaves fake-time platform-channel round-trips
     // (path_provider, the share mock) with REAL file I/O — neither completes
     // alone, so alternate fake pumps and real-time windows until the mocked
@@ -470,6 +493,174 @@ void main() {
         'IFCBUILDINGELEMENTPROXY'.allMatches(text).length,
         2,
         reason: 'one element per structural plane',
+      );
+    });
+  });
+
+  group('location is opt-in for E57 and IFC (same ask as the PDF report)', () {
+    const e57 = 'E57 point cloud (.e57)';
+    const ifc = 'IFC 4x3 planes (.ifc)';
+
+    final ask = find.text('Include GPS location');
+
+    /// Waits for the share call after the ask was answered.
+    Future<Map<String, dynamic>> settle(WidgetTester tester) async {
+      await tester.runAsync(() async {
+        var waited = 0;
+        while (sharedCalls.isEmpty && waited < 400) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(sharedCalls, isNotEmpty, reason: 'a file must be shared');
+      return sharedCalls.first;
+    }
+
+    /// The shared file as text. latin1 on purpose: E57 is a binary container
+    /// whose XML section is ASCII, so byte-preserving decoding shows it.
+    String textOf(Map<String, dynamic> call) => latin1.decode(
+          File((call['paths']! as List).first as String).readAsBytesSync(),
+        );
+
+    testWidgets('geotagged scan, E57: the ask appears with the switch OFF and '
+        'the default export carries no position', (tester) async {
+      var call = <String, dynamic>{};
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: e57,
+        afterTap: () async {
+          expect(ask, findsOneWidget);
+          expect(find.text('Export $e57'), findsOneWidget);
+          expect(
+            tester.widget<Switch>(find.byType(Switch)).value,
+            isFalse,
+            reason: 'default OFF',
+          );
+          await tester.tap(find.text('Export file'));
+          await tester.pumpAndSettle();
+          call = await settle(tester);
+        },
+      );
+      final text = textOf(call);
+      expect(text, isNot(contains('coordinateMetadata')));
+      expect(text, isNot(contains('48.8584')));
+      expect(text, isNot(contains('2.2945')));
+    });
+
+    testWidgets('geotagged scan, E57, switch ON: coordinateMetadata carries '
+        'the GPS origin', (tester) async {
+      var call = <String, dynamic>{};
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: e57,
+        afterTap: () async {
+          expect(ask, findsOneWidget);
+          await tester.tap(find.byType(Switch));
+          await tester.pumpAndSettle();
+          expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+          await tester.tap(find.text('Export file'));
+          await tester.pumpAndSettle();
+          call = await settle(tester);
+        },
+      );
+      final text = textOf(call);
+      expect(text, contains('coordinateMetadata'));
+      expect(text, contains('lat=48.8584'));
+    });
+
+    testWidgets('geotagged scan, IFC: OFF → no IfcSite, ON → IfcSite',
+        (tester) async {
+      var call = <String, dynamic>{};
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: ifc,
+        afterTap: () async {
+          expect(ask, findsOneWidget);
+          expect(find.text('Export $ifc'), findsOneWidget);
+          await tester.tap(find.text('Export file'));
+          await tester.pumpAndSettle();
+          call = await settle(tester);
+        },
+      );
+      expect(textOf(call), isNot(contains('IFCSITE(')));
+
+      sharedCalls.clear();
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: ifc,
+        afterTap: () async {
+          expect(ask, findsOneWidget);
+          await tester.tap(find.byType(Switch));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export file'));
+          await tester.pumpAndSettle();
+          call = await settle(tester);
+        },
+      );
+      expect(textOf(call), contains('IFCSITE('));
+    });
+
+    testWidgets('dismissing the ask exports nothing', (tester) async {
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: e57,
+        afterTap: () async {
+          expect(ask, findsOneWidget);
+          await tester.tap(find.byTooltip('Close'));
+          await tester.pumpAndSettle();
+          expect(ask, findsNothing);
+          // Give a wrongful export the chance to surface.
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 300)),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            sharedCalls,
+            isEmpty,
+            reason: 'a dismissed ask must not share a file',
+          );
+          // Leave the helper's wait loop immediately.
+          sharedCalls.add(const {'dismissed': true});
+        },
+      );
+    });
+
+    testWidgets('a scan without a geotag is never asked (E57, IFC)',
+        (tester) async {
+      await exportViaSheet(
+        tester,
+        scan: scan(),
+        option: e57,
+        afterTap: () async => expect(ask, findsNothing),
+      );
+      await exportViaSheet(
+        tester,
+        scan: scan(),
+        option: ifc,
+        afterTap: () async => expect(ask, findsNothing),
+      );
+    });
+
+    testWidgets('a geotagged scan is not asked for a format that carries no '
+        'position (LAS, GLB)', (tester) async {
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: 'LAS point cloud (.las)',
+        afterTap: () async => expect(ask, findsNothing),
+      );
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: 'GLB (web, single file)',
+        afterTap: () async => expect(ask, findsNothing),
       );
     });
   });

@@ -23,7 +23,16 @@ class ExportService {
   static const MethodChannel _usdz = MethodChannel('structura/export');
 
   /// Write [scan] in [format] to a temp file and return its path.
-  Future<String> writeToFile(Scan scan, ExportFormat format) async {
+  ///
+  /// [includeLocation] is the per-export choice for the formats that can
+  /// carry the scan's geotag (E57 `coordinateMetadata`, the IFC `IfcSite`).
+  /// It defaults to FALSE — the same opt-in as the PDF report and the review
+  /// bundle — and is ignored by every format that never writes a position.
+  Future<String> writeToFile(
+    Scan scan,
+    ExportFormat format, {
+    bool includeLocation = false,
+  }) async {
     final dir = await getTemporaryDirectory();
     final safe = scan.name.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     final path = p.join(dir.path, '$safe.${format.ext}');
@@ -51,7 +60,7 @@ class ExportService {
       return result ?? path;
     }
 
-    final bytes = _encode(scan, format);
+    final bytes = _encode(scan, format, includeLocation: includeLocation);
     final file = File(path);
     if (bytes is String) {
       await file.writeAsString(bytes);
@@ -105,8 +114,13 @@ class ExportService {
   }
 
   /// Export + open the system share sheet (send to any app / AirDrop / Files).
-  Future<void> shareToTools(Scan scan, ExportFormat format) async {
-    final path = await writeToFile(scan, format);
+  /// [includeLocation] is passed through to [writeToFile] (see there).
+  Future<void> shareToTools(
+    Scan scan,
+    ExportFormat format, {
+    bool includeLocation = false,
+  }) async {
+    final path = await writeToFile(scan, format, includeLocation: includeLocation);
     await Share.shareXFiles(
       [XFile(path, mimeType: format.mimeType)],
       subject: '${scan.name} — Structura export (${format.label})',
@@ -149,7 +163,7 @@ class ExportService {
 
   // ── encoding dispatch ──────────────────────────────────────────────────────
 
-  Object _encode(Scan scan, ExportFormat format) {
+  Object _encode(Scan scan, ExportFormat format, {bool includeLocation = false}) {
     final m = scan.mesh;
     switch (format) {
       case ExportFormat.obj:
@@ -192,11 +206,13 @@ class ExportService {
       case ExportFormat.e57:
         // ASTM E57 point cloud — the exchange format for Cyclone 3DR,
         // CloudCompare and ReCap (the open route into Leica's tools).
-        return encodeE57PointCloud(scan);
+        // The GPS origin is written only when the user opted in.
+        return encodeE57PointCloud(scan, includeLocation: includeLocation);
       case ExportFormat.ifc:
         // IFC4x3 structural planes — the BIM deliverable (Revit/BlenderBIM/
-        // Solibri read IFC via STEP).
-        return encodeIfcPlanes(scan);
+        // Solibri read IFC via STEP). The IfcSite (the position on Earth)
+        // is written only when the user opted in.
+        return encodeIfcPlanes(scan, includeLocation: includeLocation);
     }
   }
 

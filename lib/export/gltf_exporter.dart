@@ -16,6 +16,20 @@ class GltfExporter {
     MeshData m, {
     String name = 'structura',
   }) {
+    // Finiteness guard (before any arithmetic): the POSITION accessor's
+    // min/max go through jsonEncode, which throws a bare
+    // JsonUnsupportedObjectError on NaN/infinity — and a single non-finite
+    // vertex would already have poisoned the bounds. Same guard, same typed
+    // failure as the E57 exporter.
+    for (var i = 0; i < m.positions.length; i++) {
+      if (!m.positions[i].isFinite) {
+        throw ArgumentError(
+          'GLB export requires finite coordinates '
+          '(found NaN/infinity at coordinate $i in the scan geometry)',
+        );
+      }
+    }
+
     final hasNormals = m.hasNormals;
     final hasColors = m.hasColors;
 

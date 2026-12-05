@@ -411,7 +411,14 @@ abstract final class MeshRender {
     for (var t = 0; t < count; t++) {
       order[t] = t;
     }
-    order.sort((a, b) => depth[b].compareTo(depth[a])); // far → near
+    // Sort ONLY the live prefix: the scratch buffer keeps its capacity from
+    // the largest mesh painted so far, and entries past `count` still hold
+    // triangle indices of that earlier mesh. Sorting the whole buffer would
+    // pull those stale indices into the first `count` slots and read past
+    // the current index buffer (RangeError when a smaller scan is painted
+    // after a larger one in the same process).
+    final live = Int32List.sublistView(order, 0, count);
+    live.sort((a, b) => depth[b].compareTo(depth[a])); // far → near
     return order;
   }
 

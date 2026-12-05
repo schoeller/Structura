@@ -186,6 +186,45 @@ class ArDepthRenderer(
   private val wpProj = FloatArray(16)
   private val wpMvp = FloatArray(16)
 
+  // ── point occlusion (flag ON only; never touched with the flag OFF) ──────
+  // The LIVE raw depth of a recent frame, packed RGBA by [OcclusionBand.pack]
+  // into ONE small GL texture (GL_NEAREST: the two bytes of a millimetre
+  // value must never be filtered). WPO_FRAGMENT samples it at each point's
+  // screen position and fades the point where the real surface is nearer.
+  // The texture object and the packing buffer are created once and reused;
+  // nothing is allocated per frame.
+  private var wpOccTexture = 0
+  private var wpOccTexWidth = 0
+  private var wpOccTexHeight = 0
+  private var wpOccPack: ByteBuffer? = null
+  /** Depth copy → texture upload pending (GL thread only). */
+  private var wpOccUploadPending = false
+  /** Frame timestamp the depth copy was made under; 0 = no copy this session. */
+  private var wpOccCopyFrameTs = 0L
+  /** `uv = a + b·x + c·y` (NDC → depth texture), or null when the background's
+   *  corner mapping is not affine on this device (occlusion then stays off). */
+  private var wpOccUv: FloatArray? = null
+  // The occlusion shaders live in their OWN program, built on first use
+  // ([occlusionProgram]) and never on the default path: the default program
+  // (WP_VERTEX / WP_FRAGMENT) stays the pre-feature one, so a GLSL compile
+  // failure of the occlusion shaders cannot take the preview down with it.
+  /** 0 = not built yet on this GL context ([occlusionProgram] builds it). */
+  private var wpOcclusionProgram = 0
+  /** The build failed on this GL context: every frame falls back to the
+   *  default program until the context is recreated. */
+  private var wpOcclusionUnavailable = false
+  private var wpOccPosition = 0
+  private var wpOccColor = 0
+  private var wpOccMvpLoc = 0
+  private var wpOccViewLoc = 0
+  private var wpOccSizeLoc = 0
+  private var wpOccAlphaLoc = 0
+  private var wpOccSamplerLoc = 0
+  private var wpOccHasDepthLoc = 0
+  private var wpOccUvALoc = 0
+  private var wpOccUvBLoc = 0
+  private var wpOccUvCLoc = 0
+
   // Snapshot hand-off: the fusion worker publishes, this thread uploads.
   private val uploadLock = Any()
   private var uploadData: FloatArray? = null
@@ -202,7 +241,8 @@ class ArDepthRenderer(
       // fusion worker — ask the GL thread (the only thread allowed to touch
       // the ARCore session) to refresh the plugin's tracked-planes snapshot
       // at the same cadence. Volatile flag, no allocation, never queues.
-      if (plugin.liveVectorize) livePlanesRefreshPending = true
+      // (count 0 is the "new scan, nothing drawn yet" clear — no refresh.)
+      if (count > 0 && plugin.liveVectorize) livePlanesRefreshPending = true
     }
   }
 
@@ -255,13 +295,68 @@ class ArDepthRenderer(
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
         GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
 
+    // The occlusion depth texture belongs to this context (the old name died
+    // with the previous one): no storage yet, nothing uploaded.
+    val occ = IntArray(1)
+    GLES20.glGenTextures(1, occ, 0)
+    wpOccTexture = occ[0]
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, wpOccTexture)
+    // NEAREST on both filters — linear would blend the low byte of one
+    // millimetre value with the high byte of its neighbour. The image size
+    // (160×90 or similar) is not a power of two: ES2 allows that with clamp
+    // and no mipmaps only.
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    wpOccTexWidth = 0
+    wpOccTexHeight = 0
+    // A copy stamped by the previous context has no storage to upload into.
+    wpOccUploadPending = false
+    wpOccCopyFrameTs = 0L
+    wpOccUv = null
+    // The occlusion program of the previous context died with it: the next
+    // frame that needs one builds it again ([occlusionProgram]).
+    wpOcclusionProgram = 0
+    wpOcclusionUnavailable = false
+
     val vbo = IntArray(1)
     GLES20.glGenBuffers(1, vbo, 0)
     ptVbo = vbo[0]
+    // The fresh VBO has no storage and nothing of the old context's points
+    // may be drawn against it.
+    resetPointPreview()
 
     val ovVboIds = IntArray(1)
     GLES20.glGenBuffers(1, ovVboIds, 0)
     ovVbo = ovVboIds[0]
+  }
+
+  /**
+   * Drop the drawn point preview entirely — GL thread only. Called when the
+   * points no longer belong to what is on screen: a new session, a closed
+   * one, a recreated GL context. [ptCount] is otherwise assigned only by
+   * [uploadPoints], so without this a same-screen restart kept drawing the
+   * previous scan's points in the new session's world frame until the first
+   * new snapshot arrived.
+   */
+  private fun resetPointPreview() {
+    clearDrawnPoints()
+    // The capacity belongs to the VBO's storage, not to the points: forget
+    // it so the next upload re-allocates (onSurfaceCreated recreates ptVbo).
+    ptVboCapacity = 0
+    // A snapshot the previous scan's worker published is not this scan's.
+    synchronized(uploadLock) {
+      uploadData = null
+      uploadCount = 0
+    }
+  }
+
+  /** Nothing is drawn until the next upload; the VBO storage is kept. */
+  private fun clearDrawnPoints() {
+    ptCount = 0
+    ptHaveBounds = false
   }
 
   override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -350,7 +445,7 @@ class ArDepthRenderer(
     // camera view — the same snapshot upload the inset shows, drawn with the
     // ARCore MVP (fixed in the room) OVER the camera image and UNDER the
     // provisional-object overlay. Flag off → the pass never runs at all.
-    if (tracking) drawWorldPoints(frame.camera)
+    if (tracking) drawWorldPoints(frame)
     // LIVE VECTORIZE (Phase 3): the provisional-object overlay — drawn OVER
     // the camera image, UNDER the inset, ONLY while tracking (the view matrix
     // is meaningless otherwise, and drawing then would smear stale shapes).
@@ -659,6 +754,10 @@ class ArDepthRenderer(
     lastRawDepthTs = 0L
     depthSeen = false
     freshDepthSeen = false
+    // …nor a depth copy of the previous session (it would fail the age gate
+    // anyway — the reset keeps the invariant explicit).
+    wpOccCopyFrameTs = 0L
+    wpOccUploadPending = false
     sessionPaused = false
     loopTracker.reset()
     loopNotified = false
@@ -667,6 +766,9 @@ class ArDepthRenderer(
     // Tracked-feature accumulation starts empty with the session (the plugin's
     // published snapshot is cleared with it).
     resetFeatureCloud()
+    // …nor the previous scan's drawn surface points (inset and whole-view
+    // preview): nothing is drawn until THIS scan's first snapshot.
+    resetPointPreview()
     // …nor its provisional-object overlay: a fresh session draws nothing
     // until Dart publishes new objects for THIS scan.
     plugin.clearLiveOverlay()
@@ -751,6 +853,8 @@ class ArDepthRenderer(
     // Feature accumulation belongs to the closed session — clear both the
     // GL-thread accumulator and the plugin's published snapshot.
     resetFeatureCloud()
+    // …nor the scanned surface the closed session fused.
+    resetPointPreview()
     // EVERY close path funnels through here (finish handshake, cancel,
     // dispose): the Continue gate is cleared with the session it belonged to.
     plugin.glAckSessionClosed()
@@ -807,6 +911,11 @@ class ArDepthRenderer(
       bgUvBuf.clear()
       bgUvBuf.put(bgUvArray)
       bgUvBuf.position(0)
+      // The raw depth image covers the same camera image as the background
+      // texture: the same corner mapping takes a point's clip position to
+      // its depth texel (see [OcclusionUvMap]). Null = not affine here: the
+      // occlusion pass then fails open on every point.
+      wpOccUv = OcclusionUvMap.fromQuad(bgUvArray)
     }
     // Background must never depth-test — the inset leaves depth values behind.
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
@@ -958,8 +1067,17 @@ class ArDepthRenderer(
    * dedicated program and a VAO-free setup keep the inset's program/buffers
    * untouched (the shared ptVbo is only ever READ here, never rebound to new
    * storage — the upload still happens solely in [uploadPoints]).
+   *
+   * Occlusion (the `setPointOcclusion` switch, default OFF): with the flag
+   * ON, a usable depth copy AND a built occlusion program
+   * ([bindOcclusionDepth]), the pass draws with [wpOcclusionProgram]
+   * (WPO_VERTEX / WPO_FRAGMENT), which fades each point where the real
+   * surface is nearer. Otherwise — flag OFF, no fresh depth, or the occlusion
+   * shaders failed to build on this GL context — the pass uses the default
+   * program with its original uniforms only: every point is drawn and the
+   * frame is the pre-feature one (fail open).
    */
-  private fun drawWorldPoints(camera: Camera) {
+  private fun drawWorldPoints(frame: Frame) {
     // User switch OFF (Details panel) → the pass never runs: the frame is
     // byte-identical to the pre-feature one.
     if (!plugin.liveSurfacePreview) return
@@ -969,33 +1087,207 @@ class ArDepthRenderer(
     // camera image: the session world → camera view, and the camera-image-FOV
     // projection for the current display geometry (setDisplayGeometry ran at
     // the top of this frame).
+    val camera = frame.camera
     camera.getViewMatrix(wpView, 0)
     camera.getProjectionMatrix(wpProj, 0, OVERLAY_NEAR_CLIP, OVERLAY_FAR_CLIP)
     Matrix.multiplyMM(wpMvp, 0, wpProj, 0, wpView, 0)
 
-    GLES20.glUseProgram(wpProgram)
-    GLES20.glUniformMatrix4fv(wpMvpLoc, 1, false, wpMvp, 0)
-    GLES20.glUniform1f(wpSizeLoc, WorldPointPreview.pointSize(wpDensity))
-    GLES20.glUniform1f(wpAlphaLoc, WorldPointPreview.POINT_ALPHA)
+    // True = the occlusion program is built, bound and fed for this frame.
+    val occlude = bindOcclusionDepth(frame)
+    val position: Int
+    val color: Int
+    if (occlude) {
+      position = wpOccPosition
+      color = wpOccColor
+      GLES20.glUniformMatrix4fv(wpOccMvpLoc, 1, false, wpMvp, 0)
+      GLES20.glUniform1f(wpOccSizeLoc, WorldPointPreview.pointSize(wpDensity))
+      GLES20.glUniform1f(wpOccAlphaLoc, WorldPointPreview.POINT_ALPHA)
+    } else {
+      position = wpPosition
+      color = wpColor
+      GLES20.glUseProgram(wpProgram)
+      GLES20.glUniformMatrix4fv(wpMvpLoc, 1, false, wpMvp, 0)
+      GLES20.glUniform1f(wpSizeLoc, WorldPointPreview.pointSize(wpDensity))
+      GLES20.glUniform1f(wpAlphaLoc, WorldPointPreview.POINT_ALPHA)
+    }
     GLES20.glEnable(GLES20.GL_BLEND)
     GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glDepthMask(false)
 
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ptVbo)
-    GLES20.glVertexAttribPointer(wpPosition, 3, GLES20.GL_FLOAT, false, 24, 0)
-    GLES20.glVertexAttribPointer(wpColor, 3, GLES20.GL_FLOAT, false, 24, 12)
-    GLES20.glEnableVertexAttribArray(wpPosition)
-    GLES20.glEnableVertexAttribArray(wpColor)
+    GLES20.glVertexAttribPointer(position, 3, GLES20.GL_FLOAT, false, 24, 0)
+    GLES20.glVertexAttribPointer(color, 3, GLES20.GL_FLOAT, false, 24, 12)
+    GLES20.glEnableVertexAttribArray(position)
+    GLES20.glEnableVertexAttribArray(color)
     GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptCount)
-    GLES20.glDisableVertexAttribArray(wpPosition)
-    GLES20.glDisableVertexAttribArray(wpColor)
+    GLES20.glDisableVertexAttribArray(position)
+    GLES20.glDisableVertexAttribArray(color)
     GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     // Restore the state the neighbouring passes expect (the overlay pass's
     // hygiene): the background expects no depth test, the inset clears and
     // depth-tests its own viewport, the overlay toggles blend itself.
     GLES20.glDepthMask(true)
     GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
+  /**
+   * Point occlusion — the per-frame bind side, ON THE GL THREAD, called by
+   * [drawWorldPoints] before the pass's uniforms. Returns true — with
+   * [wpOcclusionProgram] made CURRENT and fed — only when EVERY input is
+   * present: the user's switch, an affine corner mapping, a depth copy that
+   * is fresh against this frame ([OcclusionBand.isCopyFresh]) and a built
+   * occlusion program ([occlusionProgram]). Anything missing returns false
+   * and leaves the GL program untouched: the caller then draws with the
+   * default program and every point stays (fail open).
+   *
+   * The frame order is world points → … → [copyDepth], so the pass draws
+   * against the copy an EARLIER frame made (one or two frames old:
+   * [copyDepth] runs every second frame). That lag is accepted.
+   * The upload itself runs only when a new copy landed since the last one.
+   */
+  private fun bindOcclusionDepth(frame: Frame): Boolean {
+    val uv = wpOccUv
+    if (!plugin.pointOcclusion || uv == null ||
+        !OcclusionBand.isCopyFresh(wpOccCopyFrameTs, frame.timestamp)) {
+      return false // no depth for this frame: the plain preview draws every point
+    }
+    val program = occlusionProgram()
+    if (program == 0) return false
+    GLES20.glUseProgram(program)
+    val pack = wpOccPack
+    if (wpOccUploadPending && pack != null) {
+      wpOccUploadPending = false
+      GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, wpOccTexture)
+      // Rows are tightly packed (4 bytes per pixel): an odd width would
+      // otherwise be padded by the default 4-byte unpack alignment.
+      GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+      GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0,
+          wpOccTexWidth, wpOccTexHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pack)
+      GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+    }
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, wpOccTexture)
+    GLES20.glUniformMatrix4fv(wpOccViewLoc, 1, false, wpView, 0)
+    GLES20.glUniform1i(wpOccSamplerLoc, 1)
+    GLES20.glUniform2f(wpOccUvALoc, uv[0], uv[1])
+    GLES20.glUniform2f(wpOccUvBLoc, uv[2], uv[3])
+    GLES20.glUniform2f(wpOccUvCLoc, uv[4], uv[5])
+    return true
+  }
+
+  /**
+   * The occlusion program of this GL context — built ON THE GL THREAD on
+   * FIRST use only ([bindOcclusionDepth], i.e. the switch is ON and a usable
+   * depth copy exists), never on the default path. GLSL is compiled on the
+   * device and nothing can compile it here or in CI, so the build FAILS OPEN:
+   * a compile or link failure is logged once, the program is deleted, the
+   * context is marked [wpOcclusionUnavailable] and 0 is returned — every
+   * frame then draws with the default program (the plain preview). A recreated
+   * GL context clears the mark and builds again.
+   */
+  private fun occlusionProgram(): Int {
+    if (wpOcclusionUnavailable) return 0
+    if (wpOcclusionProgram != 0) return wpOcclusionProgram
+    var program = 0
+    try {
+      program = buildProgram(WPO_VERTEX, WPO_FRAGMENT)
+      // [buildProgram] does not check its own result: a shader that failed
+      // to compile links into a program that draws nothing.
+      val linked = IntArray(1)
+      GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0)
+      if (linked[0] != GLES20.GL_TRUE) {
+        throw IllegalStateException(
+            "occlusion shaders did not link: ${GLES20.glGetProgramInfoLog(program)}")
+      }
+      wpOccPosition = GLES20.glGetAttribLocation(program, "aPosition")
+      wpOccColor = GLES20.glGetAttribLocation(program, "aColor")
+      wpOccMvpLoc = GLES20.glGetUniformLocation(program, "uMVP")
+      wpOccViewLoc = GLES20.glGetUniformLocation(program, "uView")
+      wpOccSizeLoc = GLES20.glGetUniformLocation(program, "uSize")
+      wpOccAlphaLoc = GLES20.glGetUniformLocation(program, "uAlpha")
+      wpOccSamplerLoc = GLES20.glGetUniformLocation(program, "uDepth")
+      wpOccHasDepthLoc = GLES20.glGetUniformLocation(program, "uHasDepth")
+      wpOccUvALoc = GLES20.glGetUniformLocation(program, "uUvA")
+      wpOccUvBLoc = GLES20.glGetUniformLocation(program, "uUvB")
+      wpOccUvCLoc = GLES20.glGetUniformLocation(program, "uUvC")
+      // The tolerances and the confidence floor are constants of this program:
+      // set once, from the same named values the JVM tests pin.
+      GLES20.glUseProgram(program)
+      GLES20.glUniform1f(
+          GLES20.glGetUniformLocation(program, "uNearTol"), OcclusionBand.NEAR_TOLERANCE_METERS)
+      GLES20.glUniform1f(
+          GLES20.glGetUniformLocation(program, "uFarTolMin"), OcclusionBand.FAR_TOLERANCE_MIN_METERS)
+      GLES20.glUniform1f(
+          GLES20.glGetUniformLocation(program, "uFarTolFrac"), OcclusionBand.FAR_TOLERANCE_FRACTION)
+      GLES20.glUniform1f(
+          GLES20.glGetUniformLocation(program, "uConfMin"), OcclusionBand.MIN_CONFIDENCE.toFloat())
+      // `uHasDepth` is fixed at 1: the pass only binds this program when the
+      // depth copy is usable, so the shader's "no depth" branch never runs
+      // from here (it documents the fail-open rule all the same).
+      GLES20.glUniform1f(wpOccHasDepthLoc, 1f)
+      GLES20.glUseProgram(0)
+      wpOcclusionProgram = program
+      return program
+    } catch (t: Throwable) {
+      if (program != 0) GLES20.glDeleteProgram(program)
+      wpOcclusionUnavailable = true
+      FusionLog.w(TAG, "point occlusion unavailable, drawing the plain preview: " +
+          "${t.message ?: t.javaClass.simpleName}")
+      return 0
+    }
+  }
+
+  /**
+   * Keep the occlusion copy of the frame's raw depth + confidence — ON THE GL
+   * THREAD, from inside [copyDepth] and only when the switch is ON. No second
+   * ARCore acquire: the images [copyDepth] already holds are read (a view
+   * of the plane buffers — the fusion's own copies are untouched). Packs
+   * them for the texture ([OcclusionBand.pack]) into the ONE reusable
+   * buffer, and (re)allocates that buffer and the texture's storage only
+   * when the depth image size changes. Any failure leaves the previous copy
+   * as it was (the age gate then fails it open) and never touches the fusion
+   * feed.
+   */
+  private fun copyOcclusionDepth(
+      frame: Frame,
+      depth: android.media.Image,
+      confidence: android.media.Image?,
+  ) {
+    try {
+      val w = depth.width
+      val h = depth.height
+      val depthPlane = depth.planes[0]
+      val confPlane = confidence?.planes?.firstOrNull()
+      if (wpOccTexWidth != w || wpOccTexHeight != h) {
+        wpOccPack = ByteBuffer.allocateDirect(OcclusionBand.textureBytes(w, h))
+            .order(ByteOrder.nativeOrder())
+        wpOccTexWidth = w
+        wpOccTexHeight = h
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, wpOccTexture)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+      }
+      OcclusionBand.pack(
+          dst = wpOccPack!!,
+          depth = depthPlane.buffer,
+          depthRowStride = depthPlane.rowStride,
+          confidence = confPlane?.buffer,
+          confidenceRowStride = confPlane?.rowStride ?: 0,
+          width = w,
+          height = h,
+      )
+      wpOccUploadPending = true
+      // Stamped with the frame this pose belongs to, not the depth image's
+      // own timestamp: the age gate asks "how far has the phone moved since
+      // the frame this copy was taken under".
+      wpOccCopyFrameTs = frame.timestamp
+    } catch (t: Throwable) {
+      // Occlusion is cosmetic: a failed copy must never disturb the frame.
+      FusionLog.w(TAG, "occlusion depth copy unavailable: ${t.message ?: t.javaClass.simpleName}")
+    }
   }
 
   // ── fused-point preview (bottom-left inset) ─────────────────────────────
@@ -1013,7 +1305,13 @@ class ArDepthRenderer(
       d to n
     }
     if (data.first != null) {
-      uploadPoints(data.first!!, data.second)
+      if (data.second > 0) {
+        uploadPoints(data.first!!, data.second)
+      } else {
+        // An EMPTY snapshot is the fusion's "a new scan reset the grid":
+        // clear what is drawn, upload nothing.
+        clearDrawnPoints()
+      }
     }
     if (ptCount == 0) return
     if (!previewAnnounced) {
@@ -1270,6 +1568,14 @@ class ArDepthRenderer(
         FusionLog.w(TAG, "Confidence pixelStride=${confImage.planes[0].pixelStride}; using no-confidence path")
         confImage.close()
         confImage = null
+      }
+      // Point occlusion (flag ON only): keep this frame's depth + confidence
+      // for the world-point pass of the NEXT frame(s) — no extra acquire, the
+      // images above are only read. A depth image far older than its frame
+      // (the torn pair the fusion gate below rejects) is not kept either.
+      if (plugin.pointOcclusion && abs(frame.timestamp - depth.timestamp) <=
+          OcclusionBand.MAX_COPY_AGE_NANOS) {
+        copyOcclusionDepth(frame, depth, confImage)
       }
       // All three ARCore images held: this is the GL-thread cost of acquisition
       // itself, before any byte is copied.
@@ -1593,6 +1899,81 @@ class ArDepthRenderer(
         varying vec3 vColor;
         void main() {
           gl_FragColor = vec4(vColor, uAlpha);
+        }
+    """
+
+    // Point occlusion — a SEPARATE program ([occlusionProgram]), built on
+    // first use with the switch ON and never on the default path above: its
+    // GLSL is compiled on the device only, and a compile failure falls back
+    // to the plain preview (WP_VERTEX / WP_FRAGMENT).
+    //
+    // The view matrix and the clip position ride along for the occlusion
+    // compare in the fragment shader (the camera looks down −Z in view space,
+    // so the point's depth along the view axis is −z).
+    private const val WPO_VERTEX = """
+        attribute vec3 aPosition;
+        attribute vec3 aColor;
+        uniform mat4 uMVP;
+        uniform mat4 uView;
+        uniform float uSize;
+        varying vec3 vColor;
+        varying float vPointDepth;
+        varying vec2 vNdc;
+        void main() {
+          vec4 pos = vec4(aPosition, 1.0);
+          gl_Position = uMVP * pos;
+          vPointDepth = -(uView * pos).z;
+          vNdc = gl_Position.xy / gl_Position.w;
+          gl_PointSize = uSize;
+          vColor = aColor;
+        }
+    """
+
+    // The RGBA depth texture holds a millimetre value in two bytes (r = low,
+    // g = high) and ARCore's confidence in b. uUvA/B/C is the background's
+    // NDC → texture mapping (uv = A + B·x + C·y). The same arithmetic as
+    // [OcclusionBand.alphaFor]: no depth (0), low confidence or a position
+    // outside the depth image → fully visible (fail open); fully visible
+    // while live ≥ point − near; fully hidden once live ≤ point − far
+    // (far = max(uFarTolMin, uFarTolFrac · point)); linear in between.
+    // (uHasDepth stays 1 — the program is only used when the depth copy is
+    // usable; it is kept so the shader's own fail-open branch is explicit.)
+    private const val WPO_FRAGMENT = """
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+        uniform float uAlpha;
+        uniform sampler2D uDepth;
+        uniform float uHasDepth;
+        uniform vec2 uUvA;
+        uniform vec2 uUvB;
+        uniform vec2 uUvC;
+        uniform float uNearTol;
+        uniform float uFarTolMin;
+        uniform float uFarTolFrac;
+        uniform float uConfMin;
+        varying vec3 vColor;
+        varying float vPointDepth;
+        varying vec2 vNdc;
+        void main() {
+          float occ = 1.0;
+          if (uHasDepth > 0.5) {
+            vec2 uv = uUvA + uUvB * vNdc.x + uUvC * vNdc.y;
+            if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+              vec4 d = texture2D(uDepth, uv);
+              float live = (d.r * 255.0 + d.g * 255.0 * 256.0) * 0.001;
+              if (live > 0.0 && d.b * 255.0 >= uConfMin) {
+                float far = max(uFarTolMin, uFarTolFrac * vPointDepth);
+                occ = clamp((live - (vPointDepth - far)) / (far - uNearTol),
+                    0.0, 1.0);
+              }
+            }
+          }
+          float alpha = uAlpha * occ;
+          if (alpha <= 0.0) discard;
+          gl_FragColor = vec4(vColor, alpha);
         }
     """
   }

@@ -21,9 +21,11 @@ Dart so iOS and Android behave identically.
                  │  ScanProcessor   (raw→clean, on an isolate)   │
                  │    └ MeshOptimizer (weld/islands/decimate/norm)│
                  │  GL viewer       (orbit / shade)              │
-                 │  Exporters       (OBJ/glTF/GLB/PLY/STL)       │
-                 │  ExportService   (share sheet + save Photos)  │
-                 │  USDZ ─── MethodChannel "structura/export" ──►│ native USDZ
+                 │  Exporters       (OBJ/glTF/GLB/PLY/STL/DXF,  │
+                 │                    LAS/E57/IFC, PDF report)  │
+                 │  ExportService   (share sheet + save Photos) │
+                 │  USDZ ── MethodChannel "structura/export" ──►│
+                 │         no native handler on either platform │
                  └──────────────────────────────────────────────┘
 ```
 
@@ -233,16 +235,26 @@ confidence-weighted point cloud** from `sceneDepth` (unproject depth pixels →
 world). So STM1 now carries colors (flags bit1) and STC1 is populated — the
 confidence heatmap view and point-cloud export finally have real data.
 
+One platform difference to keep in mind: on the iPhone the point cloud of a
+finished scan is built from the **last camera frame only**, while on Android
+it is the vertex set of the whole fused scan. An iPhone point cloud therefore
+covers only what the camera saw at the end of the scan.
+
 ## 3D viewport (`lib/ui/mesh_view.dart` + `camera_math.dart`)
 
-A **software renderer** — deliberately no GL plugin / platform texture, so it runs
-identically on iOS, Android, and the simulator, and an off-screen render for
-"Save to Photos" is free (`ui.PictureRecorder → toImage`).
+Projection, back-face culling and the depth sort run on the CPU in Dart; the
+triangles are then handed to Flutter's canvas (`drawVertices`), which the
+graphics processor draws in one call (DECISIONS.md D15). There is no GL plugin
+or platform texture of our own, so the view runs identically on iOS, Android
+and the simulator, and an off-screen render for "Save to Photos" is free
+(`ui.PictureRecorder → toImage`).
 
 - Projects verts through an orbit camera, **depth-sorts triangles** (painter's
   algorithm), back-face culls in screen space, shades with a headlight lambert.
-- Modes: **solid · wireframe · points · confidence**. Above 60k triangles it
-  auto-drops to points so the UI stays smooth (the export is unaffected).
+- Modes: **solid · wireframe · points · confidence**. Full surfaces are drawn up
+  to 400k triangles (`MeshViewState.maxTrianglesForSolid`, v0.13.0; the limit
+  was 60k). Above that it auto-drops to points so the UI stays smooth (the
+  export is unaffected).
 - **Framing** fits the model's bounding sphere to the FOV (`CameraMath.fitDistance`
   uses `radius / tan(fov/2)`), so any scan is framed regardless of size; `distance`
   is a zoom factor around that fit.
@@ -255,17 +267,29 @@ for `ExportService.saveRenderToPhotos`.
 
 ## Export (`lib/export/`)
 
-- `exporters.dart` — OBJ (+ vertex colors), binary STL, binary PLY (mesh + cloud).
+- `exporters.dart` — OBJ (+ vertex colors), binary STL, binary PLY (mesh + cloud),
+  DXF (planes as 3DFACE).
 - `gltf_exporter.dart` — glTF 2.0 JSON + a packed GLB (POSITION/NORMAL/COLOR_0).
+- `las_exporter.dart` — LAS 1.4 point cloud.
+- `e57_exporter.dart` — E57 point cloud (ASTM E2807).
+- `ifc_exporter.dart` — IFC 4x3 (`IFC4X3_ADD2`) structural planes.
+- `report_pdf.dart` — the PDF scan report.
 - `export_service.dart` — format → temp file → **share sheet** (`share_plus`) or
-  **Photos** (`gal`, image renders only). USDZ round-trips to the native plugin.
+  **Photos** (`gal`, image renders only). USDZ does **not** round-trip to a
+  native plugin: the `structura/export` channel has no handler on Android or
+  iOS, so the Dart side raises a typed `ExportException` and "View in AR"
+  (which would hand the scan to the system AR viewer as USDZ) is unavailable
+  on both platforms.
+- E57, IFC and the PDF report of a geotagged scan ask per export whether to
+  include the position (default off), like the review bundle.
 
 ## Native wiring checklist (post-scaffold)
 
-- iOS: register `StructuraCapturePlugin` in `AppDelegate`; add the AR camera
-  platform view; implement the USDZ exporter via Model I/O (`MDLAsset`).
-- Android: register `StructuraCapturePlugin` from `MainActivity`; add the GLSurface
-  render loop that acquires depth + fuses; USDZ via a bundled converter.
+Still open: the USDZ exporter — iOS via Model I/O (`MDLAsset`), Android via a
+bundled converter. Neither exists; see "Export" above.
+Done: iOS registers `StructuraCapturePlugin` in `AppDelegate` and hosts the AR
+camera view; Android registers `StructuraCapturePlugin` from `MainActivity`
+and runs the GLSurface loop that acquires depth and fuses.
 
 ## Vectorize Phase 1 — plane objects
 
@@ -331,14 +355,17 @@ Scan.primitives  (in memory)  ──save──►  primitives.json  (versioned s
 ## Vectorize Phase 2 — live fit
 
 The second vectorize phase: objects are fitted DURING the scan so the user
-can judge while scanning whether more scanning is needed. Android-first
-(iOS has no live point stream yet — deferred, DECISIONS.md D5); default OFF
+can judge while scanning whether more scanning is needed. It ran on Android
+first and, since v0.14.0, on the iPhone too (`ios/Runner/
+StructuraCapturePlugin.swift` reads the `liveVectorize` start argument and
+emits the same `live*` keys; compiled by CI, never run on a device — only
+the Android path is device-validated). Default OFF
 via `CapturePreset.liveVectorize` (the setup-sheet switch "Live object
-fitting (experimental)", Room + Android only). Flag OFF (and iOS, and every
+fitting (experimental)", Room scans). Flag OFF (and every
 event without the `live*` keys) is byte-identical to before.
 
 ```
-native capture (Android, liveVectorize: true in `start`)
+native capture (Android or iPhone, liveVectorize: true in `start`)
         │  progress events ~1 Hz carry: liveSeq (monotonic),
         │  livePointCount + livePoints (float32 XYZ triples),
         │  livePlaneCount + livePlanes ({nx,ny,nz,cx,cy,cz})
@@ -349,8 +376,9 @@ CaptureEvent (lib/capture/capture_channel.dart)   LiveSeqGate drops any
 lib/vectorize/live_fit.dart   fitLivePlanes(LiveFitInput)   — PURE DART,
         │        no Flutter imports; positions-only MeshData (no
         │        indices/normals); seeds: previous objects' planes FIRST
-        │        (warm start: centre = normal·d), then ARCore live planes
-        │        not already represented (±15° / ±0.30 m), capped at 8;
+        │        (warm start: centre = normal·d), then the detected live
+        │        planes (ARCore on Android, ARKit on iPhone) not already
+        │        represented (±15° / ±0.30 m), capped at 8;
         │        malformed input → empty list, never throws
         │  lib/vectorize/live_fit_isolate.dart — the `compute` wrapper
         │        (the ONLY Flutter-importing file of the pair); the caller
@@ -388,17 +416,17 @@ provisional objects (sourcePass: live)  ──discarded at finish──
   no-"accuracy" contract), `test/capture_live_vectorize_test.dart` (start
   wire contract, event decoding incl. malformed `livePoints`, stale-seq
   gate), plus the capture-screen HUD tests (flag on → verdict line + Details;
-  flag off → nothing) and the setup-sheet switch tests (Room + Android
-  only).
+  flag off → nothing) and the setup-sheet switch tests.
 
 ## Vectorize Phase 3 — live overlay drawing + drift handling
 
 The third vectorize phase: the Phase 2 provisional objects are DRAWN in the
 capture view as translucent overlays (per-class colours, opacity following
-confidence, Android only — iOS deferred by the owner), and drift is handled
+confidence), on Android since this phase and on the iPhone since v0.14.0
+(compiled, never run on a device), and drift is handled
 per the brief's accepted behaviours: detected + disclosed during the scan,
 corrected at finish. Decision D3 (DECISIONS.md) records the shipped variant.
-Flag OFF / iOS / older builds stay byte-identical: nothing is sent, nothing
+Flag OFF / older builds stay byte-identical: nothing is sent, nothing
 changes.
 
 ```
@@ -408,7 +436,8 @@ Phase 2 worker output (lib/vectorize/live_fit.dart, immutable list)
 lib/vectorize/live_overlay.dart   buildLiveOverlay(objects, staleIds)
         │   — PURE DART: outlines concatenated per object in the scan world
         │   frame (Float32List XYZ), Int32List counts, Int32List classCodes
-        │   (0 ground, 1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane),
+        │   (0 ground, 1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane,
+        │   5 ceiling),
         │   alphas = the raw fit confidence, ×
         │   kLiveOverlayStaleAlphaFactor (0.35) when the object's id is in
         │   staleIds; the ONE global dimmer is the native renderer's
@@ -418,11 +447,12 @@ lib/vectorize/live_overlay.dart   buildLiveOverlay(objects, staleIds)
         ▼
 CaptureChannel.setLiveOverlay (method `setLiveOverlay` on
         │   `structura/capture`, lib/capture/capture_channel.dart) — a no-op
-        │   in simulate mode; MissingPluginException (iOS / old builds) is
+        │   in simulate mode; MissingPluginException (old builds) is
         │   silent, PlatformException (e.g. 'invalid-overlay') is logged
         │   ONCE per process then swallowed — the HUD never breaks
         ▼
-native Android capture view renderer (the overlay drawing itself)
+native capture view renderer (the overlay drawing itself): Android's
+        GLSurfaceView renderer, and the iPhone's AR view
 ```
 
 Drift handling (all thresholds named constants in live_overlay.dart, logged

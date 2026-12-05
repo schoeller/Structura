@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' show max, min;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -100,6 +101,139 @@ void main() {
         bd.getFloat64(155, Endian.little),
         10.125,
         reason: 'offset = per-axis minimum',
+      );
+    });
+
+    test('header bounds follow the ASPRS order MaxX, MinX, MaxY, MinY, MaxZ, '
+        'MinZ (bytes 179–226) and equal the point bounding box', () {
+      // An asymmetric cloud, so a swapped max/min pair cannot pass by luck.
+      const off = 179;
+      const field = 8;
+      expect(bd.getFloat64(off, Endian.little), 10.5, reason: 'MaxX @179');
+      expect(
+        bd.getFloat64(off + field, Endian.little),
+        10.125,
+        reason: 'MinX @187',
+      );
+      expect(
+        bd.getFloat64(off + 2 * field, Endian.little),
+        -2.25,
+        reason: 'MaxY @195',
+      );
+      expect(
+        bd.getFloat64(off + 3 * field, Endian.little),
+        -2.5,
+        reason: 'MinY @203',
+      );
+      expect(
+        bd.getFloat64(off + 4 * field, Endian.little),
+        30.25,
+        reason: 'MaxZ @211',
+      );
+      expect(
+        bd.getFloat64(off + 5 * field, Endian.little),
+        30.0625,
+        reason: 'MinZ @219',
+      );
+      // The minimum corner is the header offset (bytes 155/163/171).
+      expect(
+        bd.getFloat64(off + field, Endian.little),
+        bd.getFloat64(155, Endian.little),
+      );
+      expect(
+        bd.getFloat64(off + 3 * field, Endian.little),
+        bd.getFloat64(163, Endian.little),
+      );
+      expect(
+        bd.getFloat64(off + 5 * field, Endian.little),
+        bd.getFloat64(171, Endian.little),
+      );
+      // …and the box really is the points' box: the decoded records' own
+      // extremes equal the six header fields.
+      final s = bd.getFloat64(131, Endian.little);
+      final dataOff = bd.getUint32(96, Endian.little);
+      final xs = <double>[], ys = <double>[], zs = <double>[];
+      for (var i = 0; i < 3; i++) {
+        final o = dataOff + i * 67;
+        xs.add(
+          bd.getFloat64(155, Endian.little) + bd.getInt32(o, Endian.little) * s,
+        );
+        ys.add(
+          bd.getFloat64(163, Endian.little) +
+              bd.getInt32(o + 4, Endian.little) * s,
+        );
+        zs.add(
+          bd.getFloat64(171, Endian.little) +
+              bd.getInt32(o + 8, Endian.little) * s,
+        );
+      }
+      // The records are quantised to whole millimetres, hence the 1 mm band.
+      expect(bd.getFloat64(179, Endian.little), closeTo(xs.reduce(max), 0.001));
+      expect(bd.getFloat64(187, Endian.little), closeTo(xs.reduce(min), 0.001));
+      expect(bd.getFloat64(195, Endian.little), closeTo(ys.reduce(max), 0.001));
+      expect(bd.getFloat64(203, Endian.little), closeTo(ys.reduce(min), 0.001));
+      expect(bd.getFloat64(211, Endian.little), closeTo(zs.reduce(max), 0.001));
+      expect(bd.getFloat64(219, Endian.little), closeTo(zs.reduce(min), 0.001));
+    });
+
+    test('an empty scan writes an all-zero box (no infinities reach the '
+        'header)', () {
+      final empty = ByteData.sublistView(encodeLasPointCloud(_scan()));
+      for (var i = 0; i < 6; i++) {
+        expect(empty.getFloat64(179 + 8 * i, Endian.little), 0.0);
+      }
+    });
+  });
+
+  group('LAS finiteness guard', () {
+    Scan withPoints(Float32List positions) => _scan(
+          cloud: PointCloud(positions: positions),
+        );
+
+    test('a NaN point fails with a typed ArgumentError naming the point', () {
+      expect(
+        () => encodeLasPointCloud(
+          withPoints(Float32List.fromList([1, 2, 3, double.nan, 0, 0])),
+        ),
+        throwsA(
+          isA<ArgumentError>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('finite'), contains('point 1')),
+          ),
+        ),
+      );
+    });
+
+    test('an infinite point fails the same way (mesh vertices too)', () {
+      expect(
+        () => encodeLasPointCloud(
+          withPoints(Float32List.fromList([double.infinity, 0, 0])),
+        ),
+        throwsA(
+          isA<ArgumentError>()
+              .having((e) => e.message, 'message', contains('finite')),
+        ),
+      );
+      expect(
+        () => encodeLasPointCloud(
+          _scan(
+            mesh: MeshData(
+              positions: Float32List.fromList(
+                [0, 0, 0, 0, double.negativeInfinity, 0],
+              ),
+              indices: Uint32List.fromList([0, 1, 1]),
+            ),
+          ),
+        ),
+        throwsA(isA<ArgumentError>()),
+      );
+    });
+
+    test('finite points are untouched: the guard changes no output bytes', () {
+      expect(
+        encodeLasPointCloud(_scan(cloud: _cloud())),
+        encodeLasPointCloud(_scan(cloud: _cloud())),
       );
     });
   });

@@ -104,12 +104,21 @@ class MeshData {
   /// there are no positions. Bounds cover the POSITIONS, not the index buffer
   /// — an index-less (positions-only) mesh, such as the live fitter's point
   /// clouds, still bounds its points instead of degenerating to zero.
+  ///
+  /// Vertices with a NaN or infinite coordinate are skipped: a single one
+  /// would otherwise poison both corners (min = -inf or NaN, max = +inf or
+  /// NaN) and with them every height range derived from the box, such as
+  /// the plane classing. When nothing finite remains the result is the same
+  /// as for an empty mesh: two zero vectors.
   (Vector3, Vector3) bounds() {
     if (positions.isEmpty) return (Vector3.zero(), Vector3.zero());
     final min = Vector3.all(double.infinity);
     final max = Vector3.all(double.negativeInfinity);
+    var finite = 0;
     for (var i = 0; i < positions.length; i += 3) {
       final x = positions[i], y = positions[i + 1], z = positions[i + 2];
+      if (!x.isFinite || !y.isFinite || !z.isFinite) continue;
+      finite++;
       if (x < min.x) min.x = x;
       if (y < min.y) min.y = y;
       if (z < min.z) min.z = z;
@@ -117,6 +126,7 @@ class MeshData {
       if (y > max.y) max.y = y;
       if (z > max.z) max.z = z;
     }
+    if (finite == 0) return (Vector3.zero(), Vector3.zero());
     return (min, max);
   }
 

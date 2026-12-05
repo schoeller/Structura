@@ -527,8 +527,11 @@ void main() {
   /// answers true — a live checkpoint session — and the event channel
   /// delivers one integrated frame per subscription, so Finish is enabled
   /// right after start and again after a continue. Every call is counted in
-  /// the returned map so tests can assert exactly which channel methods ran.
-  Map<String, int> mockRealCheckpointChannel() {
+  /// the returned map so tests can assert exactly which channel methods ran;
+  /// the arguments of every `resume` land in [resumeArgs] when given.
+  Map<String, int> mockRealCheckpointChannel({
+    List<Map<Object?, Object?>>? resumeArgs,
+  }) {
     CaptureChannel.instance.simulate = false;
     final calls = <String, int>{
       'start': 0,
@@ -551,6 +554,7 @@ void main() {
             'mesh': MeshCodec.encodeMesh(raw.mesh),
           };
         case 'resume':
+          resumeArgs?.add(call.arguments! as Map<Object?, Object?>);
           return true;
       }
       return null;
@@ -1044,6 +1048,255 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
+  });
+
+  testWidgets(
+      'a double tap on Finish sends exactly ONE checkpoint',
+      (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget); // geometry → Finish is live
+
+    // Two taps with no pump between them: the phase moved to `finishing`
+    // but Finish is still on screen until the next build, so the second
+    // tap really reaches the same control. The in-flight guard must drop
+    // it — one native checkpoint, not two.
+    await tester.tap(find.text('Finish'));
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Review scan'), findsOneWidget);
+    expect(calls['checkpoint'], 1);
+    expect(calls['resume'], 1); // the one probe after the one checkpoint
+    expect(calls['finish'], 0);
+
+    // The guard is released again: Done closes the session for good.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['finish'], 1);
+  });
+
+  testWidgets(
+      'Resume asks native to un-pause the session; the checkpoint probe '
+      'does not', (tester) async {
+    final resumeArgs = <Map<Object?, Object?>>[];
+    mockRealCheckpointChannel(resumeArgs: resumeArgs);
+    await pumpRecording(tester);
+
+    // The explicit user Resume.
+    await tester.tap(find.text('Pause'));
+    await tester.pump();
+    expect(find.text('Resume'), findsOneWidget);
+    await tester.tap(find.text('Resume'));
+    await tester.pump();
+    expect(find.text('Recording'), findsOneWidget);
+    expect(resumeArgs, [
+      {'unpause': true},
+    ]);
+
+    // The probe after a saved checkpoint: the same wire method, but a pure
+    // probe — it must never un-pause anything.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Continue scanning'), findsOneWidget);
+    expect(resumeArgs, [
+      {'unpause': true},
+      {'unpause': false},
+    ]);
+
+    // Close the live checkpoint session (the route's dispose guard would
+    // otherwise cancel it fire-and-forget at test end).
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(CaptureScreen), findsNothing);
+  });
+
+  testWidgets(
+      'system back during a live scan asks before discarding: Keep stays, '
+      'Discard cancels the session and leaves',
+      (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+    expect(find.text('900 pts'), findsOneWidget); // geometry → ask first
+
+    // The back gesture is intercepted: the same question the Close button
+    // asks, in the same words, and nothing is cancelled yet.
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('Discard scanned geometry?'), findsOneWidget);
+    expect(
+      find.text('Closing now discards everything captured in this session.'),
+      findsOneWidget,
+    );
+    expect(find.byType(CaptureScreen), findsOneWidget);
+    expect(calls['cancel'], 0);
+
+    // Keep scanning: the dialog closes, the scan goes on, nothing cancelled.
+    await tester.tap(find.text('Keep scanning'));
+    await tester.pump(const Duration(milliseconds: 400)); // dialog pop
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+    expect(find.text('Recording'), findsOneWidget);
+    expect(calls['cancel'], 0);
+
+    // Back again, then confirm: the session is cancelled and the screen
+    // is left (the teardown awaits the mocked channel, so alternate
+    // event-loop windows and pumps like the other exit paths).
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('Discard scanned geometry?'), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Discard'),
+      ),
+    );
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget); // back at the library
+    expect(calls['cancel'], 1);
+    expect(calls['finish'], 0);
+  });
+
+  testWidgets(
+      'system back after Continue scanning (a live checkpoint session) '
+      'keeps the saved checkpoint and cancels the session',
+      (tester) async {
+    final calls = mockRealCheckpointChannel();
+    await pumpRecording(tester);
+
+    // Finish → saved checkpoint → review → Continue: back in the capture
+    // screen with the checkpoint session still live behind it.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    expect(find.text('Continue scanning'), findsOneWidget);
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // pop finishes
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('Recording'), findsOneWidget);
+
+    // Back asks the checkpoint variant of the same question.
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('Discard scanned geometry?'), findsOneWidget);
+    expect(
+      find.text(
+        "Closing now discards this session's new geometry. The saved "
+        'checkpoint scan stays in your library.',
+      ),
+      findsOneWidget,
+    );
+    expect(calls['cancel'], 0);
+
+    // Confirmed: only the session is cancelled — the saved scan stays.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Discard'),
+      ),
+    );
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['cancel'], 1);
+    expect(calls['finish'], 0);
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+    });
+  });
+
+  testWidgets(
+      'system back on an unsaved scan asks before discarding it: Keep scan '
+      'stays, Discard leaves without saving',
+      (tester) async {
+    await pumpUnsavedSaveFailure(tester);
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+
+    // Point the store at a healthy root: a save WOULD succeed now, and the
+    // back gesture must still not write anything.
+    final good = Directory('${tmp.path}/good')..createSync(recursive: true);
+    ScanStore.setOverrideRoot(good);
+
+    // Intercepted: the unsaved scan is never dropped by a back gesture.
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('Discard unsaved scan?'), findsOneWidget);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+
+    // Keep scan: the unsaved state stays on screen.
+    await tester.tap(find.text('Keep scan'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('Scan could not be saved'), findsOneWidget);
+    expect(find.byType(CaptureScreen), findsOneWidget);
+
+    // Back again, then confirm the discard: the screen is left, nothing
+    // saved (real disk I/O on the way out — alternate windows and pumps).
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('Discard unsaved scan?'), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Discard'),
+      ),
+    );
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget); // back at the base route
+    expect(good.listSync(), isEmpty); // nothing was persisted
   });
 
   testWidgets(

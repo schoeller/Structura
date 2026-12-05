@@ -133,4 +133,70 @@ class StalePairGateTest {
         assertTrue("field must round-trip through the settings JSON",
             CaptureSettings().toJson().contains("\"rejectStalePoseDepthPairs\":true"))
     }
+
+    // ── live equivalence of the gate's interval (review item: live vs replay
+    //    frame-time gate) ───────────────────────────────────────────────────
+
+    /**
+     * The LIVE gate, verbatim from ArDepthRenderer.copyDepth: the fresh-depth
+     * interval is a float, the EMA lives in the ×100 integer-truncated
+     * counter ([FusionCounters.emaMs]) and the gate reads it back ÷100.
+     */
+    private class LiveGate {
+        val counters = FusionCounters()
+        var lastDepthTs = 0L
+
+        /** Returns true when live would SKIP the pair (depth ts, frame ts). */
+        fun skips(depthTs: Long, frameTs: Long): Boolean {
+            if (lastDepthTs != 0L && depthTs > lastDepthTs) {
+                val intervalMs = (depthTs - lastDepthTs) / 1e6f
+                counters.emaMs(counters.depthIntervalMsAvg, intervalMs)
+            }
+            lastDepthTs = depthTs
+            val intervalMs = counters.depthIntervalMsAvg.get() / 100.0
+            if (intervalMs > 0.0) {
+                val gapMs = Math.abs(frameTs - depthTs) / 1e6
+                if (gapMs > 2.0 * intervalMs) return true
+            }
+            return false
+        }
+    }
+
+    /**
+     * A 30 fps cadence (33 333 333 ns) whose interval EMA does not divide
+     * evenly by 10 ms, then a pair whose pose/depth gap sits BETWEEN the
+     * live limit (2 × the truncated ×100 EMA) and the unquantized limit:
+     * live skips it, and so must the replay.
+     */
+    @Test
+    fun replayGateUsesTheLiveQuantizedIntervalAtTheBoundary() {
+        val step = 33_333_333L
+        val t0 = 1_000_000_000L
+        val boundaryDepthTs = t0 + 3 * step
+        val gap = 66_662_000L // 66.662 ms
+        val packets = listOf(
+            packet(t0),
+            packet(t0 + step),
+            packet(t0 + 2 * step),
+            packet(boundaryDepthTs, frameTsNanos = boundaryDepthTs + gap),
+        )
+
+        // The live gate on the same timestamps: armed by the third interval,
+        // and it refuses the boundary pair.
+        val live = LiveGate()
+        val liveSkips = packets.map { live.skips(it.depthTimestampNanos, it.frameTimestampNanos) }
+        assertEquals(listOf(false, false, false, true), liveSkips)
+        val quantizedLimitMs = 2.0 * (live.counters.depthIntervalMsAvg.get() / 100.0)
+        val unquantizedLimitMs = 2.0 * (3 * step / 1e6)
+        val gapMs = gap / 1e6
+        assertTrue("the case sits between the two limits: quantized < gap < unquantized",
+            quantizedLimitMs < gapMs && gapMs < unquantizedLimitMs)
+
+        // The replay gate decides exactly like live.
+        val outcome = FusionReplay.replaySequential(packets.asSequence(), settings)
+        assertEquals(4, outcome.frames)
+        assertEquals("the boundary pair is refused exactly like live", 3, outcome.integrated)
+        assertEquals(1L, outcome.stalePairSkipped)
+        assertEquals(0, outcome.failedFrames)
+    }
 }

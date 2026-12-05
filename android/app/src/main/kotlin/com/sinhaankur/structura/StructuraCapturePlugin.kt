@@ -388,6 +388,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
   val liveSurfacePreview: Boolean get() = liveSurfacePreviewFlag.enabled
 
   /**
+   * The point-occlusion flag (`setPointOcclusion`): default FALSE, reset by
+   * every `start`, written by the Details-panel switch through the channel.
+   * The GL thread reads it each frame (the world-point pass and the depth
+   * copy) — with it false neither touches the occlusion texture.
+   */
+  private val pointOcclusionFlag = PointOcclusionFlag()
+
+  /** The GL thread's per-frame read: fade points behind nearer live depth? */
+  val pointOcclusion: Boolean get() = pointOcclusionFlag.enabled
+
+  /**
    * `setLiveOverlay` — the Phase 3 channel contract: Dart hands the renderer
    * each provisional object's closed outline in the scan world frame, its
    * class code and its confidence-derived alpha. Validation is strict and
@@ -444,6 +455,27 @@ class StructuraCapturePlugin(private val activity: Activity) :
     result.success(null)
   }
 
+  /**
+   * `setPointOcclusion` — the Details-panel switch that fades scanned points
+   * where the live depth shows a nearer real surface
+   * ([ArDepthRenderer.drawWorldPoints]). Strict and typed like
+   * `setLiveSurfacePreview`: a non-boolean argument answers `invalid-argument`
+   * and leaves the flag UNCHANGED. The write is visible to the GL thread's
+   * next frame (volatile) — no session churn, no events.
+   */
+  private fun setPointOcclusion(call: MethodCall, result: MethodChannel.Result) {
+    val enabled = PointOcclusionFlag.parseArgument(
+        call.argument<Any>(PointOcclusionFlag.ARG_ENABLED))
+    if (enabled == null) {
+      result.error("invalid-argument",
+          "${PointOcclusionFlag.METHOD} needs a boolean " +
+              "'${PointOcclusionFlag.ARG_ENABLED}'.", null)
+      return
+    }
+    pointOcclusionFlag.set(enabled)
+    result.success(null)
+  }
+
   // ── session state machine — session touched only on the GL thread ────────
   @Volatile var glSession: Session? = null
   @Volatile var glStartRequested = false
@@ -458,9 +490,13 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile var glSessionRunning = false
     private set
 
-  /** Who owns the current pause: an explicit user pause must NEVER be
-   *  overridden by the Activity lifecycle (backgrounding pauses the session,
-   *  foregrounding must not auto-resume a session the user paused). */
+  /**
+   * Who owns the current pause: set by `pause` and cleared ONLY by the
+   * explicit user Resume (`resume` with `unpause: true` — see [ResumeGate]),
+   * never by the argument-less probe. An explicit user pause must NEVER be
+   * overridden by the Activity lifecycle (backgrounding pauses the session,
+   * foregrounding must not auto-resume a session the user paused).
+   */
   @Volatile private var pausedByUser = false
 
   /** The host Activity is backgrounded (onPause seen, onResume not yet). */
@@ -521,29 +557,37 @@ class StructuraCapturePlugin(private val activity: Activity) :
         result.success(null)
       }
       "resume" -> {
-        // Two jobs, honestly separated: still resumes a PAUSED session
-        // (unchanged pause/resume lifecycle), and answers the Dart
-        // "Continue scanning" gate — true only when a live checkpoint session
-        // exists AND the ARCore session is actually open and running right
-        // now. A closed session answers false (never a ghost continuation).
-        val live = glSession != null && checkpointLiveness.hasOpenSession() &&
-            checkpointLiveness.canContinue(glSessionRunning)
-        // The unpause request is raised ONLY for an actually-paused session:
-        // a probe on a live running session must not touch it (a redundant
-        // resume would re-anchor the session stats), and a lifecycle-paused
-        // session belongs to the Activity lifecycle, which un-pauses it on
-        // foreground itself.
-        if (!live && glSession != null && !glSessionRunning && !lifecyclePaused) {
+        // Two jobs, separated by the optional `unpause` argument. WITHOUT it
+        // the call is a pure PROBE of the Dart "Continue scanning" gate —
+        // true only when a live checkpoint session exists AND the ARCore
+        // session is actually open and running right now (a closed session
+        // answers false, never a ghost continuation) — and it changes NO
+        // state: Dart probes after every checkpoint, and a probe must not
+        // un-pause a session the USER paused. Only the explicit user Resume
+        // button sends `unpause: true`, and only that raises the unpause
+        // request ([ResumeGate]).
+        val decision = ResumeGate.decide(
+            unpause = call.argument<Any>(ResumeGate.ARG_UNPAUSE) == true,
+            hasSession = glSession != null,
+            sessionRunning = glSessionRunning,
+            lifecyclePaused = lifecyclePaused,
+            continuable = checkpointLiveness.hasOpenSession() &&
+                checkpointLiveness.canContinue(glSessionRunning),
+        )
+        if (decision.raiseUnpause) {
           glResumeRequested = true
+          // The explicit user Resume is the ONLY writer that hands the pause
+          // back: the lifecycle code reads this to decide who owns a pause.
+          pausedByUser = false
         }
-        pausedByUser = false
-        result.success(live)
+        result.success(decision.live)
       }
       "finish" -> finish(result)
       "checkpoint" -> checkpoint(result)
       "cancel" -> cancel(result)
       "setLiveOverlay" -> setLiveOverlay(call, result)
       "setLiveSurfacePreview" -> setLiveSurfacePreview(call, result)
+      "setPointOcclusion" -> setPointOcclusion(call, result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
       "replayRecording" -> replayRecording(
@@ -603,6 +647,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // …and the world-point preview re-arms at its default ON: the Dart side
     // re-sends the user's persisted choice right after this start returns.
     liveSurfacePreviewFlag.resetForNewStart()
+    // …and the point occlusion re-arms at its default OFF, the same way.
+    pointOcclusionFlag.resetForNewStart()
     if (liveVectorize) {
       Log.i("StructuraCapture",
           "liveVectorize enabled — live plane fit snapshots every " +
@@ -812,6 +858,42 @@ class StructuraCapturePlugin(private val activity: Activity) :
   }
 
   /**
+   * The pure decision behind the `resume` channel method. The method serves
+   * two callers that must not share side effects: Dart probes the
+   * "Continue scanning" gate after every checkpoint (no argument), and the
+   * user's Resume button un-pauses a session the user paused
+   * (`unpause: true`). [decide] answers what the probe reports and whether
+   * the call is allowed to raise the unpause request — a probe never is, so
+   * a user pause survives any number of probes. The unpause request is
+   * raised ONLY for an actually-paused session: a running session must not
+   * be touched (a redundant resume would re-anchor the session stats), and
+   * a lifecycle-paused session belongs to the Activity lifecycle, which
+   * un-pauses it on foreground itself. Pure and JVM-tested
+   * ([CheckpointSessionTest]) — the plugin itself needs an Activity.
+   */
+  object ResumeGate {
+    /** The optional boolean argument key of the `resume` method. */
+    const val ARG_UNPAUSE = "unpause"
+
+    /** What one `resume` call answers and whether it may un-pause. */
+    class Decision(val live: Boolean, val raiseUnpause: Boolean)
+
+    fun decide(
+        unpause: Boolean,
+        hasSession: Boolean,
+        sessionRunning: Boolean,
+        lifecyclePaused: Boolean,
+        /** A live checkpoint session the user could continue. */
+        continuable: Boolean,
+    ): Decision {
+      val live = hasSession && continuable
+      val raiseUnpause = unpause && !live && hasSession && !sessionRunning &&
+            !lifecyclePaused
+      return Decision(live, raiseUnpause)
+    }
+  }
+
+  /**
    * Wire one finish-or-checkpoint request: deliver to Dart on settle, guard
    * with the watchdog, and clear the single-flight slot on first settlement.
    * Returns false (and replies nothing further here) when the single-flight
@@ -827,8 +909,22 @@ class StructuraCapturePlugin(private val activity: Activity) :
     req.onFail = { code, message ->
       mainHandler.post { result.error(code, message, null) }
     }
-    val watchdog = Runnable { req.fail("finish-timeout",
-        "Native fusion did not complete within ${FINISH_TIMEOUT_MS / 1000}s.") }
+    val watchdog = Runnable {
+      // Failing the Dart request alone used to leave the ARCore session
+      // open with the camera running behind a worker that never answers.
+      // Only a watchdog that actually settled the request tears the
+      // capture down — the request may have settled on the worker thread
+      // while this runnable was already leaving the queue.
+      if (req.fail("finish-timeout",
+          "Native fusion did not complete within ${FINISH_TIMEOUT_MS / 1000}s.")) {
+        // The same path as `cancel`: the GL thread closes the session on
+        // its next frame (cancelRequested), and the recording abort and
+        // worker reset queue behind the wedged work, to run if it ever
+        // drains. Queued work that settles later finds its request already
+        // settled and its session already closed — both are no-ops there.
+        cancelCaptureInternals()
+      }
+    }
     req.onFirstSettle = {
       mainHandler.removeCallbacks(watchdog)
       finishSlot.clear(req)
@@ -1219,11 +1315,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
       latch.countDown()
     }
 
-    /** Typed failure: the Dart side maps [code] to a [CaptureFailure]-class error. */
-    fun fail(code: String, message: String) {
-      if (!beginSettle()) return
+    /**
+     * Typed failure: the Dart side maps [code] to a [CaptureFailure]-class error.
+     * Returns true when THIS call settled the request, false when it had
+     * already settled (success, failure or watchdog) — the watchdog uses the
+     * answer to tear the capture down only for a request it failed itself.
+     */
+    fun fail(code: String, message: String): Boolean {
+      if (!beginSettle()) return false
       onFail?.invoke(code, message)
       latch.countDown()
+      return true
     }
 
     private fun beginSettle(): Boolean {

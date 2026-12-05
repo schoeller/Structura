@@ -295,10 +295,26 @@ void main() {
     await tester.runAsync(() async {
       await tester.ensureVisible(target);
       await tester.tap(target);
+    });
+    await settleUi(tester);
+
+    // Sharing camera images is confirmed at the moment of sharing.
+    final confirmShare = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text('Share'),
+    );
+    expect(find.text('Share this recording?'), findsOneWidget);
+    expect(find.textContaining('camera images and depth frames'), findsOneWidget);
+    expect(confirmShare, findsOneWidget);
+    expect(shared, isNull, reason: 'nothing is shared before the confirmation');
+
+    await tester.runAsync(() async {
       // Wait for the real recursive directory enumeration, not fake time.
+      await tester.tap(confirmShare);
       await shareCalled.future;
     });
     await settleUi(tester);
+    expect(find.byType(AlertDialog), findsNothing);
     final paths = shared?.map((file) => file.path).toSet();
     expect(paths, {
       recording.path,
@@ -309,6 +325,35 @@ void main() {
     });
     expect(paths?.first, recording.path);
     expect(subject, 'Structura STR1 recording and diagnostics');
+  });
+
+  testWidgets('share is cancelled: nothing leaves the device', (tester) async {
+    makeRecording('private');
+    var shareCalls = 0;
+    await pumpPanel(
+      tester,
+      shareHandler: (files, value) async => shareCalls++,
+    );
+
+    final target = outlinedButtonWithText('Share');
+    await tester.runAsync(() async {
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+    });
+    await settleUi(tester);
+    expect(find.text('Share this recording?'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await settleUi(tester);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(shareCalls, 0);
+
+    // Share still works afterwards (the guard was released).
+    await tester.runAsync(() async {
+      await tester.tap(target);
+    });
+    await settleUi(tester);
+    expect(find.text('Share this recording?'), findsOneWidget);
   });
 }
 

@@ -147,14 +147,19 @@ void main() {
       isTrue,
     );
 
-    // Open Details: the switch is there, and on.
+    // Open Details: the switch is there, and on. (Two switches live in the
+    // panel since the occlusion switch was added below this one — pick the
+    // preview switch by its title.)
     await tester.tap(find.byTooltip('Show details'));
     await tester.pump();
     expect(
       find.text('Show scanned surface in camera view'),
       findsOneWidget,
     );
-    final switchFinder = find.byType(SwitchListTile);
+    final switchFinder = find.ancestor(
+      of: find.text('Show scanned surface in camera view'),
+      matching: find.byType(SwitchListTile),
+    );
     expect(switchFinder, findsOneWidget);
     expect(tester.widget<SwitchListTile>(switchFinder).value, isTrue);
 

@@ -360,20 +360,73 @@ pw.Widget _row(String label, String value) => pw.Padding(
 
 // ── text safety ──────────────────────────────────────────────────────────────
 
-/// The default (Type 1) PDF fonts encode text as latin1: typographic dashes,
-/// curly quotes and ellipses are NOT encodable — feeding them in throws at
-/// layout time. Every string that reaches a widget goes through here, so
-/// report-sourced text ("Depth from motion — approximate geometry",
-/// recommendation lines) renders as ASCII instead of failing the export.
-String _t(String s) => s
-    .replaceAll('—', '-')
-    .replaceAll('–', '-')
-    .replaceAll('−', '-')
-    .replaceAll('’', "'")
-    .replaceAll('‘', "'")
-    .replaceAll('“', '"')
-    .replaceAll('”', '"')
-    .replaceAll('…', '...');
+/// Code points the bundled (default Type 1) PDF font can actually draw,
+/// beyond plain ASCII: WinAnsiEncoding covers U+0000–U+00FF, and of the
+/// C1 range U+0080–U+009F only these are assigned (the rest, and U+00AD,
+/// resolve to the blank .notdef box).
+const Set<int> _winAnsiC1 = {
+  0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, //
+  0x8A, 0x8B, 0x8C, 0x8E, 0x91, 0x92, 0x93, 0x94, 0x95, //
+  0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9E, 0x9F, //
+};
+
+/// The default (Type 1) PDF fonts encode text as latin1 and draw nothing
+/// beyond WinAnsiEncoding: typographic dashes, curly quotes and ellipses
+/// would print as blank boxes, and every other character the font lacks
+/// (Chinese, Japanese, Korean, Cyrillic, Arabic, emoji …) too. Every string
+/// that reaches a widget goes through here:
+///
+///  * the seven typographic characters below keep their readable ASCII
+///    substitutes (unchanged output for every report that already worked);
+///  * every OTHER character the font cannot draw — including control
+///    characters — becomes a visible ASCII notation: `\uXXXX` for a BMP code
+///    point, `\u{X}` beyond it — instead of a blank box, so a scan name is
+///    still recoverable from the printed report. Without bundling a large
+///    font this is the honest rendering: the escape is shown, never an empty
+///    glyph that silently drops text.
+String _t(String s) {
+  final out = StringBuffer();
+  for (final r in s.runes) {
+    switch (r) {
+      case 0x2014: // em dash
+        out.write('-');
+      case 0x2013: // en dash
+        out.write('-');
+      case 0x2212: // minus sign
+        out.write('-');
+      case 0x2019: // right single quotation mark
+        out.write("'");
+      case 0x2018: // left single quotation mark
+        out.write("'");
+      case 0x201C: // left double quotation mark
+        out.write('"');
+      case 0x201D: // right double quotation mark
+        out.write('"');
+      case 0x2026: // ellipsis
+        out.write('...');
+      default:
+        if (_drawable(r)) {
+          out.writeCharCode(r);
+        } else {
+          out.write(_escape(r));
+        }
+    }
+  }
+  return out.toString();
+}
+
+/// Whether the bundled font has a glyph for [r]: printable ASCII, the
+/// assigned WinAnsi C1 characters, and Latin-1 from U+00A0 up (minus the
+/// invisible soft hyphen). Control characters are not glyphs.
+bool _drawable(int r) =>
+    (r >= 0x20 && r <= 0x7E) ||
+    (r >= 0xA0 && r <= 0xFF && r != 0xAD) ||
+    _winAnsiC1.contains(r);
+
+/// `\uXXXX` (BMP) or `\u{X}` (supplementary planes), uppercase hex.
+String _escape(int r) => r <= 0xFFFF
+    ? '\\u${r.toRadixString(16).toUpperCase().padLeft(4, '0')}'
+    : '\\u{${r.toRadixString(16).toUpperCase()}}';
 
 /// "2026-01-01 12:30" — local time, ASCII, no locale dependency.
 String _formatDateTime(DateTime dt) {

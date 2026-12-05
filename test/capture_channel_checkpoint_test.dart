@@ -57,4 +57,36 @@ void main() {
     );
     expect(calls, ['finish']);
   });
+
+  test('resume always sends `unpause`: false for the probe, true for Resume',
+      () async {
+    final List<Map<Object?, Object?>> resumeArgs = [];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'resume') {
+        resumeArgs.add(call.arguments! as Map<Object?, Object?>);
+        // The native side echoes the probe's answer.
+        return resumeArgs.last['unpause'] == false;
+      }
+      return null;
+    });
+
+    // The default is the pure probe — no unpause request.
+    expect(await CaptureChannel.instance.resume(), isTrue);
+    // The explicit user Resume asks native to un-pause.
+    expect(await CaptureChannel.instance.resume(unpause: true), isFalse);
+
+    expect(calls, ['resume', 'resume']);
+    expect(resumeArgs, hasLength(2));
+    expect(resumeArgs[0], {'unpause': false});
+    expect(resumeArgs[1], {'unpause': true});
+  });
+
+  test('resume stays a false probe in simulate mode and sends nothing',
+      () async {
+    CaptureChannel.instance.simulate = true;
+    expect(await CaptureChannel.instance.resume(unpause: true), isFalse);
+    expect(calls, isEmpty);
+  });
 }

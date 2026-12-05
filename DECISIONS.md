@@ -68,25 +68,32 @@ behaviour is preserved byte-for-byte (existing tests pass unchanged).
 | Constant | Value | Role |
 |---|---|---|
 | `defaultNormalDotThreshold` | 0.98 (≈11.5°) | region-growing normal similarity |
-| `defaultDistanceBandVoxels` | 1.0 | distance band in voxels (≥ one voxel per brief) |
+| `defaultDistanceBandVoxels` | 2.0 | distance band in voxels (1.0 at Phase 1; changed to 2.0 in D8 below) |
 | `defaultDistanceBandMinMeters` | 0.02 m | band floor (a fixed 2 cm band is finer than Room's 3 cm voxels) |
 | `defaultVoxelSizeMeters` | 0.03 m | voxel size when the scan reports none |
 | `defaultMinRegionPoints` | 50 | minimum region size |
-| `defaultGroundMaxTiltDeg` | 15° | ground candidate tilt window |
+| `defaultGroundMaxTiltDeg` | 25° | ground candidate tilt window (15° at Phase 1; raised to 25° with the ceiling class, D12) |
+| `defaultCeilingMaxTiltDeg` | 25° | ceiling candidate tilt window (added with the ceiling class, D12) |
 | `defaultWallMaxTiltDeg` | 15° | wall candidate tilt window |
 | `defaultSheetPileMinAspectRatio` | 3.0 | sheet-pile elongation gate |
 | `defaultSheetPileMinAreaM2` | 1.0 m² | sheet-pile minimum area |
-| `defaultRippleMinAmplitudeMeters` | 0.01 m | ripple measurability floor |
-| `defaultRippleMinPeriodMeters` | 0.05 m | ripple period search lower bound |
+| `defaultRippleMinAmplitudeMeters` | 0.015 m | ripple measurability floor (0.01 m at Phase 1; changed in D8) |
+| `defaultRippleMinPeriodMeters` | 0.10 m | ripple period search lower bound (0.05 m at Phase 1; changed in D8) |
 | `defaultRippleMaxPeriodMeters` | 1.0 m | ripple period report upper bound |
 | `defaultHistogramBins` | 24 | histogram fallback seeding bins |
 
 Internal fitter constants (lib/vectorize/plane_fit.dart, all "unvalidated
 until device-tested"): histogram support fraction 0.02 and 24-triangle floor,
-15° seed-merge separation, 16-seed cap, 16-vertex outline simplification,
-ripple bin width = minPeriod/2, ripple correlation ≥ 0.5 (±0.02 fundamental
-tolerance), Jacobi 32 sweeps / 1e-13, covariance trace 1e-12, hull epsilon
-1e-12, seed-normal epsilon 1e-9.
+15° seed-merge separation (`_histogramMinSeparationRad` 0.26 rad), 16-seed
+cap, 16-vertex outline simplification, ripple bin width = minPeriod/2, ripple
+correlation ≥ 0.7 (`_rippleMinCorrelation`; a flat wall with 1 cm of noise
+still cleared the previous 0.5 once the band was widened to two voxels),
+fundamental-tolerance 0.02 on the correlation, Jacobi 32 sweeps / 1e-13,
+covariance trace 1e-12, hull epsilon 1e-12, seed-normal epsilon 1e-9.
+
+The table shows the values the code has on 2026-12-05, not the Phase 1
+values. Where the two differ, the table says so and the change is recorded
+under the batch that made it (D8, D12).
 
 Integration constants added by this session:
 
@@ -145,12 +152,17 @@ a snapshot arriving during a fit replaces the pending one and runs when the
 current fit lands (drop, never queue); snapshots whose `liveSeq` is not
 greater than the last accepted one are stale and dropped.
 
-### Android-first (iOS deferred)
-The `liveVectorize` flag (default OFF) is offered ONLY for Room scans on
-Android (the same rule as the flatter-walls switch): iOS has no live point
-stream yet, so live fitting is deferred there — post-capture Phase 1 fitting
-works on both platforms unchanged. Events without the `live*` keys (iOS,
-flag OFF, older Android builds) change nothing: no fits, no verdict, no
+### Both platforms since v0.14.0 (Android first, iPhone added later)
+The `liveVectorize` flag (default OFF) was offered only for Room scans on
+Android at first (the same rule as the flatter-walls switch), because the
+iPhone plugin had no live point stream. Since v0.14.0 the iPhone plugin sends
+the same `live*` keys (`ios/Runner/StructuraCapturePlugin.swift` reads the
+`liveVectorize` start argument and emits `liveSeq`, `livePointCount`,
+`livePoints`, `livePlaneCount`, `livePlanes` from the tracked feature points),
+so live fitting, the verdict, the overlays and the surface preview exist on
+both platforms. The iPhone side is compiled by CI but has never been run on a
+device; only Android is device-validated. Events without the `live*` keys
+(flag OFF, older builds) change nothing: no fits, no verdict, no
 report row, byte-identical behaviour. At finish the live objects are
 discarded and the post-capture fit stays authoritative; the scan records
 only its FIRST "enough" moment (`liveFitEnoughSeconds` in
@@ -197,13 +209,14 @@ device-tested**:
 - The payload (lib/vectorize/live_overlay.dart, pure Dart) carries, per
   object in fit order: the closed outline in the scan world frame
   (Float32List XYZ), the outline vertex count, the class code (0 ground,
-  1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane), and the alpha.
+  1 road, 2 wall, 3 sheetPile, 4 unclassifiedPlane, 5 ceiling), and the alpha.
   Non-provisional objects, outlines under three vertices and non-finite
   coordinates are skipped — never a crash. Empty points CLEAR the native
   overlay; mismatched lengths answer PlatformException('invalid-overlay'),
   which the Dart side logs once and swallows (as is MissingPluginException —
-  iOS and older Android builds simply draw no overlay; the HUD is unaffected,
-  and the overlay is Android-only this phase per the owner's deferral).
+  older Android builds simply draw no overlay; the HUD is unaffected). The
+  same payload is drawn by the Android renderer and, since v0.14.0, by the
+  iPhone plugin (compiled, not run on a device).
 
 ### Finish (drift handling 4c)
 When live fitting was on for the scan, the capture screen runs the
@@ -334,3 +347,115 @@ and unvalidated beyond them.
 - Corridor: one long wall with 7,542 points, the floor with 5,982.
 - Room: one ceiling, one floor, seven wall pieces.
 - Ceiling scan: three ceilings (the largest with 1,142 points), five walls.
+
+## Review fixes — 2026-12-05
+
+Decisions taken while fixing the findings of the 2026-12-05 review (branch
+`review-fixes-2026-12`). None of these has been run on a phone.
+
+### R1 — Resume probe separated from an explicit unpause (`unpause` argument)
+`resume()` on the capture channel is a pure probe by default: it answers
+whether a live checkpoint session exists and changes nothing; only
+`resume(unpause: true)` asks a session the user paused to continue. Reason:
+the screen needs to know whether "Continue scanning" is possible without
+restarting a paused session as a side effect, so the question and the action
+are two separate jobs behind one method.
+
+### R2 — Back-gesture guard on the capture screen
+The system back gesture on the capture screen asks before it leaves, in the
+same cases as the Close button: a scan in progress and an unsaved result
+waiting for a decision. Reason: an edge swipe used to leave the screen and
+silently drop the scan or leave the camera session running.
+
+### R3 — Scan metadata is written atomically
+`scan.json` is written to a temporary file and renamed over the old one.
+Reason: a rename is atomic on the file systems in question, so a crash or
+kill in the middle of a save leaves either the complete old file or the
+complete new one, never a truncated file the home screen cannot read.
+
+### R4 — Typed errors for non-finite coordinates in LAS and GLB
+The LAS and GLB writers throw a typed error when a coordinate is not a
+finite number, instead of writing it. Reason: a NaN or infinity written into
+a binary file is accepted silently and corrupts the reader's view of the
+scan, so failing with a named error is the honest outcome.
+
+### R5 — PDF: escape characters the bundled font cannot draw
+Scan names in the PDF report have characters the bundled font cannot draw
+replaced before the page is laid out. Reason: an unsupported glyph would
+otherwise break the PDF text or render as nothing, and the report should
+never fail over a scan name.
+
+### R6 — Per-export location choice for E57 and IFC
+Exporting an E57 or IFC file of a geotagged scan asks whether to include the
+position, default off, exactly like the PDF report and the review bundle.
+Reason: these files embed the GPS position in their headers, so the choice
+belongs to the person exporting, each time, rather than to a global setting.
+
+### R7 — Confirmation before sharing a frame recording
+Sharing a recording from Diagnostics asks for confirmation first. Reason: a
+recording contains the camera images of the scan, which is more than the
+mesh a user may expect to be handing over.
+
+### R8 — Mesh index width on iPhone follows ARKit's index size
+When the iPhone plugin packs the mesh, it reads each triangle index with the
+width ARKit reports (`bytesPerIndex`) instead of assuming 32-bit. Reason:
+ARKit may hand over a 16-bit index buffer, and reading it as 32-bit would
+turn the scan's triangles into nonsense without any error.
+
+### R9 — The finish watchdog closes the session
+When the finish watchdog fires, the session is closed, not just reported as
+timed out. Reason: a finish that hangs must not keep the camera and the AR
+session running after the user has been told the scan failed.
+
+### R10 — Replay uses the live frame-time quantization
+Replay quantizes frame times exactly as the live capture does. Reason: the
+promise of a replay is that it repeats the live computation on the recorded
+input, and a different time quantization would make the replay disagree with
+the live result for reasons that have nothing to do with the data.
+
+### R11 — Ceiling is class code 5 with its own native colour
+The live overlay payload carries the ceiling as class code 5, and the native
+renderer draws it in its own colour rather than the ground colour. Reason:
+the ceiling has been its own class since D12, and an overlay that paints a
+ceiling as a floor misleads the person scanning.
+
+### Documents corrected in the same pass
+The Phase 1 threshold table above now shows the values the code has (ground
+and ceiling tilt 25°, ripple correlation 0.7, the D8 values) and the overlay
+payload lists class code 5. Statements that the iPhone cannot be built, or
+that live fitting and overlays are Android-only, were corrected in
+`README.md`, `ROADMAP.md`, `docs/HANDOVER.md` and `docs/ARCHITECTURE.md`.
+
+### R12 — Scanned points are hidden behind nearer objects (switch, default off)
+The camera-view surface preview can fade a scanned point where the phone's
+live depth shows that the real surface at that screen position is clearly
+nearer (a chair or a person in front of an already-scanned wall). It is a
+second switch under "Show scanned surface in camera view", it is remembered,
+it exists on Android only, and it is OFF by default. Reason: the points used
+to be drawn over everything in front of them, but the feature has never run
+on a phone, so nobody may be switched into it by default.
+
+How it decides:
+
+- The live depth of a recent frame is kept as one small texture and read at
+  each point's screen position, with no filtering (nearest neighbour). The
+  frame order means the pass reads the copy an earlier frame made, so the
+  depth is one or two frames behind the camera image.
+- A point is fully visible while the live depth is within 8 cm of the
+  point's distance or farther; it is fully hidden once the live depth is
+  at least 16 cm or 2 % of the point's distance (whichever is larger)
+  nearer; in between it fades linearly.
+- Fail open: a point stays fully visible wherever the live depth is missing
+  (no depth value), where its confidence is below 64 (on ARCore's 0–255
+  scale), where no confidence image exists for that frame, or where the
+  depth copy is older than 200 ms. A wrongly hidden point would read as "not
+  scanned yet".
+- With the switch off, the renderer does none of this and the frame is the
+  one drawn before the feature existed.
+- The occlusion shader is a separate program, built the first time it is
+  needed. The plain preview keeps the shader it had before, and if the
+  occlusion shader fails to compile on a phone the preview falls back to
+  it.
+
+The two tolerances, the confidence floor and the age limit are starting
+values. None of them has been measured on a device.

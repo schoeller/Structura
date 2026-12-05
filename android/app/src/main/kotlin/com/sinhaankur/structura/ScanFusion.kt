@@ -224,6 +224,13 @@ class ScanFusion(
             lastPackMs = 0f
             lastVoxelFill = 0.0
             lastVoxelCapReached = false
+            // The grid is empty again: publish an EMPTY snapshot to the
+            // surface-preview listener, so the renderer drops the previous
+            // scan's drawn points — a new `start` can keep the same ARCore
+            // session (no renderer open/close to clear them). The LIVE
+            // VECTORIZE listener is deliberately NOT told: an empty snapshot
+            // is not a live event and must not touch `liveSeq`.
+            snapshotListener?.let { it(FloatArray(0), 0) }
         }
     }
 
@@ -431,7 +438,12 @@ class ScanFusion(
             // Recording FIRST, so a replay reproduces exactly what was fused.
             // Its cost is timed separately: it runs on the same worker as the
             // integration, so a slow disk is a direct cause of dropped frames.
+            // After a failed append the writer refuses every later frame
+            // (nothing is written behind a tear): the flag spares the rest
+            // of the session one refused append — and one error line — per
+            // frame.
             recording?.let {
+                if (recordingFailed) return@let
                 val recStart = System.nanoTime()
                 try {
                     it.append(packet)

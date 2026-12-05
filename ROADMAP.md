@@ -6,7 +6,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ Scan data model (`MeshData`, `PointCloud`, `Scan`, honest `CaptureQuality`)
 - ✅ Capture channel contract + STM1/STC1 binary codec
 - ✅ Mesh optimization (weld · islands · vertex-cluster decimate · normals · autoClean)
-- ✅ Exporters: OBJ, glTF/GLB, PLY (mesh + cloud), STL
+- ✅ Exporters: OBJ, glTF/GLB, PLY (mesh + cloud), STL, DXF, LAS 1.4, E57,
+  IFC 4x3, PDF scan report
 - ✅ Export service (share sheet + save-to-Photos). USDZ native round-trip is
   **not implemented** — the `structura/export` channel has no native handler on
   either platform (Dart degrades to a typed `ExportException`)
@@ -26,6 +27,10 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 - ✅ **v0.13.0** — scan quality batch: faster recording, tracked feature
   points, ceiling class, thick-surface merging, aim-to-fit preview,
   stabilising phase, graphics-processor rendering.
+- ✅ **v0.15.0** — fixes from the code review of 2026-12-05 (exports, storage,
+  capture screen, Android recording and session handling, iPhone mesh reading),
+  and an optional, off-by-default hiding of scanned points behind nearer
+  objects on Android. None of it has run on a phone; see `docs/HANDOVER.md`.
 - ✅ **v0.14.0** — iPhone app builds on GitHub CI; camera view, live fitting,
   overlays and surface preview on iPhone (compiled, not run on a device).
 - ✅ **v0.8.0** — scan precision fixes, per-preset processing, 'Straighten walls'
@@ -36,8 +41,9 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
   PDF scan report; LAS 1.4 / E57 / IFC 4x3 exports; `View in AR` availability;
   Outdoor preset. iOS parity batch 1 is written but **not compiled or tested**
   (needs a Mac build); iOS frame recording and replay are still missing.
-- ✅ **v0.1.0–v0.1.1** — CI APK pipeline (every push/PR; releases on `v*` tags);
-  honest ARCore diagnostics with in-app install/update path
+- ✅ **v0.1.0–v0.1.1** — CI APK pipeline (runs on pushes to `main` and
+  `correctness-and-replay`, on every pull request and by hand; releases on
+  `v*` tags); honest ARCore diagnostics with in-app install/update path
 - ✅ **v0.1.2 — Android live capture**: camera background + fused, coloured
   point cloud (DEPTH16 back-projection through camera-image intrinsics, YUV
   colour sampled per point), auto-orbiting coverage preview inset, saved as a
@@ -67,7 +73,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
 1. ✅ **3D viewport** (`lib/ui/mesh_view.dart`) — interactive software renderer
    (no GL plugin): orbit/pan/pinch, painter's-algorithm depth sort, headlight
    lambert, solid/wireframe/points/confidence modes, FOV-fit framing, auto
-   points-fallback above 60k tris. `renderScanToPng()` gives the Photos render
+   points-fallback above 400k tris (60k before v0.13.0; the graphics processor
+   draws the triangles since v0.13.0). `renderScanToPng()` gives the Photos render
    (`ui.PictureRecorder → toImage`). Camera math in `camera_math.dart`, tested.
 2. 🟡 **iOS capture wiring** — real ARKit capture in
    `ios/Runner/StructuraCapturePlugin.swift` (ARSessionDelegate; `ARMeshAnchor`
@@ -75,8 +82,8 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
    `StructuraArPlugin.swift` presents scans via AR Quick Look. The plugin now
    emits coverage/frameCount/vertexCount/keyframes events plus status and
    typed capture-state events, and finish/checkpoint send `diagnostics`
-   (settings/counters/sessionStats) and `planes`. Honest caveat: still not
-   compiled or device-validated (no Xcode project in this repository) — so the
+   (settings/counters/sessionStats) and `planes`. Honest caveat: compiled by
+   the iOS CI workflow since v0.14.0 but never run on a device — so the
    device-validated live capture loop remains Android-only in practice.
 3. ✅ **Android capture wiring** — live TSDF + Surface-Nets meshing shipped
    (v0.2.1) and user-validated on a Pixel 7a: "geometry seems usable, needs
@@ -117,8 +124,18 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
   LiDAR Scene Reconstruction) emitting coverage/frameCount/vertexCount/
   keyframes events plus status and typed capture-state events, and
   finish/checkpoint send `diagnostics` (settings/counters/sessionStats) and
-  `planes` — but it has not been compiled or device-validated yet (there is
-  no Xcode project in this repository to build it from).
+  `planes`. The Xcode project is tracked (`ios/Runner.xcodeproj`, iOS 14.0
+  and up) and the app is built by `.github/workflows/ios-build.yml`, but it
+  has never been run on an iPhone.
+- iPhone specifics: the point cloud of a finished scan comes from the last
+  camera frame only (Android: the whole fused scan); the loop-closure
+  measurement is not sent on iPhone; camera keyframes are kept within a
+  memory budget; the mesh is encoded off the main thread and its index width
+  follows ARKit's index size; frame recording and replay are not ported.
+- Plane fitter: outlines are convex hulls, so an L-shaped wall exports with
+  its inner corner cut off; the live verdict's "extent captured" is relative
+  to the densest plane of the same pass, so the first small wall patch can
+  count as captured.
 - USDZ export and "View in AR" are not available on either platform (no
   native `structura/export` handler).
 - `.gltf` currently emits a self-contained GLB under the name; split gltf+bin later.

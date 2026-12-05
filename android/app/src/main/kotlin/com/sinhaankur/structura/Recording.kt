@@ -83,13 +83,18 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
 /** Version 1 is the legacy settings layout. Version 2 includes every setting.
  *  Version 3 appends the LIVE VECTORIZE snapshot cadence (`liveSnapshotFrames`);
  *  older recordings read as the default cadence, and the reader still accepts
- *  every older version. */
+ *  every older version. Version 4 appends the seven fusion gate settings a
+ *  replay needs to reproduce the capture (`edgeThresholdRelative`,
+ *  `edgeThresholdMinMeters`, `missingConfidenceWeight`,
+ *  `rejectStalePoseDepthPairs`, `confidenceMode`, `confidenceSoftExponent`,
+ *  `confidenceSoftFloor`); older recordings read them as today's defaults. */
 object Recording {
     const val MAGIC = 0x53545231
     const val FOOTER = MAGIC xor 0x45
-    const val VERSION = 3
+    const val VERSION = 4
     const val VERSION_2 = 2
     const val VERSION_3 = 3
+    const val VERSION_4 = 4
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
@@ -178,6 +183,10 @@ class RecordingWriter(
     private var bytes = 8L
     private var settingsWritten = false
     private var closed = false
+    /** A write failed mid-recording (a torn block). Every later [append]
+     *  refuses without writing: frames appended behind a tear would be
+     *  unreadable to the salvage reader, which stops at the tear. */
+    private var failed = false
     /** Clock reading of the last durable sync — initialized at open, so the
      *  first periodic sync happens ~one interval after recording starts. */
     private var lastSyncMs = 0L
@@ -231,7 +240,7 @@ class RecordingWriter(
         if (settingsWritten || frames != 0) throw IOException("recording settings already written")
         try {
             val modeUtf8 = settings.modeLabel.toByteArray(Charsets.UTF_8)
-            val fields = ByteBuffer.allocate(modeUtf8.size + 47).order(ByteOrder.LITTLE_ENDIAN)
+            val fields = ByteBuffer.allocate(modeUtf8.size + 69).order(ByteOrder.LITTLE_ENDIAN)
             fields.putInt(modeUtf8.size)
             fields.put(modeUtf8)
             fields.putFloat(settings.voxelSizeMeters)
@@ -249,6 +258,15 @@ class RecordingWriter(
             // VERSION 3: the LIVE VECTORIZE snapshot cadence, so a replay can
             // emit the same live-snapshot sequence the capture produced.
             fields.putInt(settings.liveSnapshotFrames)
+            // VERSION 4: the fusion gate settings, so a replay integrates
+            // with the values the CAPTURE used instead of today's defaults.
+            fields.putFloat(settings.edgeThresholdRelative)
+            fields.putFloat(settings.edgeThresholdMinMeters)
+            fields.putFloat(settings.missingConfidenceWeight)
+            fields.put((if (settings.rejectStalePoseDepthPairs) 1 else 0).toByte())
+            fields.put((if (settings.confidenceMode == ConfidenceMode.SOFT) 1 else 0).toByte())
+            fields.putFloat(settings.confidenceSoftExponent)
+            fields.putFloat(settings.confidenceSoftFloor)
             val arr = fields.array()
             // Settings have only a length word; unlike frame blocks, no reserved word.
             out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(arr.size).array())
@@ -265,6 +283,13 @@ class RecordingWriter(
 
     fun append(p: RawFramePacket): Long {
         if (closed) throw IOException("RecordingWriter already closed")
+        // Nothing is written behind a tear — the refusal is counted like any
+        // other failed append, so the stats never claim a complete recording.
+        if (failed) {
+            stats.appendFailures.incrementAndGet()
+            throw RecordingException(
+                "recording failed earlier; frame ${frames + 1} is not written (salvage: ${partialFile.name})")
+        }
         try {
             if (!settingsWritten) throw IOException("recording settings have not been written")
             val block = serialize(p)
@@ -272,18 +297,34 @@ class RecordingWriter(
             writeBlockHeader(block.size)
             out.write(block)
             out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(crc).array())
-            frames++
-            bytes += 8 + block.size + 8
-            stats.framesWritten.set(frames.toLong())
-            stats.bytesWritten.set(bytes)
             // Speed contract: buffered by default; durable at most once per
             // recordingSyncIntervalMs (always again at close).
             maybeSync()
+            frames++
+            bytes += 8 + block.size + 8
+            // Counted only once the block AND its periodic sync went through:
+            // a failure above discards the buffered block (nothing is written
+            // behind a tear), so it must not be reported as written.
+            stats.framesWritten.set(frames.toLong())
+            stats.bytesWritten.set(bytes)
             return crc
         } catch (t: Throwable) {
             stats.appendFailures.incrementAndGet()
+            // The header of this block may already be out — that is
+            // accepted. From here on the writer refuses everything.
+            failed = true
             throw t
         }
+    }
+
+    /**
+     * Close after a write failure WITHOUT flushing: whatever of the torn
+     * block still sits in the stream buffer is discarded. A plain close()
+     * would flush it behind the tear and leave the salvage reader with a
+     * block header followed by misaligned bytes.
+     */
+    private fun closeDiscardingBuffer() {
+        try { rawOut.close() } catch (_: Throwable) {}
     }
 
     private fun writeBlockHeader(size: Int) {
@@ -298,7 +339,12 @@ class RecordingWriter(
     fun abort() {
         if (closed) return
         closed = true
-        try { out.close() } catch (_: Throwable) {}
+        if (failed) {
+            // A torn block's buffered remainder must not reach the file.
+            closeDiscardingBuffer()
+        } else {
+            try { out.close() } catch (_: Throwable) {}
+        }
         try { writeMeta(complete = false) } catch (_: Throwable) {}
         FusionLog.i("Recording", "recording aborted at $frames frames (salvage: ${partialFile.name})")
     }
@@ -308,7 +354,12 @@ class RecordingWriter(
         closed = true
         if (!stats.complete || !settingsWritten) {
             stats.closeFailures.incrementAndGet()
-            try { out.close() } catch (_: Throwable) {}
+            if (failed) {
+                // A torn block's buffered remainder must not reach the file.
+                closeDiscardingBuffer()
+            } else {
+                try { out.close() } catch (_: Throwable) {}
+            }
             writeMeta(complete = false)
             throw RecordingException("recording is incomplete; retaining salvage only")
         }
@@ -528,8 +579,8 @@ object RecordingReader {
             val magic = r.i32()
             if (magic != Recording.MAGIC) throw RecordingException("bad magic")
             val version = r.i32()
-            if (version != Recording.VERSION && version != Recording.VERSION_2 &&
-                version != Recording.LEGACY_VERSION
+            if (version != Recording.VERSION && version != Recording.VERSION_3 &&
+                version != Recording.VERSION_2 && version != Recording.LEGACY_VERSION
             ) {
                 throw RecordingException("unsupported version: $version")
             }
@@ -553,11 +604,24 @@ object RecordingReader {
             val voxelCenter = s.bytes(1)[0] == 1.toByte()
             // VERSION 3 appends the live-snapshot cadence; older recordings
             // (and the committed v2 fixtures) read as the shared default.
-            // Explicit VERSION_3 (not "anything above v2"): a future v4 with
-            // a different settings layout must not be misread as carrying
-            // this field.
+            // Explicit VERSION_3, not "anything above v2": a version below 3
+            // must not be misread as carrying this field (version 4 EXTENDS
+            // the version 3 layout, so it reads the cadence too).
             val liveFrames = if (version >= Recording.VERSION_3) s.i32()
                 else CaptureSettings.DEFAULT_LIVE_SNAPSHOT_FRAMES
+            // VERSION 4 appends the fusion gate settings; every older
+            // recording reads them as today's defaults.
+            val defaults = CaptureSettings()
+            val v4 = version >= Recording.VERSION_4
+            val edgeThresholdRelative = if (v4) s.f32() else defaults.edgeThresholdRelative
+            val edgeThresholdMinMeters = if (v4) s.f32() else defaults.edgeThresholdMinMeters
+            val missingConfidenceWeight = if (v4) s.f32() else defaults.missingConfidenceWeight
+            val rejectStalePairs = if (v4) s.bytes(1)[0] == 1.toByte()
+                else defaults.rejectStalePoseDepthPairs
+            val confidenceMode = if (v4 && s.bytes(1)[0] == 1.toByte()) ConfidenceMode.SOFT
+                else defaults.confidenceMode
+            val confidenceSoftExponent = if (v4) s.f32() else defaults.confidenceSoftExponent
+            val confidenceSoftFloor = if (v4) s.f32() else defaults.confidenceSoftFloor
             settings = CaptureSettings(
                 modeLabel = mode, voxelSizeMeters = voxel, minDepthMeters = minD,
                 maxDepthMeters = maxD, maxWeight = maxW, hardVoxelCap = cap,
@@ -567,6 +631,13 @@ object RecordingReader {
                 edgeWeight = edgeWeight,
                 integrationMode = if (voxelCenter) IntegrationMode.VOXEL_CENTER else IntegrationMode.RAY_BAND,
                 liveSnapshotFrames = liveFrames,
+                edgeThresholdRelative = edgeThresholdRelative,
+                edgeThresholdMinMeters = edgeThresholdMinMeters,
+                missingConfidenceWeight = missingConfidenceWeight,
+                rejectStalePoseDepthPairs = rejectStalePairs,
+                confidenceMode = confidenceMode,
+                confidenceSoftExponent = confidenceSoftExponent,
+                confidenceSoftFloor = confidenceSoftFloor,
             )
         }
 
