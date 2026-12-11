@@ -42,9 +42,9 @@ enum DeviceAccess {
     }
     switch kind {
     case "camera":
-      requestCameraAccess(result)
+      requestCameraAccess(result: result)
     case "location":
-      requestLocationAccess(result)
+      requestLocationAccess(result: result)
     default:
       result(FlutterError(code: "invalid-argument",
                           message: "requestAccess needs kind \"camera\" or \"location\".",
@@ -340,12 +340,20 @@ enum DeviceAccess {
     indices.reserveCapacity(36)
     var base: UInt32 = 0
     for face in faces {
-      let c = face.n * s
-      let corners = [
-        c - face.u * s - face.v * s,
-        c + face.u * s - face.v * s,
-        c + face.u * s + face.v * s,
-        c - face.u * s + face.v * s,
+      // Written as separate typed statements: one combined SIMD expression made
+      // the Swift type-checker give up ("unable to type-check in reasonable time").
+      let nAxis: SIMD3<Float> = face.n
+      let uAxis: SIMD3<Float> = face.u
+      let vAxis: SIMD3<Float> = face.v
+      let sF: Float = s
+      let c: SIMD3<Float> = nAxis * sF
+      let du: SIMD3<Float> = uAxis * sF
+      let dv: SIMD3<Float> = vAxis * sF
+      let corners: [SIMD3<Float>] = [
+        c - du - dv,
+        c + du - dv,
+        c + du + dv,
+        c - du + dv,
       ]
       for v in corners {
         positions.append(v.x); positions.append(v.y); positions.append(v.z)
@@ -455,7 +463,6 @@ enum DeviceAccess {
       if #available(iOS 14.0, *) {
         cfg.sceneReconstruction = .mesh
       }
-      cfg.preferredFramesPerSecond = 60
       return cfg
     }
 
