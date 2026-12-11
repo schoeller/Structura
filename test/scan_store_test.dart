@@ -29,7 +29,7 @@ void main() {
     if (await tmp.exists()) await tmp.delete(recursive: true);
   });
 
-  Scan makeScan({ScanPreset? preset}) {
+  Scan makeScan({ScanPreset? preset, String id = 'test-1'}) {
     final mesh = MeshData(
       positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
       indices: Uint32List.fromList([0, 1, 2]),
@@ -39,7 +39,7 @@ void main() {
       colors: Uint8List.fromList([255, 0, 0, 255, 0, 255, 0, 255]),
     );
     return Scan(
-      id: 'test-1',
+      id: id,
       createdAt: DateTime(2026, 1, 1, 12, 30),
       quality: CaptureQuality.depthFromMotion,
       mesh: mesh,
@@ -86,6 +86,42 @@ void main() {
     expect(loaded.geo!.longitude, closeTo(16.3738, 1e-9));
     expect(loaded.geo!.worldYawOffsetDegrees, closeTo(273.5, 1e-9));
     expect(loaded.geo!.capturedAt, DateTime(2026, 1, 1, 12, 30, 5));
+  });
+
+  test('an unreadable diagnostics text does not fail the save', () async {
+    // The exact shape the iPhone wrote in v0.15.4: the object closed before
+    // its "recording" member, which the Dart decoder rejects.
+    const broken =
+        '{"settings":{"mode":"room"},"counters":{"acquired":12,"integrated":10},'
+        '"sessionStats":{"durationMs":2000,"trackingMs":2000,'
+        '"trackingLostTransitions":0,"depthMs":2000,"freshDepthFrames":10}},'
+        '"recording":{"framesWritten":20,"bytesWritten":4000,'
+        '"appendFailures":0,"closeFailures":0,"complete":true}}';
+    expect(() => json.decode(broken), throwsFormatException);
+
+    final scan = makeScan()..diagnosticsJson = broken;
+    final dir = await ScanStore.save(scan);
+    final meta = json.decode(
+      await File(p.join(dir, 'scan.json')).readAsString(),
+    ) as Map<String, dynamic>;
+    expect(meta.containsKey('diagnostics'), isFalse);
+    // the scan itself is complete and reloads
+    final loaded = await ScanStore.load('test-1');
+    expect(loaded.mesh.positions, scan.mesh.positions);
+    expect(loaded.diagnosticsJson, isNull);
+
+    // valid text is still stored as a parsed value; a second unreadable
+    // field is skipped in the same save
+    final good = makeScan(id: 'test-2')
+      ..diagnosticsJson = '{"settings":{"mode":"room"},"recording":null}'
+      ..processMetricsJson = 'not json at all';
+    final dir2 = await ScanStore.save(good);
+    final meta2 = json.decode(
+      await File(p.join(dir2, 'scan.json')).readAsString(),
+    ) as Map<String, dynamic>;
+    expect((meta2['diagnostics'] as Map)['settings'], {'mode': 'room'});
+    expect(meta2.containsKey('processMetrics'), isFalse);
+    expect((await ScanStore.load('test-2')).diagnosticsJson, isNotNull);
   });
 
   test('capture preset round-trips: present, missing, and unknown', () async {

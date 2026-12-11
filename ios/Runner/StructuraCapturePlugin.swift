@@ -1439,8 +1439,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     return "{\"settings\":\(settingsJson())," +
         "\"counters\":{\"acquired\":\(frameCount)," +
         "\"integrated\":\(sessionStats.freshDepthFrames)}," +
-        "\"sessionStats\":\(sessionStats.toJson())}" +
-        ",\"recording\":\(recordingStatsForDiagnostics ?? "null")}"
+        // The object stays OPEN here: "recording" is its last member. (v0.15.4
+        // closed it before "recording", which made every iPhone diagnostics
+        // text invalid JSON and so every iPhone save fail at scan.json.)
+        "\"sessionStats\":\(sessionStats.toJson())," +
+        "\"recording\":\(recordingStatsForDiagnostics ?? "null")}"
   }
 
   /// Concatenate every mesh anchor's geometry (transformed to world space) into
