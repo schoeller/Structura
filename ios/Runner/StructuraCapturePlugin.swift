@@ -298,7 +298,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       // {"kind": "camera"|"location"} → {"status": granted|denied|notDetermined}.
       DeviceAccess.requestAccess(arguments: call.arguments, result: result)
     case "openAppSettings":
-      DeviceAccess.openAppSettings(result)
+      DeviceAccess.openAppSettings(result: result)
     case "runSelfTest":
       // Fusion self-test (Android ScanFusionSelfTest parity): {device, report,
       // durationMs} with JSON-string values. Runs its own ARSession — never
