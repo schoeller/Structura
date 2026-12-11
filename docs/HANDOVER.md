@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-05 · Release: **v0.15.0** (fixes from the code review of 2026-12-05 and an optional hiding of scanned points behind nearer objects; nothing in it has run on a phone).
+Date: 2026-12-11 · Release: **v0.15.1** (same app code as v0.15.0; the release page additionally carries the unsigned iPhone file and app.json; nothing in it has run on a phone).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
