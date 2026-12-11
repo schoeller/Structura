@@ -79,6 +79,28 @@ jobs:
           zip -qr Structura-ios-unsigned.ipa Payload
           ls -la Structura-ios-unsigned.ipa
 
+      - name: Exercise the frame recorder with a synthetic recording (macOS)
+        shell: bash
+        run: |
+          # FrameRecorder.swift contains no UIKit/ARKit code, so the encoder can be
+          # compiled as a plain macOS program. The output is read by a JVM test
+          # on the Android side: proof that an iPhone recording is readable.
+          mkdir -p /tmp/ios-rec
+          swiftc -O ios/Runner/FrameRecorder.swift ios/Runner/frame_recorder_harness/main.swift -o /tmp/ios-rec/harness
+          # The harness takes the path of the recording file to produce.
+          /tmp/ios-rec/harness /tmp/ios-rec/ios_sample.str1 | tee /tmp/ios-rec/log.txt
+          find /tmp/ios-rec -name '*.str1*' -o -name '*.meta.json' | xargs ls -la
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-recording-sample
+          path: |
+            /tmp/ios-rec/*.str1
+            /tmp/ios-rec/**/*.meta.json
+            /tmp/ios-rec/log.txt
+          if-no-files-found: warn
+          retention-days: 14
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Structura-ios-unsigned
