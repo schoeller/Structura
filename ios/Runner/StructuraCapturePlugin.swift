@@ -63,6 +63,28 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// the finish/checkpoint `diagnostics` JSON. See SessionStats.swift.
   private var sessionStats = SessionStats()
 
+  // ── frame recording (Android RecordingWriter parity, see FrameRecorder.swift)
+  /// The OPEN STR1 recording for this session; nil when recording is off,
+  /// could not be opened, or was already closed/aborted. Main-thread only
+  /// (ARSession delegate queue + Flutter method channel are both main).
+  private var frameRecorder: FrameRecorder?
+  /// True when a recorder was created for THIS start — the diagnostics
+  /// `recording` key then carries the stats object instead of null
+  /// (Android `recordingRequested` parity).
+  private var recordingApplied = false
+  /// Stats json captured when the recorder closed/aborted (an open recorder
+  /// is read live in the diagnostics). Nil when this session never recorded.
+  private var recordingStatsJson: String?
+  /// The closed `frames.str1` path when a finish closed a HEALTHY recording
+  /// (checkpoint deliberately never closes it, like Android).
+  private var recordingFinalPath: String?
+  /// Throttle gate: ARFrame.timestamp (nanos) of the last RECORDED frame —
+  /// at most 10 recorded frames per second.
+  private var lastRecordedTimestampNanos: Int64 = 0
+  /// 1-based packet ids inside the recording (the Android reader treats a
+  /// stored 0 as absent and substitutes the frame position).
+  private var recordingFrameSeq = 0
+
   // ── what `start` ACTUALLY applied (echoed to the HUD via startInfo) ───────
   /// The explicit capture scope. iOS honours the mode through its depth
   /// window and keyframe cadence; ARKit's scene-reconstruction resolution is
@@ -264,7 +286,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       // Snapshot everything the result needs ON the main thread, then tear the
       // session down at once: a second finish/cancel during the background
       // encode sees no open session, and the encoder only ever reads its own
-      // value-type snapshot.
+      // value-type snapshot. The recording closes FIRST (durable sync + rename
+      // + meta json) so the diagnostics carry its FINAL stats — checkpoint
+      // deliberately never closes it (Android parity).
+      recordingFinalPath = closeRecordingLocked()
       let snapshot = snapshotForResult()
       tearDownSession()
       deliverResult(from: snapshot, result)
@@ -282,7 +307,15 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       checkpointLive = true
       deliverResult(from: snapshot, result)
     case "cancel":
-      // Close WITHOUT a result: discard everything.
+      // Close WITHOUT a result: discard everything. An open recording aborts
+      // (the .partial stays as flagged salvage, never "complete" — Android
+      // abortRecording parity).
+      if let rec = frameRecorder {
+        rec.abort()
+        recordingStatsJson = rec.stats.toJson()
+      }
+      frameRecorder = nil
+      recordingFinalPath = nil
       tearDownSession()
       sessionStats.reset()
       coveragePoints.removeAll()
@@ -379,10 +412,35 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     keyframeSpacingMeters = appliedMode == "object" ? 0.2
         : (appliedMode == "outdoor" ? 0.5 : 0.35)
     requestedVoxel = args?["voxelSize"] as? Double
-    // Frame recording is a separate port (Android-only today); the requested
-    // values are echoed honestly as NOT applied.
+    // Frame recording (Android parity): accepted when the directory can be
+    // opened; the honest applied value lands in the startInfo event.
     let recordRequested = args?["record"] as? Bool ?? false
     let recordDir = args?["recordDir"] as? String
+
+    // ── frame recording (Android beginRecording parity) ────────────────────
+    // A superseded open recording aborts exactly like a cancel (the .partial
+    // stays as flagged salvage). Recording is opt-in via `record` + `recordDir`;
+    // when the directory or file cannot be opened the capture continues with
+    // recording honestly reported as NOT applied.
+    if let open = frameRecorder { open.abort() }
+    frameRecorder = nil
+    recordingApplied = false
+    recordingStatsJson = nil
+    recordingFinalPath = nil
+    lastRecordedTimestampNanos = 0
+    recordingFrameSeq = 0
+    if recordRequested, let dir = recordDir {
+      do {
+        try FileManager.default.createDirectory(atPath: dir,
+                                                withIntermediateDirectories: true)
+        if let rec = FrameRecorder(directory: dir, settings: makeRecordingSettings()) {
+          frameRecorder = rec
+          recordingApplied = true
+        }
+      } catch {
+        // Directory creation failed — recording unavailable, capture unaffected.
+      }
+    }
 
     // ── fresh session state ────────────────────────────────────────────────
     let session = ARSession()
@@ -435,9 +493,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       "mode": appliedMode,
       "minDepth": Double(appliedMinDepth),
       "maxDepth": Double(appliedMaxDepth),
-      // Frame recording is not implemented on iOS yet — the honest applied
-      // value is false; the request travels beside it for visibility.
-      "record": false,
+      // The honest applied value: true only when the recording actually opened.
+      "record": recordingApplied,
       "recordRequested": recordRequested,
       "recordDir": recordDir ?? "",
       "settingsJson": settingsJson(),
@@ -450,7 +507,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         + String(format: "min %.2f m · max %.2f m (LiDAR window)", appliedMinDepth, appliedMaxDepth)
         + " · ARKit scene-reconstruction mesh (resolution fixed by iOS)"
         + (requestedVoxel.map { String(format: " · requested voxel %.0f mm (not applied)", $0 * 1000) } ?? "")
-        + (recordRequested ? " · recording requested (not available on iOS yet)" : "")
+        + (recordingApplied
+            ? " · recording frames to \(recordDir ?? "")"
+            : (recordRequested ? " · recording requested (unavailable — could not open the recording file)" : ""))
     eventSink?(event)
   }
 
@@ -476,6 +535,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // flag ON only, so a flag-off session does no extra work at all.
     if liveVectorize, let cloud = frame.rawFeaturePoints {
       featurePoints.add(identifiers: cloud.identifiers, points: cloud.points)
+    }
+
+    // ── frame recording (Android RecordingWriter.append parity) ─────────────
+    // At most 10 recorded frames per second. Frames while tracking is NOT
+    // .normal are SKIPPED (chosen: their pose would be meaningless — the
+    // recording stores TRACKING-only frames). A recording failure never
+    // breaks capture: it is counted inside the recorder (appendFailures)
+    // and the scan continues.
+    if let rec = frameRecorder {
+      recordFrameForRecording(rec, frame)
     }
 
     // ── session stats (Android SessionStats.onFrame parity) ─────────────────
@@ -879,6 +948,248 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     return data
   }
 
+  // MARK: - Frame recording (STR1 writer, Android parity)
+
+  /// The recording's settings block — the values the capture actually uses,
+  /// in the reader's (Android `CaptureSettings`) vocabulary:
+  ///   mode/min/maxDepth  — the iOS applied preset (start() clamps to the
+  ///                        LiDAR window; maxDepth > minDepth always holds).
+  ///   voxelSize          — iOS applies NO TSDF voxel (ARKit's scene
+  ///                        reconstruction resolution is OS-fixed), but the
+  ///                        reader requires a positive value to replay, so
+  ///                        the Android per-mode default is recorded.
+  ///   integrationMode    — RAY_BAND (the shipped Android default; iOS has no
+  ///                        TSDF of its own to be honest about).
+  ///   minConfidence      — 0: LiDAR frames carry NO confidence image, so the
+  ///                        honest setting disables HARD confidence gating
+  ///                        (replay then weights these frames at full trust —
+  ///                        minConfidence > 0 would discount every pixel by
+  ///                        missingConfidenceWeight for a plane that can
+  ///                        never exist).
+  ///   everything else    — the Android defaults a replay expects.
+  private func makeRecordingSettings() -> Str1Settings {
+    let voxel: Float = appliedMode == "object" ? 0.005
+        : (appliedMode == "outdoor" ? 0.05 : 0.03)
+    let step: Int32 = appliedMode == "object" ? 1 : 2
+    return Str1Settings(
+      modeLabel: appliedMode,
+      voxelSizeMeters: voxel,
+      minDepthMeters: appliedMinDepth,
+      maxDepthMeters: appliedMaxDepth,
+      maxWeight: 25,
+      hardVoxelCap: 1_500_000,
+      depthStepPixels: step,
+      minConfidence: 0,
+      incidenceEnabled: true,
+      minIncidenceCos: 0.15,
+      edgeDrop: false,
+      edgeWeight: 0.5,
+      voxelCenter: false,
+      liveSnapshotFrames: 30,
+      edgeThresholdRelative: 0.02,
+      edgeThresholdMinMeters: 0.006,
+      missingConfidenceWeight: 0.5,
+      rejectStalePoseDepthPairs: true,
+      confidenceSoft: false,
+      confidenceSoftExponent: 1.0,
+      confidenceSoftFloor: 0.05)
+  }
+
+  /// Throttled per-frame append (at most one frame per 100 ms). Skips frames
+  /// without LiDAR depth and frames while tracking is not `.normal`.
+  private func recordFrameForRecording(_ recorder: FrameRecorder, _ frame: ARFrame) {
+    let nanos = Int64(frame.timestamp * 1_000_000_000.0)
+    if lastRecordedTimestampNanos != 0
+        && nanos - lastRecordedTimestampNanos < 100_000_000 { return }
+    guard isTrackingNormally(frame.camera) else { return } // SKIPPED, by design
+    guard var record = makeFramePacketRecord(frame) else { return }
+    recordingFrameSeq += 1
+    record.packetId = Int64(recordingFrameSeq)
+    do {
+      try recorder.append(record)
+      lastRecordedTimestampNanos = nanos
+    } catch {
+      // Counted in the recorder (appendFailures, then every later append
+      // refuses); the capture continues with the evidence it has.
+    }
+  }
+
+  /// ARFrame → the plain-data packet the encoder serialises. Nil when the
+  /// frame carries no LiDAR depth (iOS 13.x, or a frame without
+  /// sceneDepth/smoothedSceneDepth). Runs on the main thread; every pixel
+  /// buffer is copied out while locked (ARKit recycles them next frame).
+  private func makeFramePacketRecord(_ frame: ARFrame) -> FramePacketRecord? {
+    guard #available(iOS 14.0, *) else { return nil }
+    guard let arDepth = frame.sceneDepth ?? frame.smoothedSceneDepth else { return nil }
+
+    // ── depth: Float32 metres → DEPTH16 (u16 little-endian millimetres,
+    // 0 = invalid, clamped at 65535), tight rows. Out-of-window pixels are
+    // kept raw — the replay applies the min/max window from the settings,
+    // exactly like an Android DEPTH16 recording.
+    let depthMap = arDepth.depthMap
+    CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+    let dw = CVPixelBufferGetWidth(depthMap)
+    let dh = CVPixelBufferGetHeight(depthMap)
+    guard dw > 0, dh > 0, let dBase = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+    let dRowBytes = CVPixelBufferGetBytesPerRow(depthMap)
+    var depth16 = [UInt8](repeating: 0, count: dw * dh * 2)
+    for row in 0..<dh {
+      let src = dBase.advanced(by: row * dRowBytes).assumingMemoryBound(to: Float32.self)
+      var o = row * dw * 2
+      for col in 0..<dw {
+        let z = src[col]
+        var mm: UInt16 = 0
+        if z.isFinite && z > 0 {
+          let rounded = Int((z * 1000.0).rounded())
+          if rounded >= 1 { mm = UInt16(min(rounded, 65535)) }
+        }
+        depth16[o] = UInt8(mm & 0xFF)
+        depth16[o + 1] = UInt8(mm >> 8)
+        o += 2
+      }
+    }
+
+    // ── camera colour: nearest-neighbour subsample of the captured image by
+    // an integer stride so the stored luma is ~640 wide. Stored luma dims are
+    // rounded down to EVEN so the chroma planes (exactly half the stored luma
+    // dims — the reader indexes them at (x/2, y/2)) never need a row/col the
+    // source cannot provide. Tight rows, pixelStride 1, separate U/V planes
+    // de-interleaved from ARKit's interleaved CbCr.
+    let img = frame.capturedImage
+    let iw = CVPixelBufferGetWidth(img)
+    let ih = CVPixelBufferGetHeight(img)
+    let stride = max(1, iw / 640)
+    let yw = (iw / stride) & ~1
+    let yh = (ih / stride) & ~1
+    let cw = yw / 2
+    let ch = yh / 2
+    CVPixelBufferLockBaseAddress(img, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(img, .readOnly) }
+    guard yw > 0, yh > 0, cw > 0, ch > 0,
+          let yBase = CVPixelBufferGetBaseAddressOfPlane(img, 0),
+          let cBase = CVPixelBufferGetBaseAddressOfPlane(img, 1) else { return nil }
+    let yRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 0)
+    let cRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 1)
+    let ySrc = yBase.assumingMemoryBound(to: UInt8.self)
+    let cSrc = cBase.assumingMemoryBound(to: UInt8.self)
+    var yPlane = [UInt8](repeating: 0, count: yw * yh)
+    var uPlane = [UInt8](repeating: 0, count: cw * ch)
+    var vPlane = [UInt8](repeating: 0, count: cw * ch)
+    for j in 0..<yh {
+      let srcRow = ySrc.advanced(by: (j * stride) * yRowBytes)
+      var o = j * yw
+      for i in 0..<yw {
+        yPlane[o] = srcRow[i * stride]
+        o += 1
+      }
+    }
+    // The chroma plane is interleaved Cb,Cr (8-bit bi-planar 420 — both the
+    // VideoRange and FullRange captured formats): U takes the Cb byte,
+    // V the Cr byte, sampled at the same integer stride.
+    for j in 0..<ch {
+      let srcRow = cSrc.advanced(by: (j * stride) * cRowBytes)
+      var o = j * cw
+      for i in 0..<cw {
+        let x = i * stride * 2 // 2 bytes per chroma sample
+        uPlane[o] = srcRow[x]
+        vPlane[o] = srcRow[x + 1]
+        o += 1
+      }
+    }
+    let yuv = FrameYuvRecord.tight(y: yPlane, u: uPlane, v: vPlane,
+                                   width: Int32(yw), height: Int32(yh))
+
+    // ── pose: ARCamera.transform is world-from-camera (column 3 = position).
+    // ASSUMPTION (mirrors ARCore's FramePose convention): the ARKit camera
+    // space is right-handed +Y up with forward −Z (+Z toward the viewer) and
+    // ARKit's world is right-handed gravity-aligned +Y up — the same axes
+    // ARCore uses, so translation and quaternion are written unchanged.
+    let cam = frame.camera
+    let t = cam.transform
+    let pose = FramePoseRecord.make(
+      translation: (t.columns.3.x, t.columns.3.y, t.columns.3.z),
+      // simd columns.0 = (m00, m10, m20): row-major entries below.
+      r00: t.columns.0.x, r01: t.columns.1.x, r02: t.columns.2.x,
+      r10: t.columns.0.y, r11: t.columns.1.y, r12: t.columns.2.y,
+      r20: t.columns.0.z, r21: t.columns.1.z, r22: t.columns.2.z)
+
+    // ── intrinsics: ARCamera.intrinsics are in capturedImage pixels; the
+    // depth map shares the captured image's field of view.
+    let intr = cam.intrinsics
+    let refW = Float(cam.imageResolution.width)
+    let refH = Float(cam.imageResolution.height)
+    let depthIntr = IntrinsicsRecord(
+      fx: intr[0][0] * Float(dw) / refW,
+      fy: intr[1][1] * Float(dh) / refH,
+      cx: intr[2][0] * Float(dw) / refW,
+      cy: intr[2][1] * Float(dh) / refH,
+      width: Int32(dw), height: Int32(dh))
+    // Stored (subsampled) image intrinsics: divided by the subsample stride.
+    let cpuIntr = IntrinsicsRecord(
+      fx: intr[0][0] / Float(stride),
+      fy: intr[1][1] / Float(stride),
+      cx: intr[2][0] / Float(stride),
+      cy: intr[2][1] / Float(stride),
+      width: Int32(yw), height: Int32(yh))
+
+    // ── depth → stored-camera-image pixel grid (the Android replay's colour
+    // lookup): the same pinhole mapping through the two intrinsic sets.
+    var uv = [Float](repeating: 0, count: dw * dh * 2)
+    let sx = cpuIntr.fx / depthIntr.fx
+    let sy = cpuIntr.fy / depthIntr.fy
+    let ox = cpuIntr.cx - depthIntr.cx * sx
+    let oy = cpuIntr.cy - depthIntr.cy * sy
+    for v in 0..<dh {
+      var o = v * dw * 2
+      for u in 0..<dw {
+        uv[o] = Float(u) * sx + ox
+        uv[o + 1] = Float(v) * sy + oy
+        o += 2
+      }
+    }
+
+    // ── timestamps: an ARFrame carries ONE timestamp for camera + depth
+    // (honest: all three fields store it). Tracking: only .normal frames get
+    // here, so the state is always TRACKING (0).
+    let ts = Int64(frame.timestamp * 1_000_000_000.0)
+    return FramePacketRecord(
+      packetId: 0, // assigned by the caller (1-based)
+      frameTimestampNanos: ts,
+      depthTimestampNanos: ts,
+      cameraTimestampNanos: ts,
+      trackingState: 0,
+      pose: pose,
+      depthIntrinsics: depthIntr,
+      cpuIntrinsics: cpuIntr,
+      depth16: depth16,
+      depthWidth: Int32(dw),
+      depthHeight: Int32(dh),
+      depthRowStride: Int32(dw * 2),
+      confidence: nil, // Apple provides no confidence image — absent, like Android's missing-confidence representation
+      confidenceRowStride: 0,
+      cameraYuv: yuv,
+      depthToCameraPixels: uv)
+  }
+
+  /// Close the open recording (finish only): flush, durable sync, atomic
+  /// rename to `frames.str1`, meta json. Returns the healthy final path or
+  /// nil (failure counted in the recorder's stats; capture unaffected).
+  private func closeRecordingLocked() -> String? {
+    guard let rec = frameRecorder else { return nil }
+    frameRecorder = nil
+    let path = rec.close()
+    recordingStatsJson = rec.stats.toJson()
+    return path
+  }
+
+  /// Android diagnostics parity: the OPEN recorder's live stats win
+  /// (checkpoint), then the stats captured at close/abort, then JSON null.
+  private var recordingStatsForDiagnostics: String? {
+    if let rec = frameRecorder { return rec.stats.toJson() }
+    return recordingStatsJson
+  }
+
   // MARK: - Finalize → result map
 
   /// A value-type copy of ONE ARMeshAnchor's geometry, taken on the main
@@ -910,6 +1221,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let cloudBlob: Data?
     let planesJson: String?
     let diagnosticsJson: String
+    /// The closed `frames.str1` path when a finish linked a healthy recording
+    /// (checkpoint never carries one — the recording stays open there).
+    let recordingPath: String?
   }
 
   /// Copy the geometry of every accumulated mesh anchor into plain arrays.
@@ -972,13 +1286,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                           anchors: snapshotMeshAnchors(),
                           cloudBlob: cloudBlob,
                           planesJson: buildPlanesJson(),
-                          diagnosticsJson: buildDiagnosticsJson())
+                          diagnosticsJson: buildDiagnosticsJson(),
+                          recordingPath: recordingFinalPath)
   }
 
   /// Fuse + encode the mesh snapshot on `encodeQueue`, then answer the method
   /// call on the main thread with the same result map as before:
-  ///   id, quality, gravityAligned, mesh, pointCloud?, planes?, diagnostics
-  /// (recordingPath is never present on iOS — frame recording is not ported).
+  ///   id, quality, gravityAligned, mesh, pointCloud?, planes?, diagnostics,
+  ///   recordingPath? (only when a finish closed a HEALTHY recording).
   private func deliverResult(from snapshot: ResultSnapshot, _ result: @escaping FlutterResult) {
     encodeQueue.async { [self] in
       let meshBlob = fuseMeshToBlob(samplers: snapshot.samplers, anchors: snapshot.anchors)
@@ -994,6 +1309,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         }
         if let planesJson = snapshot.planesJson { map["planes"] = planesJson }
         map["diagnostics"] = snapshot.diagnosticsJson
+        if let recordingPath = snapshot.recordingPath {
+          map["recordingPath"] = recordingPath
+        }
         result(map)
       }
     }
@@ -1112,12 +1430,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   ///   counters     — acquired = ARFrames seen this session,
   ///                  integrated = frames that contributed geometry;
   ///   sessionStats — durationMs/trackingMs/trackingLostTransitions/depthMs/
-  ///                  freshDepthFrames (Android SessionStats key names).
+  ///                  freshDepthFrames (Android SessionStats key names);
+  ///   recording    — the STR1 recording stats object (framesWritten/
+  ///                  bytesWritten/appendFailures/closeFailures/complete),
+  ///                  or null when this session never recorded
+  ///                  (Android's last line, same shape and placement last).
   private func buildDiagnosticsJson() -> String {
     return "{\"settings\":\(settingsJson())," +
         "\"counters\":{\"acquired\":\(frameCount)," +
         "\"integrated\":\(sessionStats.freshDepthFrames)}," +
-        "\"sessionStats\":\(sessionStats.toJson())}"
+        "\"sessionStats\":\(sessionStats.toJson())}" +
+        ",\"recording\":\(recordingStatsForDiagnostics ?? "null")}"
   }
 
   /// Concatenate every mesh anchor's geometry (transformed to world space) into
