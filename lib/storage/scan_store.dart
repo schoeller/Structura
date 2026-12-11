@@ -615,6 +615,53 @@ class ScanStore {
     }
   }
 
+  /// Link an ALREADY saved scan to a capture session's STR1 recording after
+  /// the fact: writes the same `recording.json` note [save] writes and puts
+  /// `recordingPath` into the scan's `scan.json` exactly the same way, so
+  /// [load], [list] and [delete] treat the scan as if it had been saved with
+  /// the recording all along. Needed when the path only becomes known after
+  /// the save: a checkpoint's scan is persisted while the session is still
+  /// open, and only the closing `finish` returns the closed recording's path
+  /// (a checkpoint result deliberately carries none). Calm no-ops — nothing
+  /// is written, nothing is thrown — for an unknown [scanId] (unsaved or
+  /// simulated scan, no `scan.json`), for a [recordingPath] whose file does
+  /// not exist, and for a `scan.json` that cannot be read: the linkage is
+  /// evidence, never worth damaging a saved scan over. `scan.json` goes
+  /// through [writeAtomically], so a crash mid-write can never leave the
+  /// half-written metadata [list] would silently skip.
+  static Future<void> attachRecording(
+    String scanId,
+    String recordingPath,
+  ) async {
+    if (recordingPath.isEmpty) return;
+    if (!await File(recordingPath).exists()) return;
+    final base = await root();
+    final dir = _scanDir(base, scanId);
+    final metaFile = File(p.join(dir.path, 'scan.json'));
+    if (!await metaFile.exists()) return; // unsaved (simulated) scan — no-op
+    Map<String, dynamic> j;
+    try {
+      final decoded = json.decode(await metaFile.readAsString());
+      if (decoded is! Map) {
+        throw const FormatException('scan.json is not a JSON object');
+      }
+      j = Map<String, dynamic>.from(decoded);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'StructuraStore: unreadable scan.json for $scanId not linked: $e',
+        );
+      }
+      return;
+    }
+    // The same note [save] writes — [linkedRecordingPath] reads it back.
+    final note = {'recordingPath': recordingPath};
+    await File(p.join(dir.path, 'recording.json'))
+        .writeAsString(json.encode(note), flush: true);
+    j['recordingPath'] = recordingPath;
+    await writeAtomically(metaFile, json.encode(j));
+  }
+
   /// Remove a capture session's recording directory — but ONLY when no scan
   /// still saved under [root()] links it via its `recording.json`. Used when
   /// a capture WITH recording is cancelled or discarded and no scan was ever
