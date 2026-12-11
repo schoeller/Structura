@@ -224,6 +224,18 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 - **Suggested next steps:** (1) check the five fixes above on the iPhone 15 Pro and
   report exact messages; (2) run the Pixel 7a checks from the 12-05 block;
   (3) decide on a depth-sensor device for reliable blank-surface scans.
+- **Frame recording after a checkpoint (found by reading the code on 2026-12-11,
+  not reported from a phone; fixed in the pull request "link checkpoint scans",
+  compiled and tested on the desktop, NOT run on a phone):** with "Record
+  frames" on, a scan that took a checkpoint never linked its recording (a
+  checkpoint result carries no recording path). Consequences were: Discard
+  after a checkpoint left the recording behind as an "incomplete" entry with
+  its camera frames; Done after a checkpoint left the closed recording
+  unlinked, so deleting the scan did not delete it. Now the recording folder
+  is removed when a checkpoint scan is discarded, and the recording is linked
+  to the saved scan after Done. Still open: when the app goes to the background
+  while scanning continues after a checkpoint, the unfinished recording stays
+  behind. Scans without a checkpoint are unchanged.
 - **Not built:** user-initiated "Check for updates" (would add network use, which
   the privacy policy excludes); columns/pipes (cylinders) and pits for either platform.
 
