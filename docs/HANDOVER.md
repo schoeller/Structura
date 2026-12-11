@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-11 · Release: **v0.15.3** (iPhone permission requests, app icon and self-test; first iPhone build checked only by compilation).
+Date: 2026-12-11 · Release: **v0.15.4** (iPhone frame recording; compiled, not run on an iPhone).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -170,6 +170,7 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 | v0.15.1 | Same app code as v0.15.0; the release additionally carries the unsigned iPhone file `Structura-ios-unsigned.ipa` and the machine-readable release description `app.json` beside the Android APK |
 | v0.15.2 | Same app code as v0.15.0. iPhone: the app's Info.plist now carries the standard entries it lacked (executable name, dictionary version, development region, iPad launch screen); the `v0.15.1` iPhone file could not be signed by sideloading tools |
 | v0.15.3 | iPhone: camera and location access are requested through Apple's own interfaces (the permission plugin refused on a real iPhone 15 Pro); refusal messages name the settings path and offer Open Settings; app icons generated from the Android launcher artwork; fusion self-test for iPhone (depth support, 3 s live depth session, mesh packing) |
+| v0.15.4 | iPhone: frame recording. Scan frames (LiDAR depth, reduced camera image, pose, intrinsics) are written in the Android recording format at up to 10 frames per second and appear under Frame recordings. A sample written by the iPhone encoder on CI is committed as `test/fixtures/ios_sample.str1` and read by an Android test. Not replayable on the phone; not run on an iPhone |
 | v0.1.0–v0.1.1 | CI APK pipeline; honest ARCore diagnostics + install path |
 | v0.1.2 | depth-render fixes, Object/Room groundwork |
 | v0.1.3 | scan persistence (auto-save, grid, rename/delete) + opt-in GPS geotagging (ARCore-world → ENU, no VPS) |
