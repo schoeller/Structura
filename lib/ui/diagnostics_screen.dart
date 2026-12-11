@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../capture/capture_channel.dart';
@@ -10,7 +12,8 @@ import 'theme.dart';
 /// The point is honest localization — when scans come out unusable, this
 /// screen turns "unusable, unknown why" into a named failing stage
 /// (back-projection → fusion-integration → mesh-extraction → codec) or
-/// proves the input (ARCore depth/pose on that scene) is the problem.
+/// proves the input (the depth and pose the AR session reports on that
+/// scene) is the problem.
 class DiagnosticsScreen extends StatefulWidget {
   const DiagnosticsScreen({super.key});
 
@@ -64,11 +67,11 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             Text(
               'What a PASS means — and what it does not: a pass proves the '
               'pipeline maths is correct on IDEAL synthetic input. It does NOT '
-              'prove that real ARCore depth or tracking is good on your scene, '
-              'and a pass with bad real scans is NOT evidence that the sensor '
-              'is at fault. Evaluate real input with a frame recording '
-              '(opt-in on the capture screen) replayed through the production '
-              'pipeline, and a known-size target.',
+              'prove that the depth and tracking your phone really reports on '
+              'your scene are good, and a pass with bad real scans is NOT '
+              'evidence that the sensor is at fault. Evaluate real input with '
+              'a frame recording (opt-in on the capture screen) replayed '
+              'through the production pipeline, and a known-size target.',
               style: TextStyle(
                 color: Theme.of(context).colorScheme.secondary,
                 fontSize: 13,
@@ -154,9 +157,11 @@ class _DeviceChecksCard extends StatelessWidget {
             const SizedBox(height: Insets.s),
             _checkRow(context, 'Model', d.model, null),
             _checkRow(context, 'OS', d.android, null),
+            // The same reported capability, named after the AR framework the
+            // running platform actually uses.
             _checkRow(
               context,
-              'ARCore',
+              defaultTargetPlatform == TargetPlatform.iOS ? 'ARKit' : 'ARCore',
               d.arcoreSupported ? 'supported' : 'not supported',
               d.arcoreSupported,
             ),

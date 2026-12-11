@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/capture/capture_preset.dart';
@@ -184,21 +185,162 @@ void main() {
     expect(find.text('Geotagging on'), findsOneWidget);
   });
 
-  testWidgets('denied location permission keeps geotagging off, honestly',
+  testWidgets(
+      'refused location access keeps geotagging off, honestly — and '
+      'explains where to allow it, inline, until access is granted',
       (tester) async {
+    var attempts = 0;
     await pumpSheet(
       tester,
       querySupport: () async => support(CaptureQuality.depthFromMotion),
-      toggleGeotag: () async => GeotagToggleResult.permissionDenied,
+      toggleGeotag: () async => attempts++ == 0
+          ? GeotagToggleResult.permissionDenied
+          : GeotagToggleResult.enabled,
     );
+
+    final notice = find.textContaining('Location access was not allowed');
+    expect(notice, findsNothing);
 
     await tester.tap(find.text('Geotagging off'));
     await tester.pumpAndSettle();
 
     expect(find.text('Geotagging off'), findsOneWidget);
+    // The refusal is stated beside the switch that stayed off, with the
+    // Settings path of the platform the test runs as (Android), and the
+    // old "permission denied" line is gone.
+    expect(
+      find.text(
+        'Location access was not allowed — geotagging stays off. Allow it in '
+        'Settings → Apps → Structura → Permissions.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Open Settings'), findsOneWidget);
     expect(
       find.text('Location permission denied — geotagging stays off.'),
-      findsOneWidget,
+      findsNothing,
+    );
+
+    // Once access is granted, the explanation leaves with the problem.
+    await tester.ensureVisible(find.text('Geotagging off'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Geotagging off'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Geotagging on'), findsOneWidget);
+    expect(notice, findsNothing);
+    expect(find.text('Open Settings'), findsNothing);
+  });
+
+  testWidgets(
+      'iOS: the sheet\'s inline refusal names the iOS Location Services '
+      'path and opens Settings through the capture channel', (tester) async {
+    const captureMethod = MethodChannel('structura/capture');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'openAppSettings':
+          return true;
+        case 'requestAccess':
+          return <Object?, Object?>{'status': 'granted'};
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+    });
+
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.lidar),
+        toggleGeotag: () async => GeotagToggleResult.permissionDenied,
+      );
+
+      await tester.ensureVisible(find.text('Geotagging off'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Geotagging off'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          'Location access was not allowed — geotagging stays off. Allow it '
+          'in Settings → Privacy → Location Services → Structura.',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.ensureVisible(find.text('Open Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open Settings'));
+      await tester.pumpAndSettle();
+      expect(calls.map((c) => c.method), ['openAppSettings']);
+    });
+  });
+
+  testWidgets(
+      'the home-screen refusal message and its "Open Settings" action '
+      'share the sheet\'s wording', (tester) async {
+    const captureMethod = MethodChannel('structura/capture');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls.add(call);
+      return call.method == 'openAppSettings' ? true : null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
+                geotagToggleSnackBar(GeotagToggleResult.permissionDenied),
+              ),
+              child: const Text('refuse'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await tester.tap(find.text('refuse'));
+      // Let the snackbar finish sliding in before tapping its action: one
+      // plain frame to start the animation, then the time it takes.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+
+      // The same line the sheet shows inline — the message comes from
+      // one place — now on a snackbar everyone can see.
+      expect(
+        find.text(
+          'Location access was not allowed — geotagging stays off. Allow it '
+          'in Settings → Privacy → Location Services → Structura.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Open Settings'), findsOneWidget);
+
+      await tester.tap(find.text('Open Settings'));
+      await tester.pump();
+      expect(calls.map((c) => c.method), ['openAppSettings']);
+
+      // Only refusals carry the action: an ordinary toggle does not.
+      await tester.pump(accessDeniedSnackBarDuration);
+      await tester.pumpAndSettle();
+    });
+    expect(
+      geotagToggleSnackBar(GeotagToggleResult.enabled).action,
+      isNull,
     );
   });
 

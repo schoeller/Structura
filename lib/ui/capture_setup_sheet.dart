@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
@@ -19,8 +18,9 @@ enum GeotagToggleResult { enabled, disabled, permissionDenied }
 /// Enabling asks for location permission right away: a scan-time prompt would
 /// be too late to be useful. Denying keeps geotagging off, honestly.
 /// [requestLocationPermission] is injectable so tests can fake the OS prompt;
-/// production goes through permission_handler, and a platform without the
-/// plugin (tests / desktop) also keeps geotagging off instead of faking
+/// production goes through [CaptureChannel.requestLocationAccess] (the app's
+/// own native request on iOS, permission_handler elsewhere), and a platform
+/// with nothing answering also keeps geotagging off instead of faking
 /// success.
 Future<GeotagToggleResult> toggleGeotagSetting({
   Future<bool> Function()? requestLocationPermission,
@@ -29,30 +29,51 @@ Future<GeotagToggleResult> toggleGeotagSetting({
   if (enabled) {
     final granted = requestLocationPermission != null
         ? await requestLocationPermission()
-        : await _requestLocationPermission();
+        : await CaptureChannel.instance.requestLocationAccess();
     if (!granted) return GeotagToggleResult.permissionDenied;
   }
   await ScanStore.setGeotagEnabled(enabled);
   return enabled ? GeotagToggleResult.enabled : GeotagToggleResult.disabled;
 }
 
-Future<bool> _requestLocationPermission() async {
-  try {
-    return (await Permission.locationWhenInUse.request()).isGranted;
-  } catch (_) {
-    // No permission plugin on this platform build — stay off, honestly.
-    return false;
-  }
-}
+/// How long a refusal stays on screen: the message names a Settings path the
+/// user has to read and follow, which the default 4 s does not allow.
+const Duration accessDeniedSnackBarDuration = Duration(seconds: 10);
 
-/// The one line each toggle outcome surfaces to the user.
+/// The "Open Settings" action on a refusal snackbar: a shortcut to where the
+/// access can be granted, so the user needn't find the path by hand.
+SnackBarAction openSettingsSnackBarAction(CaptureChannel channel) =>
+    SnackBarAction(
+      label: openSettingsActionLabel,
+      onPressed: () => channel.openAppSettings(),
+    );
+
+/// The one line each toggle outcome surfaces to the user. A refusal names
+/// where location access can be allowed ([locationAccessDeniedMessage]).
 String geotagToggleMessage(GeotagToggleResult result) => switch (result) {
       GeotagToggleResult.enabled =>
         'Geotagging on — new scans store GPS position.',
       GeotagToggleResult.disabled => 'Geotagging off.',
-      GeotagToggleResult.permissionDenied =>
-        'Location permission denied — geotagging stays off.',
+      GeotagToggleResult.permissionDenied => locationAccessDeniedMessage(),
     };
+
+/// The snackbar for a toggle outcome. A refusal additionally carries the
+/// "Open Settings" action and stays longer.
+SnackBar geotagToggleSnackBar(
+  GeotagToggleResult result, {
+  CaptureChannel? channel,
+}) {
+  final refused = result == GeotagToggleResult.permissionDenied;
+  return SnackBar(
+    content: Text(geotagToggleMessage(result)),
+    duration: refused
+        ? accessDeniedSnackBarDuration
+        : const Duration(milliseconds: 4000),
+    action: refused
+        ? openSettingsSnackBarAction(channel ?? CaptureChannel.instance)
+        : null,
+  );
+}
 
 /// The capture settings the native side ACTUALLY applies per mode — the same
 /// numbers the chooser in `capture_screen.dart` surfaces ("30 mm voxels · up
@@ -159,6 +180,12 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   bool _detailsOpen = false;
   bool _geotag = false;
 
+  /// Set when the last attempt to switch geotagging ON was refused for
+  /// missing location access: the sheet then shows the explanation — and
+  /// the Settings shortcut — inline under the switch. A snackbar would land
+  /// on the Scaffold BEHIND this sheet, where the sheet covers it.
+  bool _geotagDenied = false;
+
   bool _loadingSupport = true;
 
   /// Set when the capability query itself failed — shown as "Capability
@@ -210,7 +237,9 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
         case GeotagToggleResult.permissionDenied:
           break; // stays off, honestly
       }
+      _geotagDenied = result == GeotagToggleResult.permissionDenied;
     });
+    if (_geotagDenied) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(geotagToggleMessage(result))),
     );
@@ -460,6 +489,9 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                     style: TextStyle(color: cs.onSurfaceVariant),
                   ),
                 ),
+                // Location access was refused: explain, right beside the
+                // switch that stayed off, with the Settings shortcut.
+                if (_geotagDenied) const _LocationDeniedNotice(),
 
                 // d. One technique tip: translation, not pivoting.
                 Row(
@@ -552,6 +584,54 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The sheet's explanation when switching geotagging ON was refused for
+/// missing location access: the message (from one shared place, naming the
+/// Settings path of this platform) and a button that opens those settings.
+///
+/// Shown inline under the geotag switch on purpose. The sheet has no
+/// Scaffold of its own, so a snackbar from here would be drawn by the page
+/// BEHIND the sheet — which covers the bottom of the screen it lands on, so
+/// the user would never read it.
+class _LocationDeniedNotice extends StatelessWidget {
+  const _LocationDeniedNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.only(left: Insets.m, bottom: Insets.s),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.location_off_outlined,
+            size: 18,
+            color: cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: Insets.xs),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  locationAccessDeniedMessage(),
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                TextButton.icon(
+                  onPressed: () => CaptureChannel.instance.openAppSettings(),
+                  icon: const Icon(Icons.settings_outlined, size: 18),
+                  label: const Text(openSettingsActionLabel),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

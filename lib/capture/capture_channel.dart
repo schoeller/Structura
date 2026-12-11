@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+// Prefixed: this file also declares the channel-level `openAppSettings`.
+import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:vector_math/vector_math_64.dart';
 
 import '../model/scan.dart';
@@ -78,6 +80,78 @@ class CaptureChannel {
       return false;
     } on MissingPluginException {
       return false;
+    }
+  }
+
+  // ── camera / location access ───────────────────────────────────────────────
+  //
+  // iOS asks through the app's OWN native code: `requestAccess` with
+  // {"kind": "camera" | "location"} on this channel, answered with
+  // {"status": "granted" | "denied"}. Every other platform asks through
+  // permission_handler. Either way a native problem (a missing or failing
+  // method, an answer that isn't the agreed map) falls back to the
+  // permission_handler request, so a scan is never blocked by a problem on
+  // the bridge. Never called from a build path in a way that could throw:
+  // both requests answer false rather than raising.
+
+  /// Ask for camera access, showing the system prompt when needed.
+  Future<bool> requestCameraAccess() =>
+      _requestAccess('camera', () => ph.Permission.camera.request());
+
+  /// Ask for location access ("when in use"), for the geotag.
+  Future<bool> requestLocationAccess() => _requestAccess(
+        'location',
+        () => ph.Permission.locationWhenInUse.request(),
+      );
+
+  /// The one access request, per [kind] ('camera' | 'location' — the
+  /// native values). Never throws: false means "not granted".
+  Future<bool> _requestAccess(
+    String kind,
+    Future<ph.PermissionStatus> Function() permissionHandlerRequest,
+  ) async {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      try {
+        final r = await _method.invokeMethod<Object?>('requestAccess', {
+          'kind': kind,
+        });
+        final status = r is Map ? r['status'] : null;
+        if (status == 'granted') return true;
+        if (status == 'denied') return false;
+        // Any other answer (null, a missing/unknown status, wrong types) is
+        // not the contract: go on to the permission_handler request.
+      } on MissingPluginException {
+        // An iOS build without the native method — fall through.
+      } on PlatformException {
+        // The native request itself failed — fall through.
+      }
+    }
+    try {
+      return (await permissionHandlerRequest()).isGranted;
+    } catch (_) {
+      // No permission plugin answering on this platform build.
+      return false;
+    }
+  }
+
+  /// Open the system settings page for this app, where a refused camera or
+  /// location access can be allowed. Never throws: on a platform with no way
+  /// to open settings it simply does nothing.
+  Future<void> openAppSettings() async {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      try {
+        final opened = await _method.invokeMethod<Object?>('openAppSettings');
+        if (opened == true) return;
+      } on MissingPluginException {
+        // An iOS build without the native method — fall through.
+      } on PlatformException {
+        // Fall through to the plugin.
+      }
+    }
+    try {
+      await ph.openAppSettings();
+    } catch (_) {
+      // No settings page to open on this platform build.
     }
   }
 
@@ -447,6 +521,59 @@ class CaptureChannel {
 /// limited range and no absolute scale, so outdoor scans stay approximate
 /// and never claim a longer reach than the sensor delivers.
 enum CaptureMode { room, object, outdoor }
+
+// ── what the user reads when access is refused ──────────────────────────────
+//
+// ONE place for the Settings path, so the camera message and the two geotag
+// messages can never name it differently. The path is chosen per platform:
+// iOS lists each permission under Privacy, Android puts them all on the
+// app's own Permissions page.
+
+/// Label of the action that opens the system settings for this app.
+const String openSettingsActionLabel = 'Open Settings';
+
+/// iOS: Settings → Privacy → Camera → Structura.
+const String _iosCameraSettingsPath = 'Settings → Privacy → Camera → Structura';
+
+/// iOS: Settings → Privacy → Location Services → Structura.
+const String _iosLocationSettingsPath =
+    'Settings → Privacy → Location Services → Structura';
+
+/// Android: one page lists every permission the app asks for.
+const String _androidPermissionsSettingsPath =
+    'Settings → Apps → Structura → Permissions';
+
+/// Any other platform (web, desktop) has no menu path universal enough to
+/// quote; name the page without pretending to know its location.
+const String _otherSettingsPath = 'the settings for Structura';
+
+String _settingsPath(String iosPath) {
+  if (kIsWeb) return _otherSettingsPath;
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.iOS => iosPath,
+    TargetPlatform.android => _androidPermissionsSettingsPath,
+    _ => _otherSettingsPath,
+  };
+}
+
+/// Where camera access is granted, written as the menu path the user follows.
+String cameraSettingsPath() => _settingsPath(_iosCameraSettingsPath);
+
+/// Where location access is granted, written as the menu path the user follows.
+String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
+
+/// The refusal message before a scan: what is needed, where to allow it, how
+/// to continue. Shown with an "Open Settings" action
+/// ([openSettingsActionLabel] → [CaptureChannel.openAppSettings]).
+String cameraAccessRequiredMessage() =>
+    'Camera access is required to scan. Allow access in ${cameraSettingsPath()}, '
+    'then try again.';
+
+/// The refusal message when geotagging was switched on without location
+/// access.
+String locationAccessDeniedMessage() =>
+    'Location access was not allowed — geotagging stays off. Allow it in '
+    '${locationSettingsPath()}.';
 
 /// Map a [CaptureMode] to the scan-model preset enum ([ScanPreset] lives in
 /// `model/scan.dart`, which this file already imports — the reverse import

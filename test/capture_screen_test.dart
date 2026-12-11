@@ -12,6 +12,8 @@ import 'package:structura/capture/capture_preset.dart';
 import 'package:structura/capture/synthetic_scan.dart';
 import 'package:structura/storage/scan_store.dart';
 import 'package:structura/ui/capture_screen.dart';
+import 'package:structura/ui/capture_setup_sheet.dart'
+    show accessDeniedSnackBarDuration;
 import 'package:structura/ui/coverage_compass.dart';
 import 'package:structura/ui/review_screen.dart';
 import 'package:structura/ui/viewer_screen.dart';
@@ -71,11 +73,8 @@ void main() {
   });
 
   /// Open the capture screen over a base route (so Close can pop back to
-  /// something) with a preset, and drive it to `recording`: permission mock →
-  /// preset skips the chooser → simulate start. Never pumpAndSettle here: the
-  /// one-second elapsed ticker and the synthetic event stream schedule frames
-  /// forever.
-  Future<void> pumpRecording(WidgetTester tester) async {
+  /// something) with a preset; the permission request is then in flight.
+  Future<void> openCapture(WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -103,6 +102,14 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pump(); // route + initState; permission request in flight
+  }
+
+  /// Open the screen with [openCapture] and drive it to `recording`:
+  /// permission mock → preset skips the chooser → simulate start. Never
+  /// pumpAndSettle here: the one-second elapsed ticker and the synthetic event
+  /// stream schedule frames forever.
+  Future<void> pumpRecording(WidgetTester tester) async {
+    await openCapture(tester);
     await tester.pump(); // permission granted → geotag setting check in flight
     // That check reads settings.json from real disk before capture starts
     // (one directory create + one exists round trip). Real I/O replies are
@@ -143,6 +150,114 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.byType(AlertDialog), findsNothing);
     expect(find.byType(CaptureScreen), findsNothing);
+  });
+
+  testWidgets(
+      'iOS: a refused camera request says where to allow it, offers '
+      '"Open Settings" and pops back without scanning', (tester) async {
+    const captureMethod = MethodChannel('structura/capture');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'requestAccess':
+          return <Object?, Object?>{'status': 'denied'};
+        case 'openAppSettings':
+          return true;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+    });
+
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await openCapture(tester);
+      await tester.pump(); // the native refusal lands
+      await tester.pump(); // the snackbar comes up and the screen pops
+
+      // No scan was ever started; the screen went straight back.
+      expect(find.byType(CaptureScreen), findsNothing);
+      expect(find.text('open'), findsOneWidget);
+      final methods = calls.map((c) => c.method).toList();
+      expect(methods, ['requestAccess']);
+      expect(calls.single.arguments, <Object?, Object?>{'kind': 'camera'});
+
+      // The refusal names the iOS Settings path, and the old vague line
+      // is gone.
+      expect(
+        find.text(
+          'Camera access is required to scan. Allow access in '
+          'Settings → Privacy → Camera → Structura, then try again.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Camera permission is required to scan.'), findsNothing);
+
+      // The action is the shortcut to the app's settings page. Tapped once
+      // the snackbar has finished sliding in (a zero-duration pump leaves
+      // it below the screen).
+      expect(find.text('Open Settings'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      await tester.tap(find.text('Open Settings'));
+      await tester.pump();
+      expect(calls.map((c) => c.method), ['requestAccess', 'openAppSettings']);
+
+      // The refusal stays long enough to be read and acted on; let it
+      // time out so no snackbar timer outlives the test.
+      await tester.pump(accessDeniedSnackBarDuration);
+      await tester.pumpAndSettle();
+      expect(find.text('Open Settings'), findsNothing);
+    });
+  });
+
+  testWidgets(
+      'a refused camera request outside iOS names the Android '
+      'permissions page and never consults the native method', (tester) async {
+    // The setUp mock grants; this refusal re-answers permission_handler.
+    const permissionChannel =
+        MethodChannel('flutter.baseflow.com/permissions/methods');
+    final captureCalls = <MethodCall>[];
+    const captureMethod = MethodChannel('structura/capture');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      captureCalls.add(call);
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, (call) async {
+      if (call.method != 'requestPermissions') return null;
+      final requested = call.arguments! as List<Object?>;
+      return <Object?, Object?>{for (final value in requested) value: 0};
+    });
+
+    await openCapture(tester);
+    await tester.pump(); // the refusal lands
+    await tester.pump(); // the snackbar comes up and the screen pops
+
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(
+      find.text(
+        'Camera access is required to scan. Allow access in '
+        'Settings → Apps → Structura → Permissions, then try again.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Open Settings'), findsOneWidget);
+    expect(
+      captureCalls.where((c) => c.method == 'requestAccess'),
+      isEmpty,
+    );
+
+    await tester.pump(accessDeniedSnackBarDuration);
+    await tester.pumpAndSettle();
   });
 
   testWidgets(

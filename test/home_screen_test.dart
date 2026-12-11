@@ -52,8 +52,15 @@ void main() {
     await tester.runAsync(() async {
       await ScanStore.save(makeScan());
       await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
-      // Let the home screen's own async loads (recent scans, support) finish.
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // The home screen loads the recent list from real disk. A fixed wait
+      // flakes on a busy machine (the load can outlast it), so poll — bounded
+      // — until the card is up, as the card-action test below does.
+      for (var attempt = 0;
+          attempt < 40 && find.text('Home test scan').evaluate().isEmpty;
+          attempt++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
     });
     await tester.pumpAndSettle();
 
