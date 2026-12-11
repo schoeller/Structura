@@ -1,0 +1,28 @@
+{
+  "apps": [
+    {
+      "name": "Structura",
+      "bundleIdentifier": "com.sinhaankur.structura",
+      "appID": "com.sinhaankur.structura",
+      "developerName": "Structura contributors",
+      "subtitle": "Scan rooms and structures",
+      "localizedDescription": "Scans rooms and civil structures with the phone's depth sensor and recognises floors, walls and ceilings as planar objects. Exports meshes, point clouds and CAD files. This is the unsigned development build; the iPhone version has not yet been tested on a device.",
+      "iconURL": "https://raw.githubusercontent.com/schoeller/Structura/altstore-source/icon.png",
+      "tintColor": "4CC2FF",
+      "category": "utilities",
+      "screenshotURLs": [],
+      "versions": [
+        {
+          "version": "0.15.2",
+          "build": "34",
+          "date": "2026-12-11T00:00:00Z",
+          "size": "8038618",
+          "downloadURL": "https://github.com/schoeller/Structura/releases/download/v0.15.2/Structura-ios-unsigned.ipa",
+          "sha256": "c64f264ff35638494e40b02fb2e4709ecc27af09114a30bf632fb44ffcecd782",
+          "minOSVersion": "14.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
