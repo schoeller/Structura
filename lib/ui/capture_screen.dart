@@ -8,12 +8,13 @@ import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
 import 'coverage_compass.dart';
+import 'capture_setup_sheet.dart'
+    show accessDeniedSnackBarDuration, openSettingsSnackBarAction;
 import 'export_location_sheet.dart';
 import '../export/export_service.dart';
 import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
@@ -833,13 +834,18 @@ class _CaptureScreenState extends State<CaptureScreen>
   }
 
   /// Camera permission only — capture STARTS on the user's explicit tap, or
-  /// immediately when a preset was supplied from the setup sheet.
+  /// immediately when a preset was supplied from the setup sheet. Refused:
+  /// say where to allow it (with a shortcut to Settings) and pop back.
   Future<void> _prepare() async {
-    final status = await Permission.camera.request();
+    final granted = await _channel.requestCameraAccess();
     if (!mounted) return;
-    if (!status.isGranted) {
+    if (!granted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Camera permission is required to scan.')),
+        SnackBar(
+          content: Text(cameraAccessRequiredMessage()),
+          duration: accessDeniedSnackBarDuration,
+          action: openSettingsSnackBarAction(_channel),
+        ),
       );
       Navigator.of(context).pop();
       return;
@@ -1133,8 +1139,7 @@ class _CaptureScreenState extends State<CaptureScreen>
   Future<ScanGeo?> _fetchGeo() async {
     try {
       if (!await ScanStore.geotagEnabled()) return null;
-      final loc = await Permission.locationWhenInUse.request();
-      if (!loc.isGranted) return null;
+      if (!await _channel.requestLocationAccess()) return null;
       if (!await Geolocator.isLocationServiceEnabled()) return null;
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(

@@ -293,6 +293,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       setLiveOverlay(call, result)
     case "setLiveSurfacePreview":
       setLiveSurfacePreview(call, result)
+    case "requestAccess":
+      // Permission prompts (iOS half of Android's permission_handler path):
+      // {"kind": "camera"|"location"} → {"status": granted|denied|notDetermined}.
+      DeviceAccess.requestAccess(arguments: call.arguments, result: result)
+    case "openAppSettings":
+      DeviceAccess.openAppSettings(result)
+    case "runSelfTest":
+      // Fusion self-test (Android ScanFusionSelfTest parity): {device, report,
+      // durationMs} with JSON-string values. Runs its own ARSession — never
+      // touches THIS session's state.
+      DeviceAccess.runSelfTest(plugin: self, result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -873,7 +884,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// A value-type copy of ONE ARMeshAnchor's geometry, taken on the main
   /// thread (see snapshotMeshAnchors): the background encode never touches an
   /// ARKit object, only these plain arrays.
-  private struct MeshAnchorSnapshot {
+  /// Internal (not private) so the fusion self-test (DeviceAccess.swift) can
+  /// build a synthetic snapshot of the same shape and drive the SAME packing
+  /// path a finish uses.
+  struct MeshAnchorSnapshot {
     let transform: simd_float4x4
     /// Anchor-space xyz, 3 floats per vertex (same order as the geometry).
     let positions: [Float]
@@ -1115,7 +1129,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// Pure function of its arguments (runs on `encodeQueue`, off the main
   /// thread): it reads nothing but the snapshot arrays and the immutable
   /// ColorSampler instances handed to it.
-  private func fuseMeshToBlob(samplers: [ColorSampler], anchors: [MeshAnchorSnapshot]) -> Data {
+  /// Internal (not private): the fusion self-test (DeviceAccess.swift) feeds
+  /// its synthetic cube through this EXACT function.
+  func fuseMeshToBlob(samplers: [ColorSampler], anchors: [MeshAnchorSnapshot]) -> Data {
     var positions: [Float] = []
     var normals: [Float] = []
     var colors: [UInt8] = []
@@ -1393,6 +1409,26 @@ final class ColorSampler {
       self.yRowBytes = 0; self.cbcrRowBytes = 0
       self.liveFrame = frame
     }
+  }
+
+  /// A synthetic, pixel-less sampler — used ONLY by the fusion self-test
+  /// (DeviceAccess.swift): it projects nothing, so every vertex colour lookup
+  /// misses and the packing path writes its neutral-grey fallback, the exact
+  /// per-vertex colour write an unseen real-scan vertex gets. Its presence
+  /// alone switches the STM1 colour plane on, so the self-test exercises the
+  /// same colour-carrying encode as a real finish.
+  init(synthetic: Bool) {
+    self.width = 0
+    self.height = 0
+    self.cameraPositionWorld = SIMD3<Float>.zero
+    self.projectPoint = { _ in nil }
+    self.yPlane = nil
+    self.cbcrPlane = nil
+    self.yRowBytes = 0
+    self.cbcrRowBytes = 0
+    self.liveFrame = nil
+    // The argument exists purely for call-site readability.
+    assert(synthetic, "ColorSampler(synthetic:) is a self-test-only constructor")
   }
 
   /// Project a world point into the image and read its color. Returns nil when the

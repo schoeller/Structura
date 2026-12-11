@@ -68,8 +68,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           break; // stays off, honestly
       }
     });
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(geotagToggleMessage(result))));
+    // A refusal also offers the shortcut to the system settings.
+    ScaffoldMessenger.of(context).showSnackBar(geotagToggleSnackBar(result));
   }
 
   @override
