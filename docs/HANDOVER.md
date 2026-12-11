@@ -1,6 +1,6 @@
 # Structura — Engineering Handover
 
-Date: 2026-12-11 · Release: **v0.15.4** (iPhone frame recording; compiled, not run on an iPhone).
+Date: 2026-12-11 · Release: **v0.15.4** (iPhone frame recording; the iPhone fixes of v0.15.2–v0.15.4 compile but await confirmation on the owner's iPhone 15 Pro).
 Development happens on feature branches; releases are tagged (`v*`).
 Test device: Pixel 7a (ARCore depth-from-motion; no ToF/LiDAR)
 
@@ -191,7 +191,42 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 
 ## 6. Open work (priority order)
 
-### State on 2026-12-05 (start here)
+### State on 2026-12-11 (start here; supersedes the 2026-12-05 block, which stays below for history)
+- Release: **v0.15.4** (version 0.15.4+36) on `main`, clean tree. The Android APK is on
+  the release page; the unsigned iPhone file and `app.json` are attached by the
+  iOS workflow. Passes locally: analyzer 58 issues, 765 Flutter tests,
+  260 JVM tests.
+- **First run on a phone ever:** the owner installed iPhone builds on an iPhone 15 Pro
+  (sideloaded with a free Apple account). Reports from that run, all fixed in code
+  and compiled on CI but NOT yet confirmed on the phone:
+  - v0.15.1's iPhone file could not be signed (`CFBundleExecutable` was missing from
+    Info.plist) → fixed in v0.15.2.
+  - camera and location prompts were refused → v0.15.3 requests access through
+    Apple's own interfaces, with clearer refusals and an "Open Settings" button.
+  - iPhone icon was Flutter's default → v0.15.3 generates it from the Android artwork.
+  - the fusion self-test did not exist on iPhone → v0.15.3 adds one (depth-scan
+    support, a 3 s live depth session, mesh packing; no millimetre accuracy).
+  - frame recording wrote nothing on iPhone → v0.15.4 writes recordings in the
+    Android format at up to 10 frames/s. `test/fixtures/ios_sample.str1` was produced
+    by the iPhone encoder on CI and is read by `IosRecordingInteropTest`.
+- **Distribution:** iPhone builds come from `.github/workflows/ios-build.yml`
+  (runner `macos-15-intel`; the arm64 pool was repeatedly unavailable, jobs then end
+  with "not acquired by Runner" and have to be re-run). The store list for
+  AltStore/SideStore is the branch `altstore-source` (`apps.json`, `icon.png`); it
+  must be updated by hand for every release (version, size, SHA-256 of
+  `Structura-ios-unsigned.ipa`, download URL). Check whether it already lists
+  v0.15.4 before adding an entry.
+- **Limits to keep stating:** nothing since v0.11.0 has been run on the Pixel 7a;
+  the iOS app has run only up to the point of the reports above; recordings made on
+  iPhone cannot be replayed on the phone (replay exists only in the Android engine);
+  the depth data of a Pixel 7a without a depth sensor is wrong on blank white
+  surfaces (see the 12-05 block).
+- **Suggested next steps:** (1) check the five fixes above on the iPhone 15 Pro and
+  report exact messages; (2) run the Pixel 7a checks from the 12-05 block;
+  (3) decide on a depth-sensor device for reliable blank-surface scans.
+- **Not built:** user-initiated "Check for updates" (would add network use, which
+  the privacy policy excludes); columns/pipes (cylinders) and pits for either platform.
+
 - `main` = tag `v0.15.0`; clean tree; all listed checks pass locally (58 analyzer issues,
   728 Flutter tests, 258 JVM tests). Nothing in v0.12–v0.15 has run on a phone; the
   iPhone code of v0.15.0 compiles on CI and has never run on an iPhone.
