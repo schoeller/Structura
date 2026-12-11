@@ -209,6 +209,28 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
   - frame recording wrote nothing on iPhone → v0.15.4 writes recordings in the
     Android format at up to 10 frames/s. `test/fixtures/ios_sample.str1` was produced
     by the iPhone encoder on CI and is read by `IosRecordingInteropTest`.
+  - **Reports on v0.15.4 from the owner's iPhone 15 Pro (2026-12-11):**
+    - confirmed on the phone: the unsigned file is signed and installed;
+      the camera prompt appears; the location prompt appears and access can
+      be granted. Not reported: which icon the home screen shows.
+    - **saving a scan fails** ("Scan could not be saved: Format exception:
+      unexpected character"), with frame recording ON and OFF. Cause: the
+      iPhone's diagnostics text closed its outer brace before the `recording`
+      member (a mistake of v0.15.4), and `ScanStore.save` refused to write
+      `scan.json` from unreadable diagnostics. No scan could be saved on an
+      iPhone with v0.15.4. Fix: the text is built correctly again, and the store
+      leaves unreadable diagnostics out of `scan.json` instead of failing the
+      save (the scan itself is then saved without its diagnostics).
+    - **the self-test reports "Pipeline FAILED".** A cause in the code: the
+      self-test's 3 s camera session never asked for the depth map, so its
+      depth count was always 0 and the depth stage could only pass through a
+      mesh seen within 3 s. Fix: the session now asks for the depth map. Which
+      stage was red on the phone was not reported; the stage list on the phone
+      is still needed.
+    - The malformed-text case is covered by a Dart test
+      (`test/scan_store_test.dart`); the Swift edits have no test on Linux. The
+      changed iPhone code is compiled by the iOS workflow of the pull request
+      that carries it. Neither fix has run on an iPhone.
 - **Distribution:** iPhone builds come from `.github/workflows/ios-build.yml`
   (runner `macos-15-intel`; the arm64 pool was repeatedly unavailable, jobs then end
   with "not acquired by Runner" and have to be re-run). The store list for
