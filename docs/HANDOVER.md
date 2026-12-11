@@ -375,8 +375,13 @@ The iPhone app is built on a GitHub-hosted Mac by `.github/workflows/ios-build.y
 (on pushes to `main`, `feat/ios-ci` and `feat/ios-live`, on every `v*` tag, on
 pull requests that touch the iOS or Dart code, and by hand). The result is the
 **unsigned** file `Structura-ios-unsigned.ipa`, offered as a workflow artifact
-for 14 days. It is not attached to the GitHub release page: download it from the
-"iOS unsigned app" workflow run for the tag.
+for 14 days. **From the first tag built with the workflow of 2026-12-11 onwards,
+the build also attaches `Structura-ios-unsigned.ipa` and `app.json` to the
+GitHub release of that tag**, beside the Android APK. `app.json` describes the
+release in machine-readable form: version, build number, commit, tag, the file
+names, and the SHA-256 of the iPhone file. It lists the Android file by name
+only; its checksum is not included. Releases up to and including v0.15.0 have
+no `.ipa` on their release page; take it from the workflow run for the tag.
 
 GitHub sometimes has no free Mac available; such a run ends with "The job was
 not acquired by Runner" without building. Start it again with "Re-run jobs".
@@ -388,7 +393,7 @@ enough; the signature then lasts 7 days and is renewed the same way.
 With Sideloadly (Windows or macOS):
 1. Install Sideloadly from https://sideloadly.io and start it.
 2. Connect the iPhone by USB cable and trust the computer on the phone.
-3. Drag `Structura-ios-unsigned.ipa` into Sideloadly.
+3. Drag `Structura-ios-unsigned.ipa` (downloaded from the release or a workflow run) into Sideloadly.
 4. Enter an Apple ID and its password (an app-specific password is needed when
    two-factor authentication is on).
 5. Click Start. Sideloadly signs the app with the account and installs it.

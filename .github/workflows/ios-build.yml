@@ -18,6 +18,11 @@ concurrency:
   group: ios-build-${{ github.ref }}
   cancel-in-progress: true
 
+# "contents: write" is needed by the release step, which attaches the .ipa and
+# app.json to the GitHub release of the tag that triggered this run.
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build unsigned iOS app
@@ -80,3 +85,70 @@ jobs:
           path: Structura-ios-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
+
+      - name: Describe the release (app.json)
+        shell: bash
+        run: |
+          VERSION=$(grep -E '^version:' pubspec.yaml | sed -E 's/^version: *//')
+          python3 - "$VERSION" <<'PY'
+          import datetime, hashlib, json, os, sys
+          version, build = sys.argv[1].split('+')
+          sha = os.environ['GITHUB_SHA']
+          ipa = 'Structura-ios-unsigned.ipa'
+          apk = f'Structura-{version}-{build}-{sha[:7]}.apk'
+          doc = {
+            'formatVersion': 1,
+            'name': 'Structura',
+            'version': version,
+            'build': int(build),
+            'commit': sha,
+            'tag': os.environ.get('GITHUB_REF_NAME'),
+            'isRelease': os.environ.get('GITHUB_REF_TYPE') == 'tag',
+            'builtAtUtc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'artifacts': [
+              {
+                'platform': 'ios',
+                'file': ipa,
+                'bytes': os.path.getsize(ipa),
+                'sha256': hashlib.sha256(open(ipa, 'rb').read()).hexdigest(),
+                'bundleIdentifier': 'com.sinhaankur.structura',
+                'minimumIOS': '14.0',
+                'signing': 'unsigned',
+                'install': 'Sideloadly or AltStore with a free Apple account; see docs/HANDOVER.md section 10',
+              },
+              {
+                'platform': 'android',
+                'file': apk,
+                'note': 'Attached by the Android workflow of the same tag; checksum not available here',
+              },
+            ],
+          }
+          with open('app.json', 'w') as f:
+            f.write(json.dumps(doc, indent=2) + '\n')
+          PY
+          cat app.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Structura-release-manifest
+          path: app.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach the .ipa and app.json to the GitHub release (tags only)
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The Android workflow may still be creating the release: wait for it,
+          # then create it ourselves if it has not appeared after five minutes.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json name >/dev/null 2>&1; then break; fi
+            if [ "$attempt" = 10 ]; then
+              gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Structura $GITHUB_REF_NAME"
+            else
+              sleep 30
+            fi
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber Structura-ios-unsigned.ipa app.json
