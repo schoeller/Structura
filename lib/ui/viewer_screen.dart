@@ -15,6 +15,7 @@ import '../vectorize/persistence.dart';
 import '../vectorize/plane_objects.dart';
 import 'export_location_sheet.dart';
 import 'mesh_view.dart';
+import 'planar_completion.dart';
 import 'theme.dart';
 
 /// Post-capture: view the scan, read its measured dimensions, optimize it against
@@ -47,6 +48,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
   late final ArService _ar = widget.ar ?? ArService(_export);
   bool _busy = false;
   bool _measure = false;
+
+  /// Planar completion (viewer only, default OFF): translucent surfaces over
+  /// the fitted plane objects so the scan's gaps are visible. Inferred, never
+  /// scanned geometry — and never persisted: the state lives in this screen's
+  /// memory alone (there is no viewer-switch preference to store it in — the
+  /// ScanStore settings file is for capture-screen switches only), so it
+  /// resets when the viewer is reopened and never touches the disk.
+  bool _planarCompletion = false;
 
   /// "View in AR" availability, checked when the viewer opens and re-checked
   /// whenever processing changes the mesh. Null until the first check lands —
@@ -309,6 +318,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       mode: _mode,
                       measureMode: _measure,
                       onMeasured: (d) => setState(() => _lastMeasure = d),
+                      planarCompletion: _planarCompletion,
+                      completionObjects: _vectorObjects,
                     ),
                   ),
                 ),
@@ -321,6 +332,37 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     onChanged: (m) => setState(() => _mode = m),
                   ),
                 ),
+                // Planar completion caption — always visible while the
+                // completion is on: what is inferred, that it is NOT scanned
+                // geometry, and the convex-hull limit (honest labelling).
+                if (_planarCompletion && _vectorObjects.isNotEmpty)
+                  Positioned(
+                    top: Insets.l,
+                    left: Insets.l,
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Insets.s,
+                        vertical: Insets.xs,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: planarCompletionOutlineColor
+                              .withValues(alpha: 0.5),
+                        ),
+                      ),
+                      child: const Text(
+                        planarCompletionCaption,
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ),
                 // Reference-distance calibration (§6.3): with a measurement on
                 // screen whose true length you know, correct the scan's scale.
                 if (_measure && _lastMeasure != null)
@@ -366,6 +408,27 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     _Stat(label: 'Planes', value: '${_scan.planes.length}'),
                 ],
               ],
+            ),
+          ),
+          const SizedBox(height: Insets.m),
+          // Planar completion (viewer only): translucent surfaces over the
+          // fitted plane objects, so the scan's gaps are visible. Enabled
+          // only when planes were actually fitted; disabled with the honest
+          // reason otherwise. The overlay is drawn — never saved into the
+          // mesh, never exported.
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text(planarCompletionLabel),
+              subtitle: _vectorObjects.isEmpty
+                  ? const Text(planarCompletionNoPlanesReason)
+                  : null,
+              value: _planarCompletion,
+              onChanged: _vectorObjects.isEmpty
+                  ? null
+                  : (on) => setState(() => _planarCompletion = on),
             ),
           ),
           const SizedBox(height: Insets.m),

@@ -502,3 +502,14 @@ that the file is not a trained splat and needs training on a computer.
 The PLY header already says "untrained" and is unchanged, as are all
 other exports. The capture screen's separate unsaved-scan sheet is
 untouched.
+
+### R13 — Planar completion is a viewer-only overlay (owner)
+**Decided by the owner.** The viewer can draw a translucent, outlined surface
+over each fitted plane object's outline ("Planar completion (inferred)", a
+viewer switch, default OFF) so scan gaps are visible. It is INFERRED geometry
+and labelled as such on screen ("…not scanned geometry; inner corners are cut
+off" — outlines are convex hulls). It is paint-only: never saved into the
+scan's mesh, never persisted, and absent from every export and from
+`primitives.json` (verified byte-identical with the switch on and off). There
+is no viewer-switch preference to persist it to, so the state lives in the
+viewer's memory for the session and resets when the viewer reopens.
