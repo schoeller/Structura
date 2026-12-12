@@ -66,6 +66,33 @@ const String kStabilisingGuidance =
 /// [_CaptureScreenState._stabilising].
 const Duration kStabilisationDuration = Duration(milliseconds: 1500);
 
+/// The stalled-scan guidance: shown when the captured amount has not grown
+/// for [kStallGuidanceAfterNoGrowth] while recording with normal tracking —
+/// the user has stopped moving or keeps pointing at a surface that is
+/// already fused. Deliberately honest: it never claims the scan is complete
+/// or that anything specific is missing, it only says what is true (nothing
+/// new was captured) and what to do (move to somewhere unscanned).
+const String kStalledScanGuidance =
+    'No new surface for a while — move slowly toward an area you have not '
+    'scanned yet.';
+
+/// How long the captured amount may stay flat (while recording, tracking
+/// normal) before [kStalledScanGuidance] shows. Starting value, not yet
+/// validated on a device: long enough that a slow pan over one wall — whose
+/// count still creeps up a few units now and then — never trips it, short
+/// enough that a genuinely frozen scan is told within a few breaths.
+///
+/// The signal is [CaptureEvent.vertexCount] growth, compared WITHIN one
+/// session: any increase means new geometry was fused, on every platform.
+/// The absolute meaning differs (Android reports fused voxels, iOS mesh
+/// vertices), but that never matters here — only the delta is read, never a
+/// threshold on the absolute value. Frame counters were rejected: `frameCount`
+/// and the milestone-8 counters (`acquired`, `integrated`, …) keep rising
+/// while the phone points at already-captured geometry, so their deltas
+/// measure liveness, not new surface — and those counters are absent on iOS
+/// builds anyway. Coverage estimates only move in coarse steps and saturate.
+const Duration kStallGuidanceAfterNoGrowth = Duration(seconds: 12);
+
 /// The aim-to-fit prompt: the aim line shown while the live preview has
 /// nothing to recognise (no surface in the aim cylinder, or too few points).
 const String _aimPromptLine = 'Point at a surface to recognise it';
@@ -517,6 +544,18 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// The one-shot window timer behind [_stabilising]; restarted on tracking
   /// loss, cancelled on pause/finish/cancel/dispose.
   Timer? _stabiliseTimer;
+
+  /// The captured-amount stall watch (see [kStalledScanGuidance]):
+  /// [_stallWatchedCount] is the vertex count a growth must exceed, armed
+  /// as a one-shot [_stallTimer] on the first event that fails to exceed it
+  /// while [_stallWatchEligible]; once it fires, [_stallGuidanceActive] puts
+  /// [kStalledScanGuidance] into the guidance candidate chain (below the
+  /// live-fit verdict and the coverage-gap sentences) until growth resumes.
+  /// Event-driven like the rest of the guidance: a synthetic stream that
+  /// stops (simulate mode) never arms it.
+  Timer? _stallTimer;
+  bool _stallGuidanceActive = false;
+  int _stallWatchedCount = 0;
 
   /// Seconds since capture START, ticked by the same one-second ticker while
   /// the phase is recording — INCLUDING the stabilising window, where the
@@ -994,6 +1033,12 @@ class _CaptureScreenState extends State<CaptureScreen>
     _stabiliseTimer?.cancel();
     _sinceStartSeconds = 0;
     _stabilisedSeconds = null;
+    // Same for the stall watch: the dead session's watched count, pending
+    // timer and shown sentence must never leak into this one.
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _stallGuidanceActive = false;
+    _stallWatchedCount = 0;
     _guidanceStabilizer.reset();
     _stableGuidance = null;
     _dispatch(CaptureAction.startRequested); // → starting
@@ -1256,7 +1301,8 @@ class _CaptureScreenState extends State<CaptureScreen>
       // fitting on, the verdict's reason IS the candidate (priority: voxel
       // warning > verdict > coverage guidance — the warning wins where the
       // line is shown, see _BottomHud).
-      _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
+      _updateStallWatch(e);
+      _recomputeGuidance();
     });
     // Loop closure is a one-shot, worth saying out loud: the seam offset is
     // MEASURED and recorded with the scan metadata. Automatic de-drift is
@@ -1397,7 +1443,7 @@ class _CaptureScreenState extends State<CaptureScreen>
           if (v != null && v.isEnough && _liveEnoughSeconds == null) {
             _liveEnoughSeconds = _elapsedSeconds;
           }
-          _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
+          _recomputeGuidance();
         });
         // Phase 3: ONE overlay send per fit — the newest provisional objects
         // (dimmed while any are stale) reach the native renderer.
@@ -1519,17 +1565,84 @@ class _CaptureScreenState extends State<CaptureScreen>
 
   /// The single guidance candidate for this moment: the live verdict's
   /// reason when live fitting is on (after its first fit), else the
-  /// sector-based coverage guidance. The voxel-grid warning outranks both
-  /// where the line is shown (_BottomHud).
+  /// sector-based coverage guidance; the stalled-scan sentence slots BELOW
+  /// both (a named gap or a verdict — including "enough" — outranks it) and
+  /// above the per-state fallback line. The voxel-grid warning outranks
+  /// everything where the line is shown (_BottomHud), and the stabilising
+  /// window replaces the whole recording slot there — the stalled sentence
+  /// can never surface in either.
   String? _guidanceCandidate() {
     final v = _liveVerdict;
     if (_liveVectorize && v != null) return v.reason;
-    return coverageGuidance(
+    final gap = coverageGuidance(
       sectors: _sectors,
       cameraYawDeg: _cameraYawDeg,
       floorCoverage: _floorCoverage,
       ceilingCoverage: _ceilingCoverage,
     );
+    if (gap != null) return gap;
+    if (_stallGuidanceActive && _stallWatchEligible) {
+      return kStalledScanGuidance;
+    }
+    return null;
+  }
+
+  /// Feed the freshly computed candidate through the hysteresis (see
+  /// [GuidanceStabilizer]) — the one place the HUD's stable sentence changes.
+  void _recomputeGuidance() {
+    _stableGuidance = _guidanceStabilizer.update(_guidanceCandidate());
+  }
+
+  /// True when the stall watch may run at this moment: recording (not
+  /// paused/finishing/…), past the stabilising window (its own sentence is
+  /// up), tracking normal (lost/limited has its own messages), and at least
+  /// one vertex captured — a scan that never captured anything is covered by
+  /// the starting/waiting-for-depth guidance, not by a stall claim.
+  bool get _stallWatchEligible {
+    if (_phase != CapturePhase.recording) return false;
+    if (_stabilising) return false;
+    if (_stallWatchedCount <= 0) return false;
+    return captureStatusKind(_status, state: _statusState, phase: _phase) ==
+        CaptureStatusKind.recording;
+  }
+
+  /// One live event against the stall watch (see [kStalledScanGuidance]):
+  /// growth of the captured amount clears the pending timer and the shown
+  /// sentence by itself; the first flat event while eligible arms the
+  /// one-shot threshold timer; ineligibility (tracking lost or limited, the
+  /// stabilising window, pause, …) stops the watch entirely — the full
+  /// threshold must elapse under eligible conditions, like the stabilising
+  /// window. Called for every event BEFORE the guidance recompute, so the
+  /// flag this event leaves behind is the one the candidate reads.
+  void _updateStallWatch(CaptureEvent e) {
+    if (e.vertexCount > _stallWatchedCount) {
+      _stallWatchedCount = e.vertexCount;
+      _stopStallWatch();
+      return;
+    }
+    if (_stallTimer != null) return; // already watching this count
+    if (!_stallWatchEligible) {
+      _stopStallWatch();
+      return;
+    }
+    if (_stallGuidanceActive) return; // shown; stays until growth resumes
+    _stallTimer = Timer(kStallGuidanceAfterNoGrowth, () {
+      _stallTimer = null;
+      if (!mounted || !_stallWatchEligible) return; // conditions moved on
+      setState(() {
+        _stallGuidanceActive = true;
+        _recomputeGuidance();
+      });
+    });
+  }
+
+  /// Stop the stall watch: cancel the pending timer and drop the shown
+  /// sentence (the next candidate recompute clears it through the
+  /// stabiliser). Callers run inside setState or a session reset.
+  void _stopStallWatch() {
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _stallGuidanceActive = false;
   }
 
   /// Rebuild once per second so the elapsed label ticks while recording. A
@@ -1562,6 +1675,11 @@ class _CaptureScreenState extends State<CaptureScreen>
     if (_phase != CapturePhase.recording) return;
     setState(() {
       _phase = capturePhaseTransition(_phase, CaptureAction.pause);
+      // The stall watch is a recording-state guidance: paused keeps neither
+      // the pending timer nor the shown sentence — resume re-arms it fresh.
+      _stallTimer?.cancel();
+      _stallTimer = null;
+      _stallGuidanceActive = false;
     });
     _elapsedTicker?.cancel();
     // A pause during the stabilising window suspends it; resume restarts it
@@ -2398,6 +2516,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     WidgetsBinding.instance.removeObserver(this);
     _elapsedTicker?.cancel();
     _stabiliseTimer?.cancel();
+    _stallTimer?.cancel();
     _sub?.cancel();
     // The native overlay must not outlive this screen either — same
     // fire-and-forget discipline as the session cancel below (dispose
@@ -2746,7 +2865,10 @@ class _BottomHud extends StatelessWidget {
     // line (Phase 3) outranks the ordinary guidance while a seam re-fit is
     // pending; it is one-shot and clears when that fit lands. The
     // stabilising instruction takes the recording slot for the first
-    // [kStabilisationDuration] of the session.
+    // [kStabilisationDuration] of the session. The stalled-scan sentence
+    // lives INSIDE [stableCoverageGuidance] (see [_guidanceCandidate]):
+    // below the coverage-gap and live-verdict sentences, never overriding
+    // them — and the stabilising slot here outranks it wholesale.
     final guidance = voxelGridWarning(
           voxelFill: voxelFill,
           voxelCapReached: voxelCapReached,
