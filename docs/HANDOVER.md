@@ -209,6 +209,28 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
   - frame recording wrote nothing on iPhone → v0.15.4 writes recordings in the
     Android format at up to 10 frames/s. `test/fixtures/ios_sample.str1` was produced
     by the iPhone encoder on CI and is read by `IosRecordingInteropTest`.
+  - **Reports on v0.15.4 from the owner's iPhone 15 Pro (2026-12-11):**
+    - confirmed on the phone: the unsigned file is signed and installed;
+      the camera prompt appears; the location prompt appears and access can
+      be granted. Not reported: which icon the home screen shows.
+    - **saving a scan fails** ("Scan could not be saved: Format exception:
+      unexpected character"), with frame recording ON and OFF. Cause: the
+      iPhone's diagnostics text closed its outer brace before the `recording`
+      member (a mistake of v0.15.4), and `ScanStore.save` refused to write
+      `scan.json` from unreadable diagnostics. No scan could be saved on an
+      iPhone with v0.15.4. Fix: the text is built correctly again, and the store
+      leaves unreadable diagnostics out of `scan.json` instead of failing the
+      save (the scan itself is then saved without its diagnostics).
+    - **the self-test reports "Pipeline FAILED".** A cause in the code: the
+      self-test's 3 s camera session never asked for the depth map, so its
+      depth count was always 0 and the depth stage could only pass through a
+      mesh seen within 3 s. Fix: the session now asks for the depth map. Which
+      stage was red on the phone was not reported; the stage list on the phone
+      is still needed.
+    - The malformed-text case is covered by a Dart test
+      (`test/scan_store_test.dart`); the Swift edits have no test on Linux. The
+      changed iPhone code is compiled by the iOS workflow of the pull request
+      that carries it. Neither fix has run on an iPhone.
 - **Distribution:** iPhone builds come from `.github/workflows/ios-build.yml`
   (runner `macos-15-intel`; the arm64 pool was repeatedly unavailable, jobs then end
   with "not acquired by Runner" and have to be re-run). The store list for
@@ -223,7 +245,9 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
   surfaces (see the 12-05 block).
 - **Suggested next steps:** (1) check the five fixes above on the iPhone 15 Pro and
   report exact messages; (2) run the Pixel 7a checks from the 12-05 block;
-  (3) decide on a depth-sensor device for reliable blank-surface scans.
+  (3) decide on a depth-sensor device for reliable blank-surface scans;
+  (4) loop closure and multi-session registration is queued as item 4 of the
+  list below and waits for (1) and (2) and for the decisions named there.
 - **Frame recording after a checkpoint (found by reading the code on 2026-12-11,
   not reported from a phone; fixed in the pull request "link checkpoint scans",
   compiled and tested on the desktop, NOT run on a phone):** with "Record
@@ -309,9 +333,34 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
    range/voxel choices; defaults change only from real measured results.
    Partial-recording salvage remains explicitly disabled until a labelled
    `RECOVER_INCOMPLETE` channel action exists.
-4. **Loop closure** — 360° scans drift; `DeDrift.merge` is now OFF by default
-   (analysis always reported, viewer banner is the explicit path); re-enable
-   automatically only when a measured registration improvement is shown.
+4. **Loop closure and multi-session registration (both platforms)** — QUEUED
+   on 2026-12-11, not started. For today: `DeDrift.merge` stays OFF by default
+   (analysis always reported, viewer banner is the explicit path).
+   Before any code is written:
+   - (a) phone checks on both devices (Pixel 7a since v0.11.0; iPhone 15 Pro),
+     so there is a baseline to prove the uncorrected path is unchanged;
+   - (b) a measured drift metric on real scans, because automatic merging is
+     re-enabled only when a measured registration improvement is shown;
+   - (c) decisions recorded in `DECISIONS.md` on three points:
+     1. Fusion core: the Android fusion is Kotlin (`ScanFusion.kt`,
+        `FusionCore.kt`); the repository has no C++ of its own. Re-fusing a
+        recording under corrected poses needs either a Kotlin pose-table
+        input or a new native core on each platform.
+     2. iPhone: ARKit does its own relocalisation and offers a saved world
+        map, which the app does not use yet. Decide between that and a
+        pose-graph layer before building one.
+     3. Vendoring GTSAM, small_gicp and the AprilTag library into both builds
+        (build time, app size, paid Mac minutes).
+   Order of work once these are settled: inventory of poses, depth and
+   feature points per platform (read-only, may start at any time) →
+   pose capture and keyframes → re-fusion from a pose table (a recording
+   plus the same poses must give a bit-identical mesh) → pose graph with
+   loop verification → AprilTag across sessions (one item with 5 below) →
+   report of what was corrected and what remains estimated.
+   The correction stays behind a switch that is OFF on each platform, and
+   each phase must state what was and was not validated on a device.
+   It does not fix distorted rooms caused by wrong depth on blank surfaces
+   (see the main technical finding above): that needs a depth sensor.
    Anchor re-localization + `dedrift.dart` remains the real fix.
 5. **Marker/reference calibration** — image-tracked targets or known
    distances → provable scale (done as manual §6.3 flow; automation next).

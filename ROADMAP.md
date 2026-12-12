@@ -118,6 +118,18 @@ Scaffold status and the ordered build after it. ✅ done · 🟡 partial · ⬜ 
     coverage instead of the voxel-count budget, gap direction in the camera
     frame, native checkpoint/resume behind "Continue scanning". Still open:
     expandable live preview and scan annotations.
+12. ⬜ **Loop closure and multi-session registration (both platforms)** —
+    queued on 2026-12-11, not started. Automatic merging stays OFF and the
+    uncorrected capture path stays unchanged until an improvement is measured.
+    Work waits for: phone checks on both devices; a measured drift metric on
+    real scans; and three decisions in `DECISIONS.md` (Kotlin fusion against
+    a new native core for re-fusion under corrected poses; ARKit's saved world
+    map against a pose-graph layer on iPhone; adding GTSAM, small_gicp and the
+    AprilTag library to both builds). Then, in order: inventory of poses,
+    depth and feature points per platform → pose capture and keyframes →
+    re-fusion from a pose table → pose graph with verified loops → AprilTags
+    across sessions (together with marker calibration) → report of what was
+    corrected. Details in `docs/HANDOVER.md`, section 6, item 4.
 
 ## Known limitations
 - iOS capture is a real ARKit implementation (`StructuraCapturePlugin.swift`,

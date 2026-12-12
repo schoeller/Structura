@@ -162,11 +162,9 @@ class ScanStore {
       'planes': scan.planes.map((p) => p.toJson()).toList(),
       if (scan.loop != null) 'loop': scan.loop!.toJson(),
       if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
-      if (scan.diagnosticsJson != null)
-        'diagnostics': json.decode(scan.diagnosticsJson!),
+      ..._parsedJsonField('diagnostics', scan.diagnosticsJson),
       if (scan.recordingPath != null) 'recordingPath': scan.recordingPath,
-      if (scan.processMetricsJson != null)
-        'processMetrics': json.decode(scan.processMetricsJson!),
+      ..._parsedJsonField('processMetrics', scan.processMetricsJson),
     };
     await writeAtomically(
       File(p.join(dir.path, 'scan.json')),
@@ -230,6 +228,25 @@ class ScanStore {
       }
     }
     return dir.path;
+  }
+
+  /// A scan's JSON *texts* (diagnostics, process metrics) go into `scan.json`
+  /// as parsed values. A text that cannot be parsed is left out, with a note
+  /// in debug builds: a finished scan must never fail to save because a
+  /// platform wrote malformed diagnostics. The report, the plane sidecar and
+  /// the loader already degrade the same way on unreadable diagnostics.
+  static Map<String, Object?> _parsedJsonField(String key, String? raw) {
+    if (raw == null) return const {};
+    try {
+      return {key: json.decode(raw)};
+    } on FormatException catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'StructuraStore: $key is not valid JSON; it is not saved: $e',
+        );
+      }
+      return const {};
+    }
   }
 
   // ── straighten backup (reversibility for "Straighten walls") ─────────────

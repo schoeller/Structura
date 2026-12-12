@@ -462,6 +462,13 @@ enum DeviceAccess {
       let cfg = ARWorldTrackingConfiguration()
       if #available(iOS 14.0, *) {
         cfg.sceneReconstruction = .mesh
+        // ARFrame.sceneDepth is only filled when the session asks for that
+        // semantic — the capture's own configuration does this too. Without it
+        // the probe counted depthFrames = 0 on every frame, so the live-depth
+        // stage could only pass through a mesh anchor arriving within 3 s.
+        if type(of: cfg).supportsFrameSemantics(.sceneDepth) {
+          cfg.frameSemantics.insert(.sceneDepth)
+        }
       }
       return cfg
     }
