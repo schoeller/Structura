@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -664,11 +665,15 @@ void main() {
   /// the arguments of `start` in [startArgs] when given (the recording
   /// tests read the session's `recordDir` from there). [finishRecordingPath]
   /// is returned as the closing `finish`'s `recordingPath` — a checkpoint
-  /// never carries one, exactly like the native writer.
+  /// never carries one, exactly like the native writer. [resumeAnswers]
+  /// overrides the always-true probe: answers are consumed in order, the
+  /// last one sticks (a probe sequence the background-death tests need —
+  /// live at the checkpoint, gone after the app was backgrounded).
   Map<String, int> mockRealCheckpointChannel({
     List<Map<Object?, Object?>>? resumeArgs,
     List<Map<Object?, Object?>>? startArgs,
     String? finishRecordingPath,
+    List<bool>? resumeAnswers,
   }) {
     CaptureChannel.instance.simulate = false;
     final calls = <String, int>{
@@ -698,6 +703,9 @@ void main() {
           };
         case 'resume':
           resumeArgs?.add(call.arguments! as Map<Object?, Object?>);
+          if (resumeAnswers != null && resumeAnswers.isNotEmpty) {
+            return resumeAnswers.removeAt(0);
+          }
           return true;
       }
       return null;
@@ -953,6 +961,272 @@ void main() {
     await tester.runAsync(() async {
       expect(await ScanStore.list(), isEmpty);
       expect(Directory(recordDir).existsSync(), isFalse);
+    });
+  });
+
+  testWidgets(
+      'REGRESSION: a continued session that died in the background — '
+      'Continue scanning tapped after the app returns — removes the session '
+      'recording folder no scan links', (tester) async {
+    // Sync creation: real async I/O in a widget-test body only progresses
+    // inside tester.runAsync (see pumpRecording), and an un-awaited real
+    // future here would hang the test forever.
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    final startArgs = <Map<Object?, Object?>>[];
+    // The probe is honest at the checkpoint (the Continue offer shows) and
+    // dead on the review's re-probe: the app was backgrounded in between
+    // and the native session died with the backgrounding.
+    final calls = mockRealCheckpointChannel(
+      startArgs: startArgs,
+      resumeAnswers: [true, false],
+    );
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(mode: CaptureMode.room, record: true),
+      documentsDirectoryProvider: () async => docs,
+    );
+    // The session's recording directory comes straight from the start
+    // arguments; mid-session the native writer holds an open `.partial`
+    // there (a checkpoint deliberately never closes it). The mock native
+    // never creates the directory — the test stands in for it.
+    final recordDir = startArgs.single['recordDir']! as String;
+    Directory(recordDir).createSync(recursive: true);
+    File(p.join(recordDir, 'frames.str1.partial')).writeAsBytesSync([1, 2, 3]);
+
+    // Checkpoint #1 → saved and reviewed with the honest Continue offer.
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+    });
+
+    // The app goes to the background and returns while the review is up.
+    // Nothing tears down here: the capture phase is `finishing`, which the
+    // lifecycle guard does not cover, so the open `.partial` survives the
+    // backgrounding — exactly the path under test.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.byType(ReviewScreen), findsOneWidget);
+    expect(calls['cancel'], 0); // no cancel ran on the backgrounding
+
+    // Continue scanning: the re-probe answers false — the Dart side treats
+    // the session as dead, tells the user, and leaves the capture screen.
+    // The recording folder (a never-closed `.partial` linked to no scan)
+    // must go with it — and only AFTER the cancel that closes the native
+    // writer, so no frame can land in a deleted directory.
+    await tester.tap(find.text('Continue scanning'));
+    for (var i = 0;
+        i < 80 &&
+            (find.byType(ReviewScreen).evaluate().isNotEmpty ||
+                find.byType(CaptureScreen).evaluate().isNotEmpty);
+        i++) {
+      // The cancel and the recording cleanup do real disk I/O between the
+      // pops; alternate real windows with pumped (fake) frame time.
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['cancel'], 1); // the dead session was closed for good
+    expect(
+      find.textContaining('The capture session has ended'),
+      findsOneWidget,
+    );
+
+    // The saved checkpoint scan stands; the session's recording folder is
+    // gone (the `.partial` would have sat under recordings/<ts>/ forever
+    // as an incomplete entry, linked to no scan).
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+      expect(Directory(recordDir).existsSync(), isFalse);
+    });
+  });
+
+  testWidgets(
+      'REGRESSION: the same background-death path keeps the session '
+      'recording folder while a saved scan links it', (tester) async {
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    final startArgs = <Map<Object?, Object?>>[];
+    final calls = mockRealCheckpointChannel(
+      startArgs: startArgs,
+      resumeAnswers: [true, false],
+    );
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(mode: CaptureMode.room, record: true),
+      documentsDirectoryProvider: () async => docs,
+    );
+    final recordDir = startArgs.single['recordDir']! as String;
+    Directory(recordDir).createSync(recursive: true);
+    File(p.join(recordDir, 'frames.str1.partial')).writeAsBytesSync([1, 2, 3]);
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+
+    // A saved scan that LINKS the recording (the state a closing finish
+    // leaves behind via attachRecording): the folder must survive the same
+    // background-death exit untouched.
+    await tester.runAsync(() async {
+      File(p.join(tmp.path, 'cp-first', 'recording.json')).writeAsStringSync(
+        jsonEncode(<String, String>{
+          'recordingPath': p.join(recordDir, 'frames.str1'),
+        }),
+      );
+    });
+
+    // Background + return, then the dead-session Continue: same as above.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.tap(find.text('Continue scanning'));
+    for (var i = 0;
+        i < 80 &&
+            (find.byType(ReviewScreen).evaluate().isNotEmpty ||
+                find.byType(CaptureScreen).evaluate().isNotEmpty);
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    // The linkage wins: the scan and its recording stay. (The exit also
+    // closed the dead native session on the way — asserted after, since a
+    // missing cancel must not mask the linkage verdict.)
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+      expect(Directory(recordDir).existsSync(), isTrue);
+    });
+    expect(calls['cancel'], 1);
+  });
+
+  testWidgets(
+      'the same background-death path with recording OFF leaves nothing to '
+      'clean: no recordings directory appears and the scan stands',
+      (tester) async {
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    final calls = mockRealCheckpointChannel(resumeAnswers: [true, false]);
+    await pumpRecording(tester); // default preset: record: false
+    expect(find.text('900 pts'), findsOneWidget);
+
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+
+    // Background + return, then the dead-session Continue: the exit (and
+    // its cleanup) must change nothing about recordings — there is none.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.tap(find.text('Continue scanning'));
+    for (var i = 0;
+        i < 80 &&
+            (find.byType(ReviewScreen).evaluate().isNotEmpty ||
+                find.byType(CaptureScreen).evaluate().isNotEmpty);
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    // Recording was OFF: the exit (and its cleanup) changes nothing about
+    // recordings — there is no recordings directory at all — while the
+    // saved scan stands. (The dead session's close is asserted last: it is
+    // part of the same fix, but never masks the recording verdict.)
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+      expect(Directory(p.join(docs.path, 'recordings')).existsSync(), isFalse);
+    });
+    expect(calls['cancel'], 1);
+  });
+
+  testWidgets(
+      'REGRESSION: backgrounding a CONTINUED session (after Continue '
+      'scanning) cancels it and removes the recording folder no scan links',
+      (tester) async {
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    final startArgs = <Map<Object?, Object?>>[];
+    final calls = mockRealCheckpointChannel(startArgs: startArgs);
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(mode: CaptureMode.room, record: true),
+      documentsDirectoryProvider: () async => docs,
+    );
+    final recordDir = startArgs.single['recordDir']! as String;
+    Directory(recordDir).createSync(recursive: true);
+    File(p.join(recordDir, 'frames.str1.partial')).writeAsBytesSync([1, 2, 3]);
+
+    // Checkpoint #1 → review → Continue: back in recording on the SAME
+    // session, with the open `.partial` still recording under the hood.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    await tester.tap(find.text('Continue scanning'));
+    await tester.pump(); // review pop begins
+    await tester.pump(const Duration(milliseconds: 600)); // pop finishes
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.text('Recording'), findsOneWidget);
+
+    // The app goes to the background: the lifecycle guard fires `_cancel`
+    // (the phase is `recording`). The saved checkpoint scan does NOT link
+    // the session's recording — the finalizing finish never ran — so the
+    // folder must not survive the exit as an incomplete orphan. The
+    // deletion is ordered after the cancel that closes the native writer.
+    // While `paused`, the widget test binds no frames (SchedulerBinding
+    // disables them), so the teardown gets one real event-loop window and
+    // the route finishes leaving only after the RETURN turns frames on.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 25)),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    for (var i = 0;
+        i < 40 && find.byType(CaptureScreen).evaluate().isNotEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['cancel'], 1);
+    expect(calls['finish'], 0);
+
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1)); // the scan stands
+      expect(Directory(recordDir).existsSync(), isFalse); // recording gone
     });
   });
 
