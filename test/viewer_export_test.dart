@@ -503,6 +503,18 @@ void main() {
 
     final ask = find.text('Include GPS location');
 
+    /// The ask's OWN switch, scoped to the ask sheet: the viewer now carries
+    /// its planar-completion switch in the body, which stays in the tree
+    /// behind this modal sheet — an unscoped `find.byType(Switch)` would
+    /// ambiguously match both.
+    Finder askSwitch() => find.descendant(
+          of: find.ancestor(
+            of: find.text('Include GPS location'),
+            matching: find.byType(SwitchListTile),
+          ),
+          matching: find.byType(Switch),
+        );
+
     /// Waits for the share call after the ask was answered.
     Future<Map<String, dynamic>> settle(WidgetTester tester) async {
       await tester.runAsync(() async {
@@ -535,7 +547,7 @@ void main() {
           expect(ask, findsOneWidget);
           expect(find.text('Export $e57'), findsOneWidget);
           expect(
-            tester.widget<Switch>(find.byType(Switch)).value,
+            tester.widget<Switch>(askSwitch()).value,
             isFalse,
             reason: 'default OFF',
           );
@@ -559,9 +571,9 @@ void main() {
         option: e57,
         afterTap: () async {
           expect(ask, findsOneWidget);
-          await tester.tap(find.byType(Switch));
+          await tester.tap(askSwitch());
           await tester.pumpAndSettle();
-          expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+          expect(tester.widget<Switch>(askSwitch()).value, isTrue);
           await tester.tap(find.text('Export file'));
           await tester.pumpAndSettle();
           call = await settle(tester);
@@ -596,7 +608,7 @@ void main() {
         option: ifc,
         afterTap: () async {
           expect(ask, findsOneWidget);
-          await tester.tap(find.byType(Switch));
+          await tester.tap(askSwitch());
           await tester.pumpAndSettle();
           await tester.tap(find.text('Export file'));
           await tester.pumpAndSettle();
