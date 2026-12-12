@@ -6,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../model/scan.dart';
+import '../vectorize/plane_objects.dart';
 import 'camera_math.dart';
 import 'mesh_render.dart';
+import 'planar_completion.dart';
 
 export 'mesh_render.dart' show ShadeMode, ShadeModeLabel;
 
@@ -34,6 +36,8 @@ class MeshView extends StatefulWidget {
     this.background = const Color(0xFF0A0C10),
     this.measureMode = false,
     this.onMeasured,
+    this.planarCompletion = false,
+    this.completionObjects = const <PrimitiveObject>[],
   });
 
   final Scan scan;
@@ -48,6 +52,17 @@ class MeshView extends StatefulWidget {
   /// world-space distance in metres. The viewer uses it for reference-distance
   /// scale calibration (§6.3).
   final void Function(double distanceMeters)? onMeasured;
+
+  /// Planar completion (viewer only): when true, a flat, translucent surface
+  /// is drawn over each of [completionObjects]' outlines at the object's own
+  /// plane — an INFERRED cover that shows where the scan has gaps. It is
+  /// paint-only: it never becomes part of [Scan.mesh] and never reaches an
+  /// export. Default OFF.
+  final bool planarCompletion;
+
+  /// The fitted plane objects the completion fills (the scan's vector
+  /// objects). Ignored unless [planarCompletion] is true.
+  final List<PrimitiveObject> completionObjects;
 
   /// Above this, solid/wire fall back to point rendering for responsiveness.
   /// Batched GPU rasterization moved this ceiling from 60k triangles (where
@@ -233,6 +248,9 @@ class _MeshViewState extends State<MeshView> {
                     measurePoints: widget.measureMode
                         ? List<vm.Vector3>.of(_measurePoints)
                         : const <vm.Vector3>[],
+                    completionObjects: widget.planarCompletion
+                        ? widget.completionObjects
+                        : const <PrimitiveObject>[],
                   ),
                   child: const SizedBox.expand(),
                 ),
@@ -351,6 +369,7 @@ class _MeshPainter extends CustomPainter {
     required this.background,
     this.frameBounds,
     this.measurePoints = const <vm.Vector3>[],
+    this.completionObjects = const <PrimitiveObject>[],
   });
 
   final Scan scan;
@@ -365,6 +384,10 @@ class _MeshPainter extends CustomPainter {
   /// Picked measurement points (world space), drawn as markers + a distance
   /// line when in measure mode.
   final List<vm.Vector3> measurePoints;
+
+  /// Fitted plane objects whose outlines get a translucent completion
+  /// surface (inferred, paint-only — see [planar_completion.dart]).
+  final List<PrimitiveObject> completionObjects;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -405,11 +428,13 @@ class _MeshPainter extends CustomPainter {
       if (forcePoints && mode != ShadeMode.points) {
         _hint(canvas, size, 'Large mesh — showing points. Optimize to view solid.');
       }
+      paintPlanarCompletion(canvas, completionObjects, frame);
       _drawMeasureOverlay(canvas, measurePoints, frame.project);
       return;
     }
 
     MeshRender.paintTriangles(canvas, m, frame, mode: mode, scan: scan);
+    paintPlanarCompletion(canvas, completionObjects, frame);
     _drawMeasureOverlay(canvas, measurePoints, frame.project);
   }
 
@@ -497,6 +522,7 @@ class _MeshPainter extends CustomPainter {
       old.mode != mode ||
       old.scan.mesh != scan.mesh ||
       old.measurePoints != measurePoints ||
+      old.completionObjects != completionObjects ||
       old.frameBounds != frameBounds;
 }
 

@@ -452,11 +452,15 @@ void main() {
         expect(row.value, isNot(contains('accuracy')));
         expect(row.value, isNot(contains('after straightening')));
       }
-      // The summary line, in the brief's shape.
+      // The summary line, in the brief's shape. The synthetic room's objects
+      // each carry only ~81 inlier points — thin support — so every class
+      // honestly splits as doubtful (standing, DECISIONS R13).
       expect(
         report.vectorSummary,
-        '5 vector objects (planes): 1 ground, 1 road, 1 walls, '
-        '1 sheet-pile candidates, 1 unclassified',
+        '5 vector objects (planes): 1 ground (1 doubtful), '
+        '1 road (1 doubtful), 1 walls (1 doubtful), '
+        '1 sheet-pile candidates (1 doubtful), '
+        '1 unclassified (1 doubtful)',
       );
     });
 

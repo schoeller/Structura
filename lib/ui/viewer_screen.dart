@@ -15,6 +15,7 @@ import '../vectorize/persistence.dart';
 import '../vectorize/plane_objects.dart';
 import 'export_location_sheet.dart';
 import 'mesh_view.dart';
+import 'planar_completion.dart';
 import 'theme.dart';
 
 /// Post-capture: view the scan, read its measured dimensions, optimize it against
@@ -47,6 +48,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
   late final ArService _ar = widget.ar ?? ArService(_export);
   bool _busy = false;
   bool _measure = false;
+
+  /// Planar completion (viewer only, default OFF): translucent surfaces over
+  /// the fitted plane objects so the scan's gaps are visible. Inferred, never
+  /// scanned geometry — and never persisted: the state lives in this screen's
+  /// memory alone (there is no viewer-switch preference to store it in — the
+  /// ScanStore settings file is for capture-screen switches only), so it
+  /// resets when the viewer is reopened and never touches the disk.
+  bool _planarCompletion = false;
 
   /// "View in AR" availability, checked when the viewer opens and re-checked
   /// whenever processing changes the mesh. Null until the first check lands —
@@ -309,6 +318,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       mode: _mode,
                       measureMode: _measure,
                       onMeasured: (d) => setState(() => _lastMeasure = d),
+                      planarCompletion: _planarCompletion,
+                      completionObjects: _vectorObjects,
                     ),
                   ),
                 ),
@@ -321,6 +332,37 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     onChanged: (m) => setState(() => _mode = m),
                   ),
                 ),
+                // Planar completion caption — always visible while the
+                // completion is on: what is inferred, that it is NOT scanned
+                // geometry, and the convex-hull limit (honest labelling).
+                if (_planarCompletion && _vectorObjects.isNotEmpty)
+                  Positioned(
+                    top: Insets.l,
+                    left: Insets.l,
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Insets.s,
+                        vertical: Insets.xs,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: planarCompletionOutlineColor
+                              .withValues(alpha: 0.5),
+                        ),
+                      ),
+                      child: const Text(
+                        planarCompletionCaption,
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ),
                 // Reference-distance calibration (§6.3): with a measurement on
                 // screen whose true length you know, correct the scan's scale.
                 if (_measure && _lastMeasure != null)
@@ -369,6 +411,36 @@ class _ViewerScreenState extends State<ViewerScreen> {
             ),
           ),
           const SizedBox(height: Insets.m),
+          // Planar completion (viewer only): translucent surfaces over the
+          // fitted plane objects, so the scan's gaps are visible. Enabled
+          // only when planes were actually fitted; disabled with the honest
+          // reason otherwise. The overlay is drawn — never saved into the
+          // mesh, never exported.
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+            // One compact line, not a two-line tile: the viewer's body is a
+            // fixed column, and a taller control here pushes the sections
+            // below it off the bottom of a short screen.
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _vectorObjects.isEmpty
+                        ? '$planarCompletionLabel — $planarCompletionNoPlanesReason'
+                        : planarCompletionLabel,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
+                Switch(
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  value: _planarCompletion,
+                  onChanged: _vectorObjects.isEmpty
+                      ? null
+                      : (on) => setState(() => _planarCompletion = on),
+                ),
+              ],
+            ),
+          ),
           // Structural recognition layer: ARCore-tracked planes, persisted per
           // scan — walls/floors/ceilings with metric extents.
           if (_scan.planes.isNotEmpty) ...[
@@ -467,9 +539,18 @@ class _ViewerScreenState extends State<ViewerScreen> {
                           '${_vectorObjects[i].rmsMm.toStringAsFixed(1)} mm',
                         ),
                         subtitle: Text(
-                          '${_vectorObjects[i].provisional ? 'provisional' : 'final'}'
-                          ' · '
-                          '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                          // The standing marker rides on final objects only:
+                          // provisional live fits are labelled provisional,
+                          // not graded (planeStanding returns null for them).
+                          [
+                            _vectorObjects[i].provisional
+                                ? 'provisional'
+                                : 'final',
+                            planeStandingMarker(_vectorObjects[i]),
+                            '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                          ]
+                              .whereType<String>()
+                              .join(' · '),
                           style: TextStyle(
                             color:
                                 Theme.of(context).colorScheme.onSurfaceVariant,
@@ -823,8 +904,9 @@ class _ViewerScreenState extends State<ViewerScreen> {
       // Theme surface, so the sheet stays readable in both themes.
       backgroundColor: theme.bottomSheetTheme.modalBackgroundColor ??
           theme.colorScheme.surface,
-      // Nine rows now (7 formats + Photos, on a meshed scan) — let the sheet
-      // grow past the default 9/16 cap and scroll instead of overflowing.
+      // Ten rows now (8 formats + the splat seed + Photos, on a scan with
+      // points) — let the sheet grow past the default 9/16 cap and scroll
+      // instead of overflowing.
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -863,6 +945,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
                 const SizedBox(height: Insets.s),
                 for (final f in ExportService.offered)
                   _exportOption(f, sheetTheme, ctx),
+                _seedExportOption(sheetTheme, ctx),
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.photo_library_outlined),
@@ -909,6 +992,52 @@ class _ViewerScreenState extends State<ViewerScreen> {
               _doExport(f);
             },
     );
+  }
+
+  /// The Gaussian splat seed row. Unlike the format rows, its sub-text is
+  /// ALWAYS the honest explanation of what the file is (the captured point
+  /// set in the splat format — not a trained splat, it needs training on a
+  /// computer); when the scan has no points the row greys out and the
+  /// sub-text becomes the reason, exactly like the other rows.
+  Widget _seedExportOption(ThemeData theme, BuildContext sheetCtx) {
+    final reason = ExportService.seedDisabledReason(_scan);
+    final disabled = reason != null;
+    final greyed = theme.colorScheme.onSurface.withValues(alpha: 0.38);
+    return ListTile(
+      enabled: !disabled,
+      leading: Icon(
+        Icons.grain,
+        color: disabled ? greyed : null,
+      ),
+      title: Text(
+        ExportService.seedLabel,
+        style: TextStyle(color: disabled ? greyed : null),
+      ),
+      subtitle: Text(
+        reason ?? ExportService.seedSubtitle,
+        style: const TextStyle(fontSize: 11),
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: disabled
+          ? null
+          : () {
+              Navigator.pop(sheetCtx);
+              _shareSeed();
+            },
+    );
+  }
+
+  /// Share the untrained Gaussian splat seed via the system share sheet —
+  /// the same local-file path as the other formats (no network, no Photos).
+  Future<void> _shareSeed() async {
+    setState(() => _busy = true);
+    try {
+      await _export.shareSeedPly(_scan);
+    } catch (e) {
+      _toast('Export failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _doExport(ExportFormat f) async {

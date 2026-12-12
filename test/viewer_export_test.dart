@@ -282,6 +282,129 @@ void main() {
     });
   });
 
+  group('Gaussian splat seed (untrained)', () {
+    const seedRow = 'Gaussian splat seed (untrained)';
+
+    testWidgets('the sheet offers the seed with its honest sub-text',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ViewerScreen(
+            scan: scan(),
+            ar: _StubAr(ArAvailability.supported),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Export'));
+      await tester.pumpAndSettle();
+
+      final tile = tileOf(tester, seedRow);
+      expect(tile.enabled, isTrue);
+      final sub = tile.subtitle! as Text;
+      expect(sub.data, contains('captured point set in the splat file format'));
+      expect(sub.data, contains('not a trained splat'));
+      expect(sub.data, contains('needs training on a computer'));
+      // Never a photorealism claim.
+      final lower = sub.data!.toLowerCase();
+      expect(lower, isNot(contains('photorealistic')));
+      expect(lower, isNot(contains('realistic')));
+      expect(lower, isNot(contains('3d photo')));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('no captured points → the row is disabled with the reason',
+        (tester) async {
+      // A meshed scan without a stored cloud: the seed is the CAPTURED
+      // point set, so an empty cloud disables the row (same gate as LAS),
+      // even though mesh vertices exist.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ViewerScreen(
+            scan: scan(cloud: false),
+            ar: _StubAr(ArAvailability.supported),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Export'));
+      await tester.pumpAndSettle();
+
+      final tile = tileOf(tester, seedRow);
+      expect(tile.enabled, isFalse);
+      expect((tile.subtitle! as Text).data, 'No points in this scan');
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('the other rows are unchanged: still exactly the 8 offered '
+        'formats, plus the seed row', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ViewerScreen(
+            scan: scan(),
+            ar: _StubAr(ArAvailability.supported),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Export'));
+      await tester.pumpAndSettle();
+
+      expect(ExportService.offered.length, 8);
+      for (final label in ExportService.offered.map((f) => f.label)) {
+        expect(find.text(label), findsOneWidget, reason: '$label still offered');
+        expect(tileOf(tester, label).enabled, isTrue);
+      }
+      expect(find.text(seedRow), findsOneWidget);
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('tapping it shares <scan>-splat-seed.ply — the untrained '
+        'seed PLY, not a mesh PLY', (tester) async {
+      final call = await exportViaSheet(tester, scan: scan(), option: seedRow);
+      final path = (call['paths']! as List).first as String;
+      expect(path, endsWith('-splat-seed.ply'));
+      expect((call['mimeTypes']! as List).first, 'application/octet-stream');
+
+      final bytes = await readShared(tester, path);
+      final text = String.fromCharCodes(bytes);
+      expect(text, startsWith('ply\n'));
+      expect(text, contains('format binary_little_endian 1.0'));
+      expect(text, contains('untrained'), reason: 'the header keeps its label');
+      expect(text, contains('element vertex 3'), reason: 'the 3 cloud points');
+      expect(text, contains('property float f_dc_0'));
+      expect(text, contains('property float opacity'));
+      expect(text, isNot(contains('element face')));
+    });
+
+    testWidgets('a geotagged scan is not asked about location (the seed '
+        'carries no GPS)', (tester) async {
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: seedRow,
+        afterTap: () async => expect(
+          find.text('Include GPS location'),
+          findsNothing,
+        ),
+      );
+    });
+
+    testWidgets('bypassing the sheet gate with no points fails typed, never '
+        'an empty seed file', (tester) async {
+      Object? caught;
+      await tester.runAsync(() async {
+        try {
+          await ExportService().writeSeedToFile(scan(mesh: false, cloud: false));
+        } on Object catch (e) {
+          caught = e;
+        }
+      });
+      expect(caught, isA<ExportException>());
+      expect((caught! as ExportException).message, contains('No points'));
+    });
+  });
+
   group('GLB', () {
     testWidgets('produces a glTF-binary file with the scan\'s 2 triangles',
         (tester) async {
@@ -503,6 +626,18 @@ void main() {
 
     final ask = find.text('Include GPS location');
 
+    /// The ask's OWN switch, scoped to the ask sheet: the viewer now carries
+    /// its planar-completion switch in the body, which stays in the tree
+    /// behind this modal sheet — an unscoped `find.byType(Switch)` would
+    /// ambiguously match both.
+    Finder askSwitch() => find.descendant(
+          of: find.ancestor(
+            of: find.text('Include GPS location'),
+            matching: find.byType(SwitchListTile),
+          ),
+          matching: find.byType(Switch),
+        );
+
     /// Waits for the share call after the ask was answered.
     Future<Map<String, dynamic>> settle(WidgetTester tester) async {
       await tester.runAsync(() async {
@@ -535,7 +670,7 @@ void main() {
           expect(ask, findsOneWidget);
           expect(find.text('Export $e57'), findsOneWidget);
           expect(
-            tester.widget<Switch>(find.byType(Switch)).value,
+            tester.widget<Switch>(askSwitch()).value,
             isFalse,
             reason: 'default OFF',
           );
@@ -559,9 +694,9 @@ void main() {
         option: e57,
         afterTap: () async {
           expect(ask, findsOneWidget);
-          await tester.tap(find.byType(Switch));
+          await tester.tap(askSwitch());
           await tester.pumpAndSettle();
-          expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+          expect(tester.widget<Switch>(askSwitch()).value, isTrue);
           await tester.tap(find.text('Export file'));
           await tester.pumpAndSettle();
           call = await settle(tester);
@@ -596,7 +731,7 @@ void main() {
         option: ifc,
         afterTap: () async {
           expect(ask, findsOneWidget);
-          await tester.tap(find.byType(Switch));
+          await tester.tap(askSwitch());
           await tester.pumpAndSettle();
           await tester.tap(find.text('Export file'));
           await tester.pumpAndSettle();
