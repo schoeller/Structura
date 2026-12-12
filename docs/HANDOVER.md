@@ -192,7 +192,53 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 
 ## 6. Open work (priority order)
 
-### State on 2026-12-11 (start here; supersedes the 2026-12-05 block, which stays below for history)
+### State on 2026-12-12 (start here; supersedes the 2026-12-11 block below, which stays for history)
+- Release: **v0.15.5** (version 0.15.5+37) on `main` (release commit `0f234a6`). The
+  release page holds the Android APK, `Structura-ios-unsigned.ipa` and
+  `app.json`; the iPhone file's SHA-256 (`4681e1f3…a2e2`, 8,217,497 bytes) was
+  checked against `app.json`, and the `altstore-source` list carries v0.15.5.
+  Local checks at the release commit: analyzer 58 issues, 771 Flutter tests
+  passed. The 260 JVM tests were last measured before the two Dart-only fixes
+  of this release (no Kotlin changed since).
+- **Confirmed by the owner's reports on an iPhone 15 Pro:** sideloading signs
+  and installs; the camera prompt appears; the location prompt appears and can
+  be granted; the home screen shows the app's icon; the frame recording is
+  written (a 443-frame iPhone recording was read by the Android reader in
+  strict mode and replayed on the desktop in 12 s); with the code of v0.15.5
+  the self-test says OK and a scan saves. **v0.15.4 could not save any scan**
+  (with recording on or off) because its diagnostics text was not valid JSON.
+- **First iPhone data** (on the owner's computer, not in the repository):
+  two review bundles "Room_1" and "Room_2" and one 443-frame recording, taken
+  with live fitting on. From "Room_2" (67,884 mesh points, 33 s, no tracking
+  loss), measured by worker scripts and not re-measured line by line: the
+  fitter reported 15 walls, 3 ground objects and 1 ceiling, but only 7 planes
+  are substantial; the ceiling rests on 162 points; three objects classed as
+  floor lie at three heights about 1.5 m apart from the lowest to the
+  highest; the largest wall is fitted twice; 30% of the
+  points lie on no fitted plane, most of them in the upper part of the scan.
+  The real room was not measured, so no accuracy against reality is known.
+  A checkpoint explains why the recording (443 frames) is longer than the
+  bundle's scan (318 frames): the bundle shows the scan at the checkpoint.
+- **Pixel 7a:** no new scans since v0.11.0 (the owner cannot deliver them at
+  present; the iPhone is the next data source). The three old recordings
+  under the owner's `C:\work\structura` replay with the current engine without
+  error; the plane counts obtained now differ from those written in
+  `DECISIONS.md` for them, and the difference is not resolved.
+- **Capabilities of sections A and B of `docs/CAPABILITIES.md`, in work as
+  pull requests after v0.15.5, none run on a phone:** doubtful fitted planes
+  are marked "doubtful" instead of being counted as plain walls, floors or
+  ceilings; relative coverage bars in the capture screen's Details panel; a
+  hint when no new surface has been captured for 12 s (a starting value);
+  the untrained Gaussian splat seed as a labelled export; a viewer-only
+  "planar completion (inferred)" overlay; removal of an unfinished recording
+  when a continued session dies in the background. Owner decisions behind
+  them: inferred geometry is shown in the viewer and never exported; the
+  splat seed is offered in the app.
+- **Loop closure and multi-session registration** stays queued (item 4
+  below). Only the useful points of an external planning outline were taken
+  into item 4; see `docs/POSE-DATA-INVENTORY.md` for the inventory of what
+  each platform keeps and drops.
+
 - Release: **v0.15.4** (version 0.15.4+36) on `main`, clean tree. The Android APK is on
   the release page; the unsigned iPhone file and `app.json` are attached by the
   iOS workflow. Passes locally: analyzer 58 issues, 765 Flutter tests,
@@ -362,6 +408,25 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
    each phase must state what was and was not validated on a device.
    It does not fix distorted rooms caused by wrong depth on blank surfaces
    (see the main technical finding above): that needs a depth sensor.
+   Kept from an external planning outline (2026-12-12), without its wrong
+   premises (there is no existing C++ core; the iPhone has written poses,
+   depth and camera images into recordings since v0.15.4; on the iPhone the
+   mesh comes from ARKit, so re-fusing under corrected poses is a second
+   mesh pipeline there, to be decided against ARKit's saved world map):
+   - Order of work: inventory (`docs/POSE-DATA-INVENTORY.md`, done) → pose
+     capture and keyframes → re-fusion from a pose table → pose graph with
+     verified loops → tags shared across sessions → honest reporting.
+   - Acceptance test for re-fusion: the same recording and the same poses
+     must give a bit-identical mesh (the replay fixture digests already work
+     this way).
+   - A loop candidate is verified against the point clouds before it is
+     accepted, with a residual limit.
+   - The correction is switched off per platform until a measured
+     improvement exists; the report labels what was corrected and estimates
+     no accuracy that was not measured.
+   - Library leads to study: GTSAM (BSD licence), small_gicp, the AprilTag
+     library and a detector with pose covariances, and the open-source
+     reference projects named in the outline for each platform.
    Anchor re-localization + `dedrift.dart` remains the real fix.
 5. **Marker/reference calibration** — image-tracked targets or known
    distances → provable scale (done as manual §6.3 flow; automation next).
