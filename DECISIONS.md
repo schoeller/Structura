@@ -531,3 +531,18 @@ has been measured yet, one calm hint ("Point the phone at a surface and move
 slowly") sits over the grey. Switching the camera on returns the old look
 exactly. The Details panel now scrolls instead of overflowing when its rows
 exceed the viewport (three switches, large text scale).
+
+### R17 — Mesh thinning sizes its grid off the surface, not the bounding box
+Vertex-clustering decimation used to pick its cell size from the mesh's
+bounding VOLUME (`maxDim / cbrt(targetVerts)`), which treats a room — a thin
+shell, not a filled volume — as solid: a real 9 m corridor scan over the
+triangle budget lost 98% of its points (a ~19 cm cell erased the surface). The
+cell is now first estimated from the SURFACE (`sqrt(surfaceArea /
+targetVerts)`, ~one vertex per cell, degenerate-area meshes fall back to the
+old rule), then a short deterministic search — halve/double to bracket the
+triangle target, bisect, and a Newton-style polish (`T ≈ C/cell²`) — walks the
+cell size until the result is just under the budget, never over it, and within
+~1% when the outcome allows. The clustering math, weld, island removal and all
+budgets are unchanged. On the real replay mesh this keeps 105,755 of 128,533
+points at 199,129 of 200,000 triangles where the old rule kept 3,988 points at
+8,628 triangles.
