@@ -117,6 +117,25 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// written by the Details-panel switch through the channel. When on, the
   /// accumulated scan is drawn as world-anchored points in the AR view.
   private var liveSurfacePreviewEnabled = true
+  /// The `setShowCamera` flag: FALSE at EVERY start — the camera image is
+  /// hidden by default; the AR view then draws one neutral dark grey
+  /// (0x1C1C1E) with the measured surface still rendered on top of it.
+  /// Written by the channel switch. Only the RENDERING changes: the session
+  /// keeps delivering frames and anchors, so tracking never depends on what
+  /// is drawn.
+  private(set) var showCameraEnabled = false
+  /// Serial background queue for the live surface preview's COLOUR pass:
+  /// 20,000 points projected against up to 24 keyframe samplers is far over
+  /// one frame's budget on main. The pass is pure (immutable ColorSampler
+  /// instances + value-type arrays) so it runs here, and only its RESULT hops
+  /// back to main.
+  private let liveColourQueue = DispatchQueue(label: "structura.capture.livecolour",
+                                              qos: .userInitiated)
+  /// Monotonic sequence of live colour jobs: only the LATEST job may apply
+  /// its payload (a stale colour pass must never repaint over a newer
+  /// snapshot), and a bump CANCELS every in-flight job (start / clear /
+  /// preview-off).
+  private var liveColourJobSeq = 0
   /// Weak registry of the live AR views (structura/ar_view). Views die with
   /// their Flutter widgets — a deallocated view leaves the table by itself.
   /// Mutated on the main thread only.
@@ -326,6 +345,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       setLiveOverlay(call, result)
     case "setLiveSurfacePreview":
       setLiveSurfacePreview(call, result)
+    case "setShowCamera":
+      setShowCamera(call, result)
     case "requestAccess":
       // Permission prompts (iOS half of Android's permission_handler path):
       // {"kind": "camera"|"location"} → {"status": granted|denied|notDetermined}.
@@ -469,12 +490,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     liveSeq = 0
     featurePoints.reset()
     liveSurfacePreviewEnabled = true
+    // Camera image: HIDDEN at every start (the contract default). Dart may
+    // re-apply the user's choice through `setShowCamera` right after start.
+    showCameraEnabled = false
     clearLiveOverlay()
     // Attach the SAME session to every live AR view — one session drives
     // both the scanning pipeline and the camera picture — and reset their
     // previews (a new scan starts from an empty world).
+    cancelLiveColourJobs()
     forEachArView { $0.attachSession(session) }
     forEachArView { $0.clearSurfacePoints() }
+    forEachArView { $0.setShowCamera(false) }
 
     // Keep the screen on while a capture is live (Android does this via the
     // activity's FLAG_KEEP_SCREEN_ON). Restored on EVERY close path:
@@ -600,13 +626,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // liveVectorize flag (when enabled); the live* keys ride this same event
     // only when start ran with liveVectorize AND tracking is normal — the
     // existing keys above are never changed by any of this.
-    var liveSnapshot: (floats: [Float], count: Int)?
+    var liveSnapshot: (floats: [Float], normals: [Float], count: Int)?
     if liveSurfacePreviewEnabled {
       liveSnapshot = makeLivePointsSnapshot()
       if let s = liveSnapshot, s.count > 0 {
-        let floats = s.floats
-        forEachArView { $0.applySurfacePoints(floats, count: s.count) }
+        // The positions snapshot is applied through the colour pass — real
+        // keyframe colour, computed off the main thread (see the method).
+        pushColouredSurfacePoints(positions: s.floats, normals: s.normals,
+                                  count: s.count)
       } else {
+        cancelLiveColourJobs()
         forEachArView { $0.clearSurfacePoints() }
       }
     }
@@ -841,8 +870,27 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     }
     liveSurfacePreviewEnabled = enabled
     if !enabled {
+      cancelLiveColourJobs()
       forEachArView { $0.clearSurfacePoints() }
     }
+    result(nil)
+  }
+
+  /// `setShowCamera` — the camera-image switch for the whole-camera-view:
+  /// false (the default at every start) draws ONE neutral dark-grey backdrop
+  /// instead of the camera feed — the measured surface still renders on top
+  /// of it; true shows the feed again. Strict and typed like
+  /// `setLiveSurfacePreview`: a non-boolean 'enabled' answers
+  /// `invalid-argument` and leaves the flag UNCHANGED.
+  private func setShowCamera(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool else {
+      result(FlutterError(code: "invalid-argument",
+                          message: "setShowCamera needs a boolean 'enabled'.",
+                          details: nil))
+      return
+    }
+    showCameraEnabled = enabled
+    forEachArView { $0.setShowCamera(enabled) }
     result(nil)
   }
 
@@ -853,32 +901,100 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     forEachArView { $0.clearOverlay() }
   }
 
-  /// Walk every accumulated mesh anchor's vertices to WORLD space, decimated
-  /// by taking every k-th point with k = ceil(total / [livePointBudget]) —
-  /// at most 20,000 points (Android LiveVectorizeCodec stride/decimation
-  /// parity). Returns the interleaved xyz floats (world frame) and the kept
-  /// point count. Same vertex-buffer walking as the coverage pass above.
-  private func makeLivePointsSnapshot() -> (floats: [Float], count: Int) {
-    guard !meshAnchors.isEmpty else { return ([], 0) }
+  /// Walk every accumulated mesh anchor's vertices AND normals to WORLD
+  /// space, decimated by taking every k-th point with k = ceil(total /
+  /// [livePointBudget]) — at most 20,000 points (Android
+  /// LiveVectorizeCodec stride/decimation parity). Returns the interleaved
+  /// xyz floats (world frame), the matching per-point world normals (same
+  /// order — ARMeshGeometry's normal source is per-vertex like the vertex
+  /// source), and the kept point count. Same vertex-buffer walking as the
+  /// coverage pass above.
+  private func makeLivePointsSnapshot()
+      -> (floats: [Float], normals: [Float], count: Int) {
+    guard !meshAnchors.isEmpty else { return ([], [], 0) }
     var total = 0
     for a in meshAnchors.values { total += a.geometry.vertices.count }
-    guard total > 0 else { return ([], 0) }
+    guard total > 0 else { return ([], [], 0) }
     let stride = max(1, (total + livePointBudget - 1) / livePointBudget)
     var floats: [Float] = []
     floats.reserveCapacity((total / stride + 1) * 3)
+    var normals: [Float] = []
+    normals.reserveCapacity(floats.capacity)
     for a in meshAnchors.values {
       let vBuf = a.geometry.vertices
       let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
+      let nBuf = a.geometry.normals
+      let nPtr = nBuf.buffer.contents().advanced(by: nBuf.offset)
       var i = 0
       while i < vBuf.count {
         let v = vPtr.advanced(by: i * vBuf.stride)
           .assumingMemoryBound(to: (Float, Float, Float).self).pointee
         let world = a.transform * SIMD4<Float>(v.0, v.1, v.2, 1)
         floats.append(world.x); floats.append(world.y); floats.append(world.z)
+        let n = nPtr.advanced(by: i * nBuf.stride)
+          .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+        let wn = a.transform * SIMD4<Float>(n.0, n.1, n.2, 0)
+        normals.append(wn.x); normals.append(wn.y); normals.append(wn.z)
         i += stride
       }
     }
-    return (floats, floats.count / 3)
+    return (floats, normals, floats.count / 3)
+  }
+
+  /// Send the live surface snapshot to the AR views WITH REAL COLOUR. The
+  /// payload becomes interleaved xyzrgb — 6 floats per point (rgb 0..1);
+  /// the ≤ [livePointBudget] cap keeps the message small. The colour of each
+  /// point is the EXACT scoring finish uses ([bestColor]: best keyframe that
+  /// saw the point — in front, in-frame, facing the camera, nearest), so live
+  /// and export agree; a point no keyframe saw takes finish's neutral grey,
+  /// and a session without keyframes yet keeps the old white. Positions and
+  /// normals are read HERE on the main thread (the mesh-anchor buffers are
+  /// only read synchronously on the delegate queue); the per-point colour
+  /// pass then runs on [liveColourQueue] off the hot path — 20,000 × up to
+  /// 24 keyframe projections would eat a frame or two of main. A sequence
+  /// gate applies only the LATEST job's payload.
+  private func pushColouredSurfacePoints(positions: [Float], normals: [Float],
+                                         count: Int) {
+    liveColourJobSeq += 1
+    let job = liveColourJobSeq
+    let samplers = keyframes // ColorSampler instances are immutable after init
+    liveColourQueue.async { [weak self] in
+      guard let self = self, self.liveColourJobSeq == job else { return }
+      var floats: [Float] = []
+      floats.reserveCapacity(count * 6)
+      for i in 0..<count {
+        floats.append(positions[i * 3])
+        floats.append(positions[i * 3 + 1])
+        floats.append(positions[i * 3 + 2])
+        let rgb: (UInt8, UInt8, UInt8)
+        if samplers.isEmpty {
+          rgb = (255, 255, 255)
+        } else {
+          let p = SIMD3<Float>(positions[i * 3], positions[i * 3 + 1],
+                               positions[i * 3 + 2])
+          let nRaw = SIMD3<Float>(normals[i * 3], normals[i * 3 + 1],
+                                  normals[i * 3 + 2])
+          let n = simd_length(nRaw) > 0 ? simd_normalize(nRaw)
+                                        : SIMD3<Float>(0, 1, 0)
+          rgb = self.bestColor(atWorld: p, normal: n, samplers: samplers)
+              ?? (180, 176, 170) // finish's unseen-vertex grey
+        }
+        floats.append(Float(rgb.0) / 255)
+        floats.append(Float(rgb.1) / 255)
+        floats.append(Float(rgb.2) / 255)
+      }
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.liveColourJobSeq == job else { return }
+        self.forEachArView { $0.applySurfacePoints(floats, count: count) }
+      }
+    }
+  }
+
+  /// Cancel every in-flight colour job: the sequence bump makes a running or
+  /// finished pass DROP its result instead of repainting (start / clear /
+  /// preview-off).
+  private func cancelLiveColourJobs() {
+    liveColourJobSeq += 1
   }
 
   /// The currently tracked planes as the contract's {nx,ny,nz,cx,cy,cz} maps
@@ -911,7 +1027,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   ///   liveFeatureCount, liveFeaturePoints (float32 LE xyz bytes of the
   ///   robust feature-point means), cameraPosition, cameraForward.
   private func appendLiveExtras(to event: inout [String: Any], frame: ARFrame,
-                                pointsSnapshot: (floats: [Float], count: Int)?) {
+                                pointsSnapshot: (floats: [Float], normals: [Float],
+                                                 count: Int)?) {
     let snapshot = pointsSnapshot ?? makeLivePointsSnapshot()
     let planes = livePlaneMaps()
     let featureFloats = featurePoints.snapshot()
@@ -1338,6 +1455,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     liveVectorize = false
     liveSeq = 0
     featurePoints.reset()
+    // No in-flight colour pass may repaint points after this clear.
+    cancelLiveColourJobs()
     clearLiveOverlay()
     forEachArView { v in
       v.clearSurfacePoints()
