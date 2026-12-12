@@ -1881,9 +1881,19 @@ class _CaptureScreenState extends State<CaptureScreen>
         }
         if (!mounted) return;
         if (!alive) {
+          // The session died under the review (backgrounding tears ARCore
+          // down): the saved scan stands. A probe that answers false is
+          // not a teardown, though — and the dispose guard cannot close it
+          // (the phase is still `finishing`, so `_nativeSessionOpen` reads
+          // false). On Android the lifecycle resume request armed on return
+          // can even re-run the session after this probe, and an open
+          // recording writer must never outlive the deletion below: close
+          // the native side for good first.
           setState(() {
             _checkpointLive = false;
             _checkpointScan = null;
+            // Closed by the cancel below: dispose must not repeat it.
+            _nativeSessionClosed = true;
           });
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -1893,7 +1903,28 @@ class _CaptureScreenState extends State<CaptureScreen>
               ),
             ),
           );
-          Navigator.of(context).pop(CaptureScreenResult.done);
+          try {
+            await _channel.cancel();
+          } catch (_) {
+            // The session is believed dead already; a failed cancel must
+            // not trap the user on the way out.
+          }
+          // The checkpoint saved before the review never links the
+          // session's recording (the link is only written after the
+          // finalizing finish, which never ran here), so the still-open
+          // `.partial` would sit under recordings/<ts>/ forever as an
+          // incomplete entry. Only now, AFTER the cancel closed the native
+          // writer (it must never write again after a deletion), remove the
+          // folder — unless a saved scan still links it
+          // (deleteOrphanRecording refuses then, and it is a no-op without
+          // the folder). The exit goes through regardless.
+          final recordingDir = _recordDir;
+          _recordDir = null;
+          // `frames.str1` — the native Recording.kt file name.
+          await ScanStore.deleteOrphanRecording(
+            recordingDir == null ? null : p.join(recordingDir, 'frames.str1'),
+          );
+          if (mounted) Navigator.of(context).pop(CaptureScreenResult.done);
           return;
         }
         await _continueScanning();
@@ -2375,11 +2406,14 @@ class _CaptureScreenState extends State<CaptureScreen>
       // The exit must go through even if the native session is already gone.
     }
     // Recording with no scan ever saved from this session: the STR1
-    // directory would sit under recordings/<ts>/ forever — remove it. When
-    // a checkpoint WAS saved here, its scan links the recording, so it
-    // stays (deleteOrphanRecording refuses linked recordings anyway; the
-    // savedScan check skips the scan entirely).
-    if (savedScan == null) {
+    // directory would sit under recordings/<ts>/ forever — remove it. A
+    // saved CHECKPOINT scan does not change that while it does not LINK
+    // the recording: a continued session torn down here (backgrounding,
+    // Close/back) never reached the finalizing finish, so its recording is
+    // still an open `.partial` linked to nothing. (deleteOrphanRecording
+    // refuses recordings a saved scan links anyway; the recordingPath
+    // check skips linked ones entirely.)
+    if (savedScan == null || savedScan.recordingPath == null) {
       await ScanStore.deleteOrphanRecording(
         recordingDir == null
             ? null
