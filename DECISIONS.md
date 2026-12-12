@@ -489,7 +489,7 @@ not graded.
   back into the fitter, the classes, `primitives.json` or the
   DXF/IFC/LAS/PLY exports. The vectorize-OFF capture path is unchanged.
 
-## The splat seed as an export row — 2026-12-12
+### R14 — The splat seed is offered as a labelled export row (2026-12-12)
 
 The viewer's export sheet offers the captured cloud as one extra row,
 "Gaussian splat seed (untrained)": the captured point set written in the
@@ -503,7 +503,7 @@ The PLY header already says "untrained" and is unchanged, as are all
 other exports. The capture screen's separate unsaved-scan sheet is
 untouched.
 
-### R13 — Planar completion is a viewer-only overlay (owner)
+### R15 — Planar completion is a viewer-only overlay (owner decision)
 **Decided by the owner.** The viewer can draw a translucent, outlined surface
 over each fitted plane object's outline ("Planar completion (inferred)", a
 viewer switch, default OFF) so scan gaps are visible. It is INFERRED geometry
