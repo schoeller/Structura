@@ -10,22 +10,22 @@
 ## A. Capture (get the data)
 | Capability | Structura | Notes |
 |---|---|---|
-| LiDAR mesh (rooms/objects) | 🟡 | ARKit `meshWithClassification` wired; verify on device |
+| LiDAR mesh (rooms/objects) | 🟡 | Runs on an iPhone 15 Pro (owner, 2026-12-12): tracking without loss, plane fitting and export work. Open: per-face classes not read; ceiling often under-scanned; weak planes doubtful (marked since v0.15.6) |
 | Depth point cloud + confidence | ✅ | `sceneDepth` → STC1, confidence-weighted |
 | **Photo mode (photogrammetry)** | ⬜ | RealityKit `PhotogrammetrySession` → textured USDZ; far more detail than LiDAR for objects |
 | **Face/bust mode (front TrueDepth)** | ⬜ | structured-light depth, close range |
 | Whole-space vertex colour | ✅ | keyframe ring + projective colouring (`vertex_colorizer`) |
-| Live coverage / quality feedback | 🟡 | coverage + keyframe count events; add a coverage HEATMAP so you SEE gaps live |
-| **Guided capture** | ⬜ | tell the user what's missing mid-scan (ceiling, that dark corner) — kills "a lot is missing" at the source |
+| Live coverage / quality feedback | 🟡 | events + compass + guidance; since v0.15.6 relative coverage bars in the Details panel and a hint after 12 s without new surface (not run on a phone). Open: a heat map needs per-cell data from both native sides |
+| **Guided capture** | 🟡 | ceiling missing, gap direction, stall hint and live-fit verdict exist. Open: "dark corner" needs a brightness value the native sides do not send |
 
 ## B. Reconstruct (turn frames into a model)
 | Capability | Structura | Notes |
 |---|---|---|
 | Anchor mesh fusion | ✅ | consolidate `ARMeshAnchor`s |
-| TSDF fuse + marching cubes (Android) | 🟡 | stub; the depth→volume→mesh path |
-| **De-drift / de-duplicate** | ⬜ | the "two toilets" fix — merge overlapping shells (measured 2.93× overlap on a real scan); confidence-reject shiny-surface ghosts |
-| **Hole fill / gap repair** | ⬜ | patch windows/mirrors/occlusion dropouts (honest, flagged as inferred) |
-| **🔬 Gaussian Splatting** | 🔬 | photoreal radiance-field capture from the posed frames — the current state of the art for "it looks exactly like the room"; render in-app via a splat renderer, export `.ply`/`.splat` |
+| TSDF fusion + mesh extraction (Android) | ✅ | Kotlin TSDF + Surface-Nets (not marching cubes), replay harness, recordings. Limits measured on three Pixel recordings (DECISIONS.md). Not run on a phone since v0.11.0 |
+| **De-drift / de-duplicate** | 🟡 | analysis on every scan, manual merge from the viewer; automatic merge stays OFF until a measured improvement exists. Pose correction queued (HANDOVER §6 item 4) |
+| **Hole fill / gap repair** | 🟡 | since v0.15.6: viewer-only "planar completion (inferred)" over fitted planes; never saved or exported (owner decision). No real hole detection yet |
+| **🔬 Gaussian Splatting** | 🔬 | untrained seed PLY exportable since v0.15.6; posed colour frames exist in recordings. Training and rendering on a phone are not built (see SPLATTING-SPEC.md) |
 | **🔬 NeRF / neural surface** | 🔬 | alternative photoreal reconstruction; heavier, on-device is frontier |
 
 ## C. Understand (make it smart, not just a shape)
