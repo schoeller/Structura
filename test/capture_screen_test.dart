@@ -74,7 +74,14 @@ void main() {
 
   /// Open the capture screen over a base route (so Close can pop back to
   /// something) with a preset; the permission request is then in flight.
-  Future<void> openCapture(WidgetTester tester) async {
+  /// [preset] and [documentsDirectoryProvider] exist for the recording
+  /// tests: the recording root must be a real temporary directory for the
+  /// recording folder's lifetime to be provable against real disk.
+  Future<void> openCapture(
+    WidgetTester tester, {
+    CapturePreset? preset,
+    DocumentsDirectoryProvider? documentsDirectoryProvider,
+  }) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -86,8 +93,10 @@ void main() {
                   // slide would hold this screen one surface-width off-screen
                   // during zero-duration test pumps, and taps would miss it.
                   PageRouteBuilder<dynamic>(
-                    pageBuilder: (_, __, ___) => const CaptureScreen(
-                      preset: CapturePreset(mode: CaptureMode.room),
+                    pageBuilder: (_, __, ___) => CaptureScreen(
+                      preset:
+                          preset ?? const CapturePreset(mode: CaptureMode.room),
+                      documentsDirectoryProvider: documentsDirectoryProvider,
                     ),
                     transitionDuration: Duration.zero,
                     reverseTransitionDuration: Duration.zero,
@@ -108,8 +117,16 @@ void main() {
   /// permission mock → preset skips the chooser → simulate start. Never
   /// pumpAndSettle here: the one-second elapsed ticker and the synthetic event
   /// stream schedule frames forever.
-  Future<void> pumpRecording(WidgetTester tester) async {
-    await openCapture(tester);
+  Future<void> pumpRecording(
+    WidgetTester tester, {
+    CapturePreset? preset,
+    DocumentsDirectoryProvider? documentsDirectoryProvider,
+  }) async {
+    await openCapture(
+      tester,
+      preset: preset,
+      documentsDirectoryProvider: documentsDirectoryProvider,
+    );
     await tester.pump(); // permission granted → geotag setting check in flight
     // That check reads settings.json from real disk before capture starts
     // (one directory create + one exists round trip). Real I/O replies are
@@ -643,9 +660,15 @@ void main() {
   /// delivers one integrated frame per subscription, so Finish is enabled
   /// right after start and again after a continue. Every call is counted in
   /// the returned map so tests can assert exactly which channel methods ran;
-  /// the arguments of every `resume` land in [resumeArgs] when given.
+  /// the arguments of every `resume` land in [resumeArgs] when given, and
+  /// the arguments of `start` in [startArgs] when given (the recording
+  /// tests read the session's `recordDir` from there). [finishRecordingPath]
+  /// is returned as the closing `finish`'s `recordingPath` — a checkpoint
+  /// never carries one, exactly like the native writer.
   Map<String, int> mockRealCheckpointChannel({
     List<Map<Object?, Object?>>? resumeArgs,
+    List<Map<Object?, Object?>>? startArgs,
+    String? finishRecordingPath,
   }) {
     CaptureChannel.instance.simulate = false;
     final calls = <String, int>{
@@ -660,6 +683,8 @@ void main() {
         .setMockMethodCallHandler(captureMethod, (call) async {
       calls[call.method] = (calls[call.method] ?? 0) + 1;
       switch (call.method) {
+        case 'start':
+          startArgs?.add(call.arguments! as Map<Object?, Object?>);
         case 'checkpoint':
         case 'finish':
           final raw = SyntheticScan.room();
@@ -667,6 +692,9 @@ void main() {
             'id': calls['checkpoint'] == 1 ? 'cp-first' : 'cp-second',
             'quality': raw.quality.name,
             'mesh': MeshCodec.encodeMesh(raw.mesh),
+            // Only the CLOSING finish produces the closed recording's path.
+            if (call.method == 'finish' && finishRecordingPath != null)
+              'recordingPath': finishRecordingPath,
           };
         case 'resume':
           resumeArgs?.add(call.arguments! as Map<Object?, Object?>);
@@ -770,6 +798,162 @@ void main() {
     expect(calls['start'], 1);
     expect(calls['finish'], 1); // the finalization, exactly once
     expect(calls['cancel'], 0); // nothing was discarded
+  });
+
+  testWidgets(
+      'REGRESSION: checkpoint → Done links the closed recording to the '
+      'already-saved scan, so deleting the scan deletes the recording',
+      (tester) async {
+    // Sync creation: real async I/O in a widget-test body only progresses
+    // inside tester.runAsync (see pumpRecording), and an un-awaited real
+    // future here would hang the test forever.
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    // The closed recording the finish will report. It exists only because
+    // the native writer renamed its `.partial` into it — here the test
+    // stands in for the native side by creating the file up front.
+    final recordingPath = p.join(docs.path, 'recordings', '42', 'frames.str1');
+    File(recordingPath)
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1, 2, 3]);
+    final calls = mockRealCheckpointChannel(finishRecordingPath: recordingPath);
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(mode: CaptureMode.room, record: true),
+      documentsDirectoryProvider: () async => docs,
+    );
+
+    // Checkpoint #1 → saved with NO recording path (a checkpoint result
+    // never carries one — the recording is still an open `.partial`).
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    await tester.runAsync(() async {
+      final saved = await ScanStore.load('cp-first');
+      expect(saved.recordingPath, isNull);
+      expect(
+        File(p.join(tmp.path, 'cp-first', 'recording.json')).existsSync(),
+        isFalse,
+      );
+    });
+
+    // Done → the closing finish, then the recording is attached to the
+    // already-saved scan — the exact linkage save() writes.
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewScreen),
+        matching: find.text('Done'),
+      ),
+    );
+    for (var i = 0; i < 80 && find.text('open').evaluate().isEmpty; i++) {
+      // The attach does real disk I/O between the finish and the pop, so
+      // alternate real windows with pumped (fake) frame time for the pops.
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['finish'], 1);
+    expect(calls['cancel'], 0); // Done never cancels
+
+    await tester.runAsync(() async {
+      final loaded = await ScanStore.load('cp-first');
+      expect(loaded.recordingPath, recordingPath);
+      expect(
+        File(p.join(tmp.path, 'cp-first', 'recording.json')).existsSync(),
+        isTrue,
+      );
+
+      // The retention policy now reaches the recording: deleting the scan
+      // deletes the closed recording with it (the P2 leak: full-colour
+      // frames stayed on the phone forever).
+      await ScanStore.delete('cp-first');
+      expect(
+        Directory(p.join(docs.path, 'recordings', '42')).existsSync(),
+        isFalse,
+      );
+      expect(Directory(p.join(tmp.path, 'cp-first')).existsSync(), isFalse);
+    });
+  });
+
+  testWidgets(
+      'REGRESSION: checkpoint → Discard (review) removes the session '
+      'recording folder no saved scan links anymore', (tester) async {
+    // Sync creation: real async I/O in a widget-test body only progresses
+    // inside tester.runAsync (see pumpRecording), and an un-awaited real
+    // future here would hang the test forever.
+    final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+    addTearDown(() => docs.deleteSync(recursive: true));
+    final startArgs = <Map<Object?, Object?>>[];
+    final calls = mockRealCheckpointChannel(startArgs: startArgs);
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(mode: CaptureMode.room, record: true),
+      documentsDirectoryProvider: () async => docs,
+    );
+    // The session's recording directory comes straight from the start
+    // arguments; mid-session the native writer holds an open `.partial`
+    // there (a checkpoint deliberately never closes it). The mock native
+    // never creates the directory — the test stands in for it.
+    final recordDir = startArgs.single['recordDir']! as String;
+    Directory(recordDir).createSync(recursive: true);
+    File(p.join(recordDir, 'frames.str1.partial')).writeAsBytesSync([1, 2, 3]);
+
+    // Checkpoint #1 → saved and reviewed.
+    await tester.tap(find.text('Finish'));
+    await tester.pump(); // finishing phase
+    await tester.pump(const Duration(milliseconds: 200)); // flush teardown
+    await pumpUntil(
+      tester,
+      () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+    );
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), hasLength(1));
+    });
+
+    // Discard in the review: confirm, the review deletes the saved scan.
+    // The review's discard control is an icon button (label only in the
+    // tooltip/semantics).
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pump(); // confirmation dialog appears
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Discard'),
+      ),
+    );
+    for (var i = 0;
+        i < 80 &&
+            (find.byType(ReviewScreen).evaluate().isNotEmpty ||
+                find.byType(CaptureScreen).evaluate().isNotEmpty);
+        i++) {
+      // The delete + cancel + recording cleanup do real disk I/O between
+      // the pops; alternate real windows with pumped (fake) frame time.
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(ReviewScreen), findsNothing);
+    expect(find.byType(CaptureScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+    expect(calls['cancel'], 1); // the discard closed the native session
+
+    // The saved checkpoint scan is gone (the review deleted it), and the
+    // session's recording folder is gone with it (the P1 leak: the
+    // `.partial` sat under recordings/<ts>/ forever as an incomplete
+    // entry).
+    await tester.runAsync(() async {
+      expect(await ScanStore.list(), isEmpty);
+      expect(Directory(recordDir).existsSync(), isFalse);
+    });
   });
 
   testWidgets(

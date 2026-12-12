@@ -84,6 +84,74 @@ void main() {
     expect(Directory('${root.path}/rec-test').existsSync(), false);
   });
 
+  test('attachRecording links a saved scan; deleting it removes the recording',
+      () async {
+    await makeRecording();
+    // The checkpoint flow's shape: the scan was saved WITHOUT a recording
+    // path (the checkpoint result never carries one) and the closed
+    // recording's path only arrives with the finalizing finish.
+    final scan = scanWithRecording()..recordingPath = null;
+    await ScanStore.save(scan);
+    final scanDir = Directory('${root.path}/rec-test');
+    expect(await ScanStore.linkedRecordingPath(scanDir), isNull);
+
+    await ScanStore.attachRecording(
+      'rec-test',
+      '${root.path}/recordings/42/frames.str1',
+    );
+
+    // The exact linkage a save with a recording writes: recording.json,
+    // recordingPath in scan.json, load() restores it.
+    expect(
+      await ScanStore.linkedRecordingPath(scanDir),
+      '${root.path}/recordings/42/frames.str1',
+    );
+    final loaded = await ScanStore.load('rec-test');
+    expect(loaded.recordingPath, '${root.path}/recordings/42/frames.str1');
+    expect(
+      File('${root.path}/rec-test/scan.json').readAsStringSync(),
+      contains('"recordingPath"'),
+    );
+
+    // The visible retention policy applies to an attached recording too.
+    await ScanStore.delete('rec-test');
+    expect(
+      Directory('${root.path}/recordings/42').existsSync(),
+      false,
+      reason: 'deleting the scan must delete its linked recording',
+    );
+    expect(scanDir.existsSync(), false);
+  });
+
+  test('attachRecording is a calm no-op for an unknown scan id', () async {
+    await makeRecording();
+    await ScanStore.attachRecording(
+      'no-such-scan',
+      '${root.path}/recordings/42/frames.str1',
+    );
+    expect(Directory('${root.path}/no-such-scan').existsSync(), false);
+  });
+
+  test('attachRecording with a missing recording file changes nothing',
+      () async {
+    final scan = scanWithRecording()..recordingPath = null;
+    await ScanStore.save(scan);
+    final scanJsonBefore =
+        File('${root.path}/rec-test/scan.json').readAsStringSync();
+
+    await ScanStore.attachRecording(
+      'rec-test',
+      '${root.path}/recordings/does-not-exist/frames.str1',
+    );
+
+    expect(
+      File('${root.path}/rec-test/scan.json').readAsStringSync(),
+      scanJsonBefore,
+      reason: 'a missing recording must not damage the saved metadata',
+    );
+    expect(File('${root.path}/rec-test/recording.json').existsSync(), false);
+  });
+
   test('deleteOrphanRecording removes a session recording no scan links',
       () async {
     final recDir = Directory('${root.path}/recordings/42')

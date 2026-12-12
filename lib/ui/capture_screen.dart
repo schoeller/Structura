@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -454,10 +455,18 @@ Future<void> _defaultLiveOverlaySender(LiveOverlayPayload payload) =>
 /// stabilising phase: [kStabilisationDuration] of continuously tracked
 /// recording guides ("Move the phone slowly sideways…") before the elapsed
 /// clock starts; frames integrate throughout.
+
+/// Where the capture screen looks up the documents directory (the opt-in
+/// frame recording's `<docs>/recordings/` root lives under it). Production
+/// uses the real path-provider API; widget tests inject a temporary
+/// directory (the same seam style as RecordingsPanel.directoryProvider).
+typedef DocumentsDirectoryProvider = Future<Directory> Function();
+
 class CaptureScreen extends StatefulWidget {
   const CaptureScreen({
     super.key,
     this.preset,
+    this.documentsDirectoryProvider,
     this.liveFitRunner = runLiveFit,
     this.liveOverlaySender = _defaultLiveOverlaySender,
   });
@@ -466,6 +475,12 @@ class CaptureScreen extends StatefulWidget {
   /// starts with it right after the camera permission. Null: the inline
   /// chooser runs first.
   final CapturePreset? preset;
+
+  /// Device-free test seam for the opt-in frame recording: where the
+  /// session's `recordings/<ts>/` directory is rooted. Default: the real
+  /// documents directory; widget tests inject a temporary directory so the
+  /// discard/Done recording cleanup can be proven against real disk.
+  final DocumentsDirectoryProvider? documentsDirectoryProvider;
 
   /// The live-fit worker (Phase 2). Default: a background isolate via
   /// `compute`; widget tests inject a synchronous runner.
@@ -985,7 +1000,8 @@ class _CaptureScreenState extends State<CaptureScreen>
     String? recordDir;
     if (_record) {
       try {
-        final docs = await getApplicationDocumentsDirectory();
+        final docs = await (widget.documentsDirectoryProvider ??
+            getApplicationDocumentsDirectory)();
         recordDir = p.join(
           docs.path,
           'recordings',
@@ -1886,6 +1902,10 @@ class _CaptureScreenState extends State<CaptureScreen>
         final result = review == ReviewResult.done
             ? CaptureScreenResult.done
             : CaptureScreenResult.scanAgain;
+        // The saved checkpoint scan is cleared below, but its recording is
+        // only linked AFTER the finalizing finish returns (see there) — its
+        // id is what the closed recording's path is attached to.
+        final checkpointScanId = _checkpointScan?.id;
         setState(() {
           _checkpointScan = null;
           // The finishing indicator must not show the last checkpoint's
@@ -1903,7 +1923,7 @@ class _CaptureScreenState extends State<CaptureScreen>
           // open native session.
         });
         try {
-          await _channel.finish();
+          final finish = await _channel.finish();
           // Finalization succeeded — the session is closed for good (by
           // this finish, so dispose does not cancel it again).
           if (mounted) {
@@ -1911,6 +1931,25 @@ class _CaptureScreenState extends State<CaptureScreen>
               _checkpointLive = false;
               _nativeSessionClosed = true;
             });
+          }
+          // This finish is what turns the session's open `.partial` into a
+          // replayable `frames.str1` and returns its path — a checkpoint
+          // result never carries one. The checkpoint scan was saved BEFORE
+          // this finish (the happens-before order must stay), so link the
+          // closed recording to it now: the exact linkage `ScanStore.save`
+          // writes for a scan that already knew its recording, so deleting
+          // the scan later deletes the recording with it. A failed finish
+          // (the catch below) or one without a recording path (recording
+          // off, simulate) changes nothing. Best effort: an unlinked
+          // recording is the pre-fix behaviour, never a lost scan or a
+          // broken exit.
+          final recordingPath = finish.scan.recordingPath;
+          if (checkpointScanId != null && recordingPath != null) {
+            try {
+              await ScanStore.attachRecording(checkpointScanId, recordingPath);
+            } catch (_) {
+              // The saved scan stands; the linkage is evidence only.
+            }
           }
         } catch (e) {
           // The user chose Done: the scan is saved, so a failed
@@ -1937,6 +1976,21 @@ class _CaptureScreenState extends State<CaptureScreen>
           // The scan is already deleted; a failed cancel must not trap the
           // user on a session that is going away regardless.
         }
+        // The review deleted the saved checkpoint scan, and a checkpoint
+        // result never carried a recordingPath — without this cleanup the
+        // session's recording folder would sit under recordings/<ts>/
+        // forever as an incomplete entry. Only now, AFTER the cancel closed
+        // the native writer (it must never write again after a deletion),
+        // remove the folder — unless a saved scan still links it
+        // (deleteOrphanRecording refuses then, and it is a no-op without
+        // the folder). The exit goes through regardless.
+        final recordingDir = _recordDir;
+        _recordDir = null;
+        await ScanStore.deleteOrphanRecording(
+          recordingDir == null
+              ? null
+              : p.join(recordingDir, 'frames.str1'), // native Recording.kt name
+        );
         if (mounted) Navigator.of(context).pop(CaptureScreenResult.discarded);
     }
   }
@@ -2110,6 +2164,21 @@ class _CaptureScreenState extends State<CaptureScreen>
       }
     }
     await ScanStore.deleteOrphanRecording(orphanRecording);
+    // A CHECKPOINT's unsaved scan carries no recordingPath (the checkpoint
+    // result never has one), yet the session did record into `_recordDir`:
+    // remove that folder too — only now, AFTER the cancel above closed the
+    // native writer. On the plain path `orphanRecording` points into the
+    // same folder, so this is a calm no-op (the directory is already gone).
+    // A checkpoint scan that WAS saved from an earlier Continue keeps its
+    // recording: deleteOrphanRecording refuses folders a saved scan still
+    // links. A missing folder (recording off, simulate) is a no-op too.
+    final recordingDir = _recordDir;
+    _recordDir = null;
+    await ScanStore.deleteOrphanRecording(
+      recordingDir == null
+          ? null
+          : p.join(recordingDir, 'frames.str1'), // native Recording.kt name
+    );
     if (mounted) {
       Navigator.of(context).pop(CaptureScreenResult.discarded);
     }

@@ -248,6 +248,18 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
   (3) decide on a depth-sensor device for reliable blank-surface scans;
   (4) loop closure and multi-session registration is queued as item 4 of the
   list below and waits for (1) and (2) and for the decisions named there.
+- **Frame recording after a checkpoint (found by reading the code on 2026-12-11,
+  not reported from a phone; fixed in the pull request "link checkpoint scans",
+  compiled and tested on the desktop, NOT run on a phone):** with "Record
+  frames" on, a scan that took a checkpoint never linked its recording (a
+  checkpoint result carries no recording path). Consequences were: Discard
+  after a checkpoint left the recording behind as an "incomplete" entry with
+  its camera frames; Done after a checkpoint left the closed recording
+  unlinked, so deleting the scan did not delete it. Now the recording folder
+  is removed when a checkpoint scan is discarded, and the recording is linked
+  to the saved scan after Done. Still open: when the app goes to the background
+  while scanning continues after a checkpoint, the unfinished recording stays
+  behind. Scans without a checkpoint are unchanged.
 - **Not built:** user-initiated "Check for updates" (would add network use, which
   the privacy policy excludes); columns/pipes (cylinders) and pits for either platform.
 
