@@ -286,7 +286,7 @@ final class ArView: NSObject, FlutterPlatformView {
 /// the session's own delegate — the plugin keeps receiving frames there, and
 /// tracking is unaffected by what is (not) rendered.
 @available(iOS 13.4, *)
-extension ArView: SCNSceneRendererDelegate {
+extension ArView: ARSCNViewDelegate {
   func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
     ensureCameraCover()
   }
