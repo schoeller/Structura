@@ -832,8 +832,9 @@ class _ViewerScreenState extends State<ViewerScreen> {
       // Theme surface, so the sheet stays readable in both themes.
       backgroundColor: theme.bottomSheetTheme.modalBackgroundColor ??
           theme.colorScheme.surface,
-      // Nine rows now (7 formats + Photos, on a meshed scan) — let the sheet
-      // grow past the default 9/16 cap and scroll instead of overflowing.
+      // Ten rows now (8 formats + the splat seed + Photos, on a scan with
+      // points) — let the sheet grow past the default 9/16 cap and scroll
+      // instead of overflowing.
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -872,6 +873,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
                 const SizedBox(height: Insets.s),
                 for (final f in ExportService.offered)
                   _exportOption(f, sheetTheme, ctx),
+                _seedExportOption(sheetTheme, ctx),
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.photo_library_outlined),
@@ -918,6 +920,52 @@ class _ViewerScreenState extends State<ViewerScreen> {
               _doExport(f);
             },
     );
+  }
+
+  /// The Gaussian splat seed row. Unlike the format rows, its sub-text is
+  /// ALWAYS the honest explanation of what the file is (the captured point
+  /// set in the splat format — not a trained splat, it needs training on a
+  /// computer); when the scan has no points the row greys out and the
+  /// sub-text becomes the reason, exactly like the other rows.
+  Widget _seedExportOption(ThemeData theme, BuildContext sheetCtx) {
+    final reason = ExportService.seedDisabledReason(_scan);
+    final disabled = reason != null;
+    final greyed = theme.colorScheme.onSurface.withValues(alpha: 0.38);
+    return ListTile(
+      enabled: !disabled,
+      leading: Icon(
+        Icons.grain,
+        color: disabled ? greyed : null,
+      ),
+      title: Text(
+        ExportService.seedLabel,
+        style: TextStyle(color: disabled ? greyed : null),
+      ),
+      subtitle: Text(
+        reason ?? ExportService.seedSubtitle,
+        style: const TextStyle(fontSize: 11),
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: disabled
+          ? null
+          : () {
+              Navigator.pop(sheetCtx);
+              _shareSeed();
+            },
+    );
+  }
+
+  /// Share the untrained Gaussian splat seed via the system share sheet —
+  /// the same local-file path as the other formats (no network, no Photos).
+  Future<void> _shareSeed() async {
+    setState(() => _busy = true);
+    try {
+      await _export.shareSeedPly(_scan);
+    } catch (e) {
+      _toast('Export failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _doExport(ExportFormat f) async {
