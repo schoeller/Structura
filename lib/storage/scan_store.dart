@@ -842,6 +842,33 @@ class ScanStore {
     await f.writeAsString(json.encode(j), flush: true);
   }
 
+  /// Whether the live camera image is drawn in the capture view. Default
+  /// FALSE — capture works from depth + tracking alone, so a missing or
+  /// corrupt settings file must never turn the image on by itself; the
+  /// capture view then shows one neutral dark grey instead.
+  static Future<bool> cameraImageEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return false;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['cameraImage'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setCameraImageEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['cameraImage'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
   // ── helpers ──────────────────────────────────────────────────────────────
 
   /// The temp-file suffix [writeAtomically] writes beside its target.

@@ -513,3 +513,21 @@ scan's mesh, never persisted, and absent from every export and from
 `primitives.json` (verified byte-identical with the switch on and off). There
 is no viewer-switch preference to persist it to, so the state lives in the
 viewer's memory for the session and resets when the viewer reopens.
+
+### R16 — The capture screen hides the camera image by default (owner decision)
+**Decided by the owner.** The Android capture view no longer draws the live
+camera image by default; it clears to ONE neutral dark grey (RGB `0x1C1C1E`,
+the same single value on both platforms — `ArDepthRenderer.HIDDEN_CAMERA_COLOR_RGB`).
+The Details panel gains a remembered "Show camera image" switch (default OFF,
+persisted in `settings.json` as `cameraImage`): the channel method
+`setShowCamera {'enabled': bool}` re-arms at HIDDEN on every start and is
+re-applied right after it, like `setLiveSurfacePreview`/`setPointOcclusion`;
+failures are swallowed (an iOS build without the method is unaffected).
+Tracking, depth collection, pose updates and the watched world points are
+untouched — only the image pass is skipped — and the measured surface points
+still draw with their real colours on top of the neutral grey (the preview and
+its occlusion UV update keep running). While the camera is hidden and nothing
+has been measured yet, one calm hint ("Point the phone at a surface and move
+slowly") sits over the grey. Switching the camera on returns the old look
+exactly. The Details panel now scrolls instead of overflowing when its rows
+exceed the viewport (three switches, large text scale).

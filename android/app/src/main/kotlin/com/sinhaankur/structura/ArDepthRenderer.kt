@@ -257,7 +257,7 @@ class ArDepthRenderer(
     // Depth test stays OFF for the camera background (a fullscreen quad has
     // nothing to depth-test against); the point inset enables it per-frame.
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-    GLES20.glClearColor(0.04f, 0.05f, 0.07f, 1f)
+    GLES20.glClearColor(IDLE_CLEAR_R, IDLE_CLEAR_G, IDLE_CLEAR_B, 1f)
 
     bgProgram = buildProgram(BG_VERTEX, BG_FRAGMENT)
     bgPosition = GLES20.glGetAttribLocation(bgProgram, "aPosition")
@@ -916,6 +916,25 @@ class ArDepthRenderer(
       // its depth texel (see [OcclusionUvMap]). Null = not affine here: the
       // occlusion pass then fails open on every point.
       wpOccUv = OcclusionUvMap.fromQuad(bgUvArray)
+    }
+    // CAMERA IMAGE HIDDEN (`setShowCamera`, default HIDDEN): skip the textured
+    // quad entirely and clear to ONE neutral colour ([HIDDEN_CAMERA_COLOR_RGB])
+    // instead. Only the image pixels change — `session.update()`, depth
+    // collection and the world-point preview above this call are untouched,
+    // and the measured surface points draw OVER the neutral colour with their
+    // real colours as always. The geometry-change block above still runs: the
+    // occlusion pass reads [wpOccUv], and a mid-session switch-on must find
+    // the background UVs current. The plain clear colour is restored so the
+    // paused and no-session paths keep their original look.
+    if (!plugin.showCamera) {
+      GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+      GLES20.glClearColor(
+          ((HIDDEN_CAMERA_COLOR_RGB shr 16) and 0xFF) / 255f,
+          ((HIDDEN_CAMERA_COLOR_RGB shr 8) and 0xFF) / 255f,
+          (HIDDEN_CAMERA_COLOR_RGB and 0xFF) / 255f, 1f)
+      GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+      GLES20.glClearColor(IDLE_CLEAR_R, IDLE_CLEAR_G, IDLE_CLEAR_B, 1f)
+      return
     }
     // Background must never depth-test — the inset leaves depth values behind.
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
@@ -1810,6 +1829,25 @@ class ArDepthRenderer(
   companion object {
     private const val TAG = "ArDepthRenderer"
     private val NDC_QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+
+    /**
+     * The ONE neutral colour drawn instead of the camera image while the
+     * `setShowCamera` switch is off (the default): dark grey RGB 0x1C1C1E —
+     * the SAME single value the iOS side clears to, so both platforms show
+     * the identical calm surface. Internal (not private) so the JVM test can
+     * pin the cross-platform constant.
+     */
+    internal const val HIDDEN_CAMERA_COLOR_RGB = 0x1C1C1E
+
+    /**
+     * The plain clear colour (dark near-black) of [onSurfaceCreated] — also
+     * used by the paused frame and the no-session frame: [drawCameraBackground]'s
+     * hidden-camera neutral clear RESTORES it right after clearing, so those
+     * paths keep their original look whatever the switch says.
+     */
+    private const val IDLE_CLEAR_R = 0.04f
+    private const val IDLE_CLEAR_G = 0.05f
+    private const val IDLE_CLEAR_B = 0.07f
 
     /**
      * Overlay projection clip planes (metres) for

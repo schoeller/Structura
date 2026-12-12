@@ -429,6 +429,27 @@ class CaptureChannel {
     }
   }
 
+  /// Toggle the live camera image in the capture view (native
+  /// `drawCameraBackground`, Android; hidden by default). Sent after every
+  /// successful [start] (the native side re-arms its default HIDDEN at
+  /// start) and whenever the user flips the Details-panel switch
+  /// mid-session.
+  ///
+  /// Never throws into the UI: [MissingPluginException] (iOS, or an older
+  /// Android build without the method) and [PlatformException] are both
+  /// swallowed — a cosmetic image toggle must never disturb a live capture
+  /// — and it is a no-op in simulate mode (there is no native view).
+  Future<void> setShowCamera(bool enabled) async {
+    if (simulate) return;
+    try {
+      await _method.invokeMethod('setShowCamera', {'enabled': enabled});
+    } on MissingPluginException {
+      // iOS / old builds: no camera-image method — silence is the contract.
+    } on PlatformException {
+      // The image is cosmetic: a failure never disturbs the capture.
+    }
+  }
+
   /// Toggle the occlusion of the camera-view surface preview: scanned points
   /// are faded out wherever the phone's live depth shows a nearer real
   /// surface (native `drawWorldPoints`, Android only, default OFF). Sent
