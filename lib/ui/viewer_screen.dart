@@ -418,20 +418,29 @@ class _ViewerScreenState extends State<ViewerScreen> {
           // mesh, never exported.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text(planarCompletionLabel),
-              subtitle: _vectorObjects.isEmpty
-                  ? const Text(planarCompletionNoPlanesReason)
-                  : null,
-              value: _planarCompletion,
-              onChanged: _vectorObjects.isEmpty
-                  ? null
-                  : (on) => setState(() => _planarCompletion = on),
+            // One compact line, not a two-line tile: the viewer's body is a
+            // fixed column, and a taller control here pushes the sections
+            // below it off the bottom of a short screen.
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _vectorObjects.isEmpty
+                        ? '$planarCompletionLabel — $planarCompletionNoPlanesReason'
+                        : planarCompletionLabel,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
+                Switch(
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  value: _planarCompletion,
+                  onChanged: _vectorObjects.isEmpty
+                      ? null
+                      : (on) => setState(() => _planarCompletion = on),
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: Insets.m),
           // Structural recognition layer: ARCore-tracked planes, persisted per
           // scan — walls/floors/ceilings with metric extents.
           if (_scan.planes.isNotEmpty) ...[

@@ -245,7 +245,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final tile = tester.widget<SwitchListTile>(find.byType(SwitchListTile));
+      final tile = tester.widget<Switch>(find.byType(Switch));
       expect(tile.value, isFalse, reason: 'default OFF');
       expect(find.text(planarCompletionLabel), findsOneWidget);
       expect(find.text(planarCompletionCaption), findsNothing);
@@ -262,10 +262,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text(planarCompletionLabel));
+      await tester.tap(find.byType(Switch));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        tester.widget<Switch>(find.byType(Switch)).value,
         isTrue,
       );
       expect(find.text(planarCompletionCaption), findsOneWidget);
@@ -282,9 +282,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final tile = tester.widget<SwitchListTile>(find.byType(SwitchListTile));
+      final tile = tester.widget<Switch>(find.byType(Switch));
       expect(tile.onChanged, isNull, reason: 'no planes → nothing to complete');
-      expect(find.text(planarCompletionNoPlanesReason), findsOneWidget);
+      expect(find.textContaining(planarCompletionNoPlanesReason), findsOneWidget);
     });
 
     testWidgets('MeshView paints the completion without errors in every mode',
@@ -398,10 +398,10 @@ void main() {
       final objOff = await exportViaSheet(tester, 'OBJ (Blender / CAD)');
       final plyOff = await exportViaSheet(tester, 'PLY (point cloud / MeshLab)');
 
-      await tester.tap(find.text(planarCompletionLabel));
+      await tester.tap(find.byType(Switch));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        tester.widget<Switch>(find.byType(Switch)).value,
         isTrue,
       );
 
