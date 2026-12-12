@@ -209,6 +209,15 @@ class MeshOptimizer {
   /// count (0..1). Fast + robust for scan data: snap vertices to a grid sized to
   /// hit the target, average each cell, rebuild triangles, drop degenerates.
   ///
+  /// The grid cell is chosen from the mesh's SURFACE, not its bounding box:
+  /// scan meshes are thin room shells, so a cell sized as maxDim / cbrt(verts)
+  /// treats the room as a filled volume and lands on huge cells that erase the
+  /// surface (a 9 m corridor lost 98% of its points that way). Instead the
+  /// first cell ≈ sqrt(surfaceArea / targetVerts) — roughly one vertex per
+  /// surface cell — and a few deterministic refine passes (halve/double to
+  /// bracket, bisect, then a Newton-style polish) walk the cell size until
+  /// the triangle outcome is under the target but not far below it.
+  ///
   /// This is not quadric-error-metric (QEM) — it trades a little shape accuracy
   /// for speed and never fails on non-manifold scan meshes. A QEM pass can be
   /// layered on later for hero exports; see docs/ARCHITECTURE.md.
@@ -219,11 +228,118 @@ class MeshOptimizer {
     final maxDim = math.max(size.x, math.max(size.y, size.z));
     if (maxDim <= 0) return m;
 
-    // Choose a grid resolution so the reduced vertex count ~ target * current.
-    // Heuristic: cells ≈ target * vertexCount, so cellsPerAxis ≈ cbrt(that).
+    final targetTris = math.max(1, (m.triangleCount * targetRatio).round());
+
+    // First guess from the surface: ~one kept vertex per surface cell.
     final targetVerts = math.max(8, (m.vertexCount * targetRatio).round());
-    final cellsPerAxis = math.max(2, _cbrt(targetVerts.toDouble()).ceil());
-    final cell = maxDim / cellsPerAxis;
+    final area = _surfaceArea(m);
+    // Degenerate-area fallback (all triangles zero-area): the old volume rule.
+    var cell = area > 0
+        ? math.sqrt(area / targetVerts)
+        : maxDim / math.max(2, _cbrt(targetVerts.toDouble()).ceil());
+    // Keep grid indices inside the 10-bit-per-axis cell key below.
+    final minCell = maxDim / 1000;
+    final maxCell = maxDim / 2;
+    cell = cell.clamp(minCell, maxCell);
+
+    MeshData run(double c) => _cluster(m, min, c);
+
+    MeshData? best; // most detailed under-budget result seen so far
+    double? under; // largest tested cell whose result met the target
+    double? over; // smallest tested cell whose result missed the target
+
+    // Bookkeeping for one clustering outcome: classify it against the target
+    // and keep the most detailed under-budget result as [best] — the one
+    // closest to the budget from below.
+    void record(double c, MeshData r) {
+      if (r.triangleCount > targetTris) {
+        over = c;
+      } else {
+        under = c;
+        final b = best;
+        if (b == null || r.triangleCount > b.triangleCount) best = r;
+      }
+    }
+
+    // "Not far below the target": within 1%. Each clustering sweep costs a
+    // full pass over the mesh, so every phase exits as soon as it lands there.
+    bool inBand(MeshData r) =>
+        r.triangleCount <= targetTris && r.triangleCount >= targetTris * 0.99;
+
+    var result = run(cell);
+    record(cell, result);
+    double? prevCell; // guards against ping-ponging between two tested sizes
+
+    // ── phase 1: bracket the target by halving/doubling the cell ─────────
+    for (var pass = 0; pass < 12; pass++) {
+      if (inBand(result)) return result;
+      final double next;
+      if (result.triangleCount > targetTris) {
+        next = math.min(cell * 2, maxCell); // too fine → coarsen
+        if (next == cell) break; // clamped at maxCell
+      } else {
+        next = math.max(cell / 2, minCell); // under target → recover detail
+        if (next == cell) break; // clamped at minCell
+      }
+      if (next == prevCell) break; // bracket is complete
+      prevCell = cell;
+      cell = next;
+      result = run(cell);
+      record(cell, result);
+    }
+
+    // ── phase 2: bisect the bracket ──────────────────────────────────────
+    for (var pass = 0; pass < 4; pass++) {
+      final lo = over, hi = under; // over < hi; copies promote past the check
+      if (lo == null || hi == null) break;
+      final mid = math.sqrt(lo * hi);
+      if (mid <= lo || mid >= hi) break;
+      result = run(mid);
+      record(mid, result);
+      if (inBand(result)) return result;
+    }
+
+    // ── phase 3: Newton polish. Near the target T ≈ C / cell², so scaling
+    // the cell by sqrt(T / target) jumps straight onto the target and closes
+    // the last percent that coarse bisection leaves on the table. On a jagged
+    // T(cell) it settles into a small orbit around the boundary — every orbit
+    // sample is recorded, so [best] climbs toward the target.
+    if (under != null) {
+      for (var pass = 0; pass < 6; pass++) {
+        final b = best;
+        if (b != null && inBand(b)) return b;
+        if (result.triangleCount <= 0) break;
+        final next = (cell * math.sqrt(result.triangleCount / targetTris))
+            .clamp(minCell, maxCell)
+            .toDouble();
+        if (next == cell) break;
+        cell = next;
+        result = run(cell);
+        record(cell, result);
+      }
+    }
+
+    // ── phase 4: the orbit above leaves a tight bracket — bisect it to
+    // sample whatever legal cell sizes remain between over and under.
+    for (var pass = 0; pass < 3; pass++) {
+      final b = best;
+      if (b != null && inBand(b)) return b;
+      final lo = over, hi = under;
+      if (lo == null || hi == null) break;
+      final mid = math.sqrt(lo * hi);
+      if (mid <= lo || mid >= hi) break;
+      result = run(mid);
+      record(mid, result);
+    }
+    // Nothing ever landed under the target (pathologically small ratio): the
+    // best effort is whatever the search ended on.
+    return best ?? result;
+  }
+
+  /// One clustering sweep at a fixed [cell] size — the original decimation
+  /// math, unchanged: snap vertices to a grid, average each cell, rebuild
+  /// triangles, drop the ones that collapsed within a cell.
+  static MeshData _cluster(MeshData m, Vector3 min, double cell) {
     final inv = 1.0 / cell;
 
     final accum = <int, _Cell>{};
@@ -286,6 +402,25 @@ class MeshOptimizer {
       indices: Uint32List.fromList(newIdx),
       colors: m.hasColors ? Uint8List.fromList(newCol) : null,
     );
+  }
+
+  /// Total surface area (sum of triangle areas). One linear pass; used to size
+  /// the decimation grid against the SURFACE instead of the bounding volume.
+  static double _surfaceArea(MeshData m) {
+    var area = 0.0;
+    for (var t = 0; t + 2 < m.indices.length; t += 3) {
+      final ia = m.indices[t], ib = m.indices[t + 1], ic = m.indices[t + 2];
+      final ax = m.positions[ia * 3], ay = m.positions[ia * 3 + 1], az = m.positions[ia * 3 + 2];
+      final bx = m.positions[ib * 3], by = m.positions[ib * 3 + 1], bz = m.positions[ib * 3 + 2];
+      final cx = m.positions[ic * 3], cy = m.positions[ic * 3 + 1], cz = m.positions[ic * 3 + 2];
+      final ux = bx - ax, uy = by - ay, uz = bz - az;
+      final vx = cx - ax, vy = cy - ay, vz = cz - az;
+      final nx = uy * vz - uz * vy;
+      final ny = uz * vx - ux * vz;
+      final nz = ux * vy - uy * vx;
+      area += math.sqrt(nx * nx + ny * ny + nz * nz) / 2;
+    }
+    return area;
   }
 
   /// A one-call "clean up for export" pipeline with a triangle budget.
