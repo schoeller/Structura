@@ -241,3 +241,63 @@ String vectorClassLayerSuffix(VectorClass cls) => switch (cls) {
       VectorClass.ceiling => 'CEILING',
       VectorClass.unclassifiedPlane => 'UNCLASSIFIED',
     };
+
+// ── standing: firm vs doubtful support verdict (display-time only) ───────────
+
+/// How strongly the facts a fitted plane object already carries support it:
+/// [PlaneStanding.firm] — enough measured support to read the object as
+/// drawn — or [PlaneStanding.doubtful] — the object stays on the map, in the
+/// report and in every export, but the surfaces say plainly that its support
+/// is thin. Derived at display time from fields the object already has;
+/// never persisted, and never fed back into the fitter, the classes or the
+/// exports.
+enum PlaneStanding { firm, doubtful }
+
+/// An object stands firm only with enough inlier points (support). 1000:
+/// starting value from one real scan (iPhone 15 Pro, "Room_2", 67,884 mesh
+/// points, 21 objects) where it separates 7 substantial planes (≥1,594
+/// points) from 14 weak ones (≤962 points, of which the weakest carry
+/// 135–452); to be confirmed on more scans.
+const int kPlaneStandingMinInliers = 1000;
+
+/// …and enough fit confidence ([PrimitiveObject.confidence],
+/// √(inlierRatio × extentCovered)). 0.25: starting value from the same
+/// scan, same caveat — its substantial planes all reach ≥0.38 confidence
+/// while the weak tail sits at ≤0.18; to be confirmed on more scans.
+const double kPlaneStandingMinConfidence = 0.25;
+
+/// [o]'s standing, derived from the facts it carries. Null for provisional
+/// objects — a live refit is labelled provisional everywhere, it is not
+/// graded. Missing or unparsable numbers read as 0 (the tolerant parser's
+/// contract), and a non-finite confidence never compares true, so damaged
+/// objects degrade to doubtful: doubt is the honest default, never invented
+/// confidence.
+PlaneStanding? planeStanding(PrimitiveObject o) {
+  if (o.provisional) return null;
+  return o.inlierCount >= kPlaneStandingMinInliers &&
+          o.confidence >= kPlaneStandingMinConfidence
+      ? PlaneStanding.firm
+      : PlaneStanding.doubtful;
+}
+
+/// The ONE dominating reason an object stands doubtful, as a short phrase
+/// for a report row or list subtitle. The point count is the primary
+/// support measure: a plane fitted from a handful of points is thin however
+/// tidy the residual looks, so a sub-threshold count dominates ("only 162
+/// points"); only a plane with plenty of points but a poor fit explains its
+/// doubt through confidence ("confidence 0.09 low"). Only meaningful when
+/// the object stands doubtful.
+String planeStandingDoubtReason(PrimitiveObject o) =>
+    o.inlierCount < kPlaneStandingMinInliers
+        // A doubtful-by-points object is always below 1000, so no thousands
+        // separator is needed here.
+        ? 'only ${o.inlierCount} points'
+        : 'confidence ${o.confidence.toStringAsFixed(2)} low';
+
+/// "doubtful — only 162 points", the marker the report's object rows and the
+/// viewer's object list show. Null when there is nothing to flag: firm
+/// objects need no marker, and provisional objects carry no standing.
+String? planeStandingMarker(PrimitiveObject o) =>
+    planeStanding(o) == PlaneStanding.doubtful
+        ? 'doubtful — ${planeStandingDoubtReason(o)}'
+        : null;

@@ -206,8 +206,10 @@ void main() {
     expect(dxf, contains('STRUCTURAVECTOR_CEILING'));
     expect(
       vectorSummaryFor(objects),
-      '1 vector objects (planes): 0 ground, 0 walls, 1 ceilings, '
-      '0 sheet-pile candidates, 0 unclassified',
+      // The synthetic ceiling carries only 100 points — thin support, so
+      // the summary honestly splits it out as doubtful (see R13).
+      '1 vector objects (planes): 0 ground, 0 walls, 1 ceilings '
+      '(1 doubtful), 0 sheet-pile candidates, 0 unclassified',
     );
   });
 

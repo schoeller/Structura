@@ -459,3 +459,32 @@ How it decides:
 
 The two tolerances, the confidence floor and the age limit are starting
 values. None of them has been measured on a device.
+
+### R13 — Fitted planes carry a standing: firm or doubtful
+On a real iPhone 15 Pro scan ("Room_2", 67,884 mesh points) the fitter
+reported 21 objects — 15 walls, 1 ceiling, 3 ground, 2 unclassified — but
+only 7 planes were substantial. Eight "walls" carried 135–452 inlier points
+at confidence 0.02–0.18, the ceiling 162 points at 0.03, and one "ground" of
+196 points lay 0.97 m above the real floor at confidence 0.05. The bare
+per-class counts overstated what was measured.
+
+Fix: every fitted plane object derives a `standing` at display time from
+facts it already carries — `firm` with at least 1000 inlier points AND
+confidence at least 0.25, `doubtful` otherwise. The report summary counts
+the split per class ("15 walls (6 firm, 9 doubtful)"), and each doubtful
+object's report row and viewer-list entry says "doubtful —" plus the
+dominating reason ("only 162 points"). Nothing is hidden or deleted:
+doubtful objects stay on the map, in the report and in every export.
+Provisional (live) objects get no standing — they are labelled provisional,
+not graded.
+
+- The thresholds are STARTING VALUES from that one scan; to be confirmed on
+  more scans. On it, the rule doubts none of the 7 substantial planes
+  (≥1,594 points, confidence ≥0.38) and passes none of the weak tail
+  (≤962 points, confidence ≤0.18).
+- Missing or unparsable numbers read as 0 (the tolerant parser's contract),
+  so a damaged object degrades to doubtful — doubt is the honest default,
+  never invented confidence.
+- The standing is derived at display time: never persisted, and never fed
+  back into the fitter, the classes, `primitives.json` or the
+  DXF/IFC/LAS/PLY exports. The vectorize-OFF capture path is unchanged.

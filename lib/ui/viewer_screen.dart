@@ -467,9 +467,18 @@ class _ViewerScreenState extends State<ViewerScreen> {
                           '${_vectorObjects[i].rmsMm.toStringAsFixed(1)} mm',
                         ),
                         subtitle: Text(
-                          '${_vectorObjects[i].provisional ? 'provisional' : 'final'}'
-                          ' · '
-                          '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                          // The standing marker rides on final objects only:
+                          // provisional live fits are labelled provisional,
+                          // not graded (planeStanding returns null for them).
+                          [
+                            _vectorObjects[i].provisional
+                                ? 'provisional'
+                                : 'final',
+                            planeStandingMarker(_vectorObjects[i]),
+                            '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                          ]
+                              .whereType<String>()
+                              .join(' · '),
                           style: TextStyle(
                             color:
                                 Theme.of(context).colorScheme.onSurfaceVariant,

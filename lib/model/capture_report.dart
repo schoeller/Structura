@@ -124,7 +124,9 @@ class CaptureReport {
 
   /// "N vector objects (planes): G ground, W walls, S sheet-pile candidates,
   /// U unclassified" — null when there are no vector objects. Road-tagged
-  /// planes add "R road" to the counts when present.
+  /// planes add "R road" to the counts when present. A class whose objects
+  /// do not all stand firm appends its split — "15 walls (6 firm, 9
+  /// doubtful)" — so the line never overstates what was measured.
   final String? vectorSummary;
 
   /// How far apart the walk's two ends were when the tracker closed the loop
@@ -308,6 +310,7 @@ class CaptureReport {
           rmsMmAsScanned: objects[i].rmsMm,
           rmsMmAfterStraightening:
               rmsAfter != null && i < rmsAfter.length ? rmsAfter[i] : null,
+          standingMarker: planeStandingMarker(objects[i]),
         ),
     ];
     final loop = scan.loop;
@@ -768,6 +771,7 @@ class VectorObjectRow {
     required this.extentCovered,
     required this.rmsMmAsScanned,
     this.rmsMmAfterStraightening,
+    this.standingMarker,
   });
 
   /// Semantic class of the object.
@@ -792,14 +796,24 @@ class VectorObjectRow {
   /// did to the fit — reported as a measurement, never as "accuracy".
   final double? rmsMmAfterStraightening;
 
+  /// "doubtful — <reason>" when the object's recorded support is thin, null
+  /// when there is nothing to flag (firm object, or a provisional one — the
+  /// live refits carry no standing). Derived at display time from the
+  /// object's own facts; never persisted.
+  final String? standingMarker;
+
   /// The row label ("Vector plane: Wall") — one row per object.
   String get label => 'Vector plane: ${vectorClassLabel(cls)}';
 
-  /// The row value: state, inliers, extent covered, then the honest fit
-  /// residual "as scanned" and — when present — after straightening.
+  /// The row value: state, then the standing marker when the object stands
+  /// doubtful, then inliers, extent covered and the honest fit residual
+  /// "as scanned" and — when present — after straightening.
   String get value {
     final state = provisional ? 'provisional' : 'final';
-    var text = '$state · ${CaptureReport.formatCount(inliers)} inliers · '
+    final marker = standingMarker;
+    var text = '$state · '
+        '${marker == null ? '' : '$marker · '}'
+        '${CaptureReport.formatCount(inliers)} inliers · '
         '${(extentCovered.clamp(0.0, 1.0) * 100).round()}% extent · '
         'fit residual ${rmsMmAsScanned.toStringAsFixed(1)} mm as scanned';
     final after = rmsMmAfterStraightening;
@@ -812,37 +826,88 @@ class VectorObjectRow {
 
 /// The summary line: "N vector objects (planes): G ground, W walls, C
 /// ceilings, S sheet-pile candidates, U unclassified" — road-tagged planes
-/// add "R road" between ground and walls when present. Null for an empty
-/// list.
+/// add "R road" between ground and walls when present. A class whose
+/// objects do not ALL stand firm appends its split — "15 walls (6 firm,
+/// 9 doubtful)" — because one bare number would overstate what was
+/// measured; provisional live objects count as "provisional", never graded.
+/// Null for an empty list.
 String? vectorSummaryFor(List<PrimitiveObject> objects) {
   if (objects.isEmpty) return null;
-  var ground = 0, road = 0, wall = 0, ceiling = 0, sheetPile = 0;
-  var unclassified = 0;
+  final tallies = <VectorClass, _StandingTally>{};
   for (final o in objects) {
-    switch (o.cls) {
-      case VectorClass.ground:
-        ground++;
-      case VectorClass.road:
-        road++;
-      case VectorClass.wall:
-        wall++;
-      case VectorClass.ceiling:
-        ceiling++;
-      case VectorClass.sheetPile:
-        sheetPile++;
-      case VectorClass.unclassifiedPlane:
-        unclassified++;
-    }
+    tallies.putIfAbsent(o.cls, _StandingTally.new).add(o);
   }
+  String classCount(int n, String label, _StandingTally? tally) =>
+      '$n $label${tally?.splitSuffix ?? ''}';
   final counts = [
-    '$ground ground',
-    if (road > 0) '$road road',
-    '$wall walls',
-    if (ceiling > 0) '$ceiling ceilings',
-    '$sheetPile sheet-pile candidates',
-    '$unclassified unclassified',
+    classCount(
+      tallies[VectorClass.ground]?.total ?? 0,
+      'ground',
+      tallies[VectorClass.ground],
+    ),
+    if (tallies[VectorClass.road] != null)
+      classCount(
+        tallies[VectorClass.road]!.total,
+        'road',
+        tallies[VectorClass.road],
+      ),
+    classCount(
+      tallies[VectorClass.wall]?.total ?? 0,
+      'walls',
+      tallies[VectorClass.wall],
+    ),
+    if (tallies[VectorClass.ceiling] != null)
+      classCount(
+        tallies[VectorClass.ceiling]!.total,
+        'ceilings',
+        tallies[VectorClass.ceiling],
+      ),
+    classCount(
+      tallies[VectorClass.sheetPile]?.total ?? 0,
+      'sheet-pile candidates',
+      tallies[VectorClass.sheetPile],
+    ),
+    classCount(
+      tallies[VectorClass.unclassifiedPlane]?.total ?? 0,
+      'unclassified',
+      tallies[VectorClass.unclassifiedPlane],
+    ),
   ];
   return '${objects.length} vector objects (planes): ${counts.join(', ')}';
+}
+
+/// Per-class firm/doubtful/provisional tally behind the summary line's
+/// split suffix.
+class _StandingTally {
+  int total = 0;
+  int firm = 0;
+  int doubtful = 0;
+  int provisional = 0;
+
+  void add(PrimitiveObject o) {
+    total++;
+    switch (planeStanding(o)) {
+      case PlaneStanding.firm:
+        firm++;
+      case PlaneStanding.doubtful:
+        doubtful++;
+      case null:
+        provisional++;
+    }
+  }
+
+  /// " (6 firm, 9 doubtful)" — shown whenever the class is not all-firm,
+  /// because a bare count would overstate the measurement. All-firm classes
+  /// keep the bare count (nothing to flag).
+  String get splitSuffix {
+    if (firm == total) return '';
+    final parts = [
+      if (firm > 0) '$firm firm',
+      if (doubtful > 0) '$doubtful doubtful',
+      if (provisional > 0) '$provisional provisional',
+    ];
+    return parts.isEmpty ? '' : ' (${parts.join(', ')})';
+  }
 }
 
 /// Was the scan straightened? The straighten record lives in the scan's
