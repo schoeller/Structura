@@ -12,6 +12,7 @@ import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
+import 'coverage_bars.dart';
 import 'coverage_compass.dart';
 import 'capture_setup_sheet.dart'
     show accessDeniedSnackBarDuration, openSettingsSnackBarAction;
@@ -2489,6 +2490,13 @@ class _CaptureScreenState extends State<CaptureScreen>
                             ? '$_aimFitPoints points, '
                                 '${_aimFitMs.toStringAsFixed(1)} ms'
                             : null,
+                        // Live coverage for the Details row: the relative
+                        // numbers straight from the capture events (the
+                        // empty pre-event state shows the placeholder).
+                        sectors: _sectors,
+                        floorCoverage: _floorCoverage,
+                        ceilingCoverage: _ceilingCoverage,
+                        cameraYawDeg: _cameraYawDeg,
                       ),
                     ),
                   ),
@@ -2964,6 +2972,10 @@ class _DetailsPanel extends StatelessWidget {
     this.liveStaleNote,
     this.liveUpdatedNote,
     this.aimFit,
+    this.sectors,
+    this.floorCoverage = 0,
+    this.ceilingCoverage = 0,
+    this.cameraYawDeg = 0,
   });
 
   final CaptureMode mode;
@@ -3027,6 +3039,14 @@ class _DetailsPanel extends StatelessWidget {
   /// aim-capable snapshot: a build without the pose keys shows no row.
   final String? aimFit;
 
+  /// Live relative coverage (see [CoverageBars]): the world-frame sector
+  /// scores as sent. Null or empty before the first coverage event — the
+  /// row then shows a calm placeholder instead of zero bars.
+  final List<double>? sectors;
+  final double floorCoverage;
+  final double ceilingCoverage;
+  final double cameraYawDeg;
+
   @override
   Widget build(BuildContext context) {
     return ConstrainedBox(
@@ -3072,6 +3092,17 @@ class _DetailsPanel extends StatelessWidget {
                 'seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
                 color: _hudGreen,
               ),
+            // Live relative coverage: the compass's numbers as labelled
+            // bars. Placeholder until the first coverage event lands.
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: CoverageBars(
+                sectors: sectors,
+                floorCoverage: floorCoverage,
+                ceilingCoverage: ceilingCoverage,
+                cameraYawDeg: cameraYawDeg,
+              ),
+            ),
             // The camera-view surface preview switch: toggles the native
             // whole-view point pass live and persists the choice beside the
             // geotag flag for future sessions.
