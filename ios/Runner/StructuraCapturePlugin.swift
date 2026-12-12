@@ -125,10 +125,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// is drawn.
   private(set) var showCameraEnabled = false
   /// Serial background queue for the live surface preview's COLOUR pass:
-  /// 20,000 points projected against up to 24 keyframe samplers is far over
-  /// one frame's budget on main. The pass is pure (immutable ColorSampler
-  /// instances + value-type arrays) so it runs here, and only its RESULT hops
-  /// back to main.
+  /// 20,000 points projected against the current frame's reduced sampler plus
+  /// up to 24 keyframe samplers is far over one frame's budget on main. The
+  /// pass is pure (immutable ColorSampler / ReducedFrameSampler instances +
+  /// value-type arrays) so it runs here, and only its RESULT hops back to
+  /// main.
   private let liveColourQueue = DispatchQueue(label: "structura.capture.livecolour",
                                               qos: .userInitiated)
   /// Monotonic sequence of live colour jobs: only the LATEST job may apply
@@ -645,11 +646,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     if liveSurfacePreviewEnabled {
       liveSnapshot = makeLivePointsSnapshot()
       if let s = liveSnapshot, s.count > 0 {
-        // The positions snapshot is applied through the colour pass — real
-        // keyframe colour, computed off the main thread (see the method). A
-        // cheap colour sample of THIS frame rides along: it colours points NO
-        // keyframe saw (built on main while ARKit still owns the buffers; the
-        // previous job's copy dies with that job).
+        // The positions snapshot is applied through the colour pass, computed
+        // off the main thread (see the method). A cheap colour sample of THIS
+        // frame comes FIRST: every point the current frame sees is coloured as
+        // it appears (built on main while ARKit still owns the buffers; the
+        // previous job's copy dies with that job). Stored keyframes only serve
+        // points the current frame cannot see.
         let freshColour = ReducedFrameSampler(frame: frame)
         pushColouredSurfacePoints(positions: s.floats, normals: s.normals,
                                   count: s.count, freshColour: freshColour)
@@ -974,15 +976,18 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   /// Send the live surface snapshot to the AR views WITH REAL COLOUR. The
   /// payload becomes interleaved xyzrgb — 6 floats per point (rgb 0..1);
-  /// the ≤ [livePointBudget] cap keeps the message small. The colour of each
-  /// point is the EXACT scoring finish uses ([bestColor]: best keyframe that
-  /// saw the point — in front, in-frame, facing the camera, nearest), so live
-  /// and export agree. A point NO keyframe saw takes [freshColour]'s colour
-  /// when the CURRENT frame sees it (in-frame, facing the camera) — newly
-  /// appeared surfaces get real colour within a beat, without waiting for a
-  /// keyframe — and only otherwise the fallbacks: finish's neutral grey when
-  /// keyframes exist, white while none do yet. Positions and normals are read
-  /// HERE on the main thread (the mesh-anchor buffers are only read
+  /// the ≤ [livePointBudget] cap keeps the message small. Every point is
+  /// coloured FIRST from the CURRENT frame ([freshColour], a ReducedFrameSampler
+  /// of the newest captured image): when the point projects inside the image,
+  /// lies in front of the camera and faces it, it takes that frame's colour —
+  /// a point appears coloured the moment it is measured, without waiting for
+  /// a keyframe. ONLY when the current frame cannot see it does the best
+  /// stored view win ([bestColor]: best keyframe that saw the point — in
+  /// front, in-frame, facing the camera, nearest — the EXACT scoring finish
+  /// uses, so hidden surfaces keep their export colour), and only otherwise
+  /// the finish fallbacks: white while no keyframe exists yet, neutral grey
+  /// when keyframes exist but none saw the point. Positions and normals are
+  /// read HERE on the main thread (the mesh-anchor buffers are only read
   /// synchronously on the delegate queue); the per-point colour pass then runs
   /// on [liveColourQueue] off the hot path — 20,000 × up to 24 keyframe
   /// projections would eat a frame or two of main. A sequence gate applies
@@ -1008,12 +1013,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         let n = simd_length(nRaw) > 0 ? simd_normalize(nRaw)
                                       : SIMD3<Float>(0, 1, 0)
         let rgb: (UInt8, UInt8, UInt8)
-        if let c = self.bestColor(atWorld: p, normal: n, samplers: samplers) {
-          rgb = c
-        } else if let c = freshColour?.color(atWorld: p, normal: n) {
-          rgb = c // the current frame saw it even though no keyframe did
+        if let c = freshColour?.color(atWorld: p, normal: n) {
+          rgb = c // the current frame sees it: coloured as it appears now
+        } else if let c = self.bestColor(atWorld: p, normal: n, samplers: samplers) {
+          rgb = c // no longer visible: the best stored view that saw it
         } else if samplers.isEmpty {
-          rgb = (255, 255, 255) // no keyframe yet, and this frame can't see it either
+          rgb = (255, 255, 255) // no stored view yet, and this frame can't see it either
         } else {
           rgb = (180, 176, 170) // finish's unseen-vertex grey
         }
@@ -1970,11 +1975,12 @@ final class ColorSampler {
 /// ARKit's buffer recycling never matters. Immutable afterwards, so — like a
 /// ColorSampler — safe to read from the live-colour background queue.
 ///
-/// Purpose: a surface point NO keyframe saw (newly appeared geometry, or the
-/// first moments of a scan before any keyframe exists) still takes the
-/// CURRENT frame's colour when that frame sees it — in frame, facing the
-/// camera. Rebuilt fresh for every live colour pass (about 6×/s), so colours
-/// track the scene within a second of a surface first appearing.
+/// Purpose: the FIRST colour source for every live surface point — the pass
+/// tries this sampler before any stored keyframe, so a point is coloured as
+/// it appears, the moment the CURRENT frame sees it (in frame, facing the
+/// camera). Stored keyframes only serve points this frame cannot see. Rebuilt
+/// fresh for every live colour pass (about 6×/s), so colours track the scene
+/// within a second of a surface first appearing.
 ///
 /// The subsampling mirrors `makeFramePacketRecord`'s reduced camera image and
 /// the YCbCr→RGB conversion mirrors `ColorSampler.sampleYCbCr` exactly.
@@ -1993,7 +1999,8 @@ final class ReducedFrameSampler {
   private let projectPoint: (SIMD3<Float>) -> CGPoint?
 
   /// Fails (nil) when the frame's planes cannot be read or the reduced grid
-  /// degenerates — the caller simply skips the fallback for that pass.
+  /// degenerates — the caller simply has no current-frame colour for that
+  /// pass and falls through to the stored keyframes.
   init?(frame: ARFrame) {
     let img = frame.capturedImage
     let iw = CVPixelBufferGetWidth(img)
