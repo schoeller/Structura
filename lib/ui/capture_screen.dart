@@ -617,6 +617,13 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// unless the user switched it off.
   bool _liveSurfacePreview = true;
 
+  /// Whether the live camera image is drawn in the capture view at all: the
+  /// user's persisted choice, loaded in [_prepare], applied after every
+  /// successful start and toggled live from the Details panel. Default OFF —
+  /// capture works from depth + tracking alone, so the view starts as one
+  /// neutral dark grey and the image only returns when the user asks for it.
+  bool _showCamera = false;
+
   /// Whether the camera-view surface preview hides scanned points behind
   /// nearer real objects (faded where the phone's live depth shows a nearer
   /// surface): the user's persisted choice, loaded in [_prepare], applied
@@ -631,6 +638,17 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// missing native method is swallowed).
   bool get _pointOcclusionAvailable =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  /// One calm hint over the neutral background: shown only while the camera
+  /// image is hidden (the Details switch, default OFF) and nothing has been
+  /// measured yet (no frame integrated, no geometry in the field) — the plain
+  /// dark surface must not read as a frozen app. The first integrated frame
+  /// retires it for the rest of the session; the switch ON hides it too.
+  bool get _showCameraHint =>
+      _live &&
+      !_showCamera &&
+      _integratedCount == 0 &&
+      _vertexCount == 0;
 
   /// Stale-snapshot gate: the native side repeats `liveSeq` on ordinary
   /// progress events; only a GREATER sequence may re-fit.
@@ -907,17 +925,19 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
     // The persisted camera-view surface settings: read BEFORE anything can
     // start, so the follow-up sends after `start` carry the user's real
-    // choices from the very first session on this screen. Both reads are
+    // choices from the very first session on this screen. All reads are
     // issued together so they share ONE disk round trip (each real I/O reply
     // needs an event-loop turn; a second sequential read would delay the
     // start by one more). The getters never throw (missing/corrupt settings
-    // read as the defaults: preview ON, occlusion OFF).
+    // read as the defaults: preview ON, occlusion OFF, camera image OFF).
     final previewSettings = await Future.wait([
       ScanStore.liveSurfacePreviewEnabled(),
       ScanStore.pointOcclusionEnabled(),
+      ScanStore.cameraImageEnabled(),
     ]);
     _liveSurfacePreview = previewSettings[0];
     _pointOcclusion = previewSettings[1];
+    _showCamera = previewSettings[2];
     if (!mounted) return;
     final preset = widget.preset;
     if (preset != null) {
@@ -1105,6 +1125,9 @@ class _CaptureScreenState extends State<CaptureScreen>
     // ON — re-apply the user's persisted choice right after start succeeded.
     // Failures are swallowed inside the channel method (cosmetic toggle).
     await _channel.setLiveSurfacePreview(_liveSurfacePreview);
+    // The camera image: the native start re-armed its default HIDDEN —
+    // re-apply the persisted choice the same way (also swallowed).
+    await _channel.setShowCamera(_showCamera);
     // (The occlusion switch is re-applied below, once the events are
     // subscribed — it only has to land after `start`.)
     // (Geotag fix is already in _scanGeo — see above, before start.)
@@ -1178,6 +1201,22 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
     if (!mounted) return;
     await _channel.setLiveSurfacePreview(on);
+  }
+
+  /// Flip the live camera image (the Details-panel switch): persist the
+  /// choice for future sessions AND apply it to the live native view
+  /// immediately — the GL thread's next frame honours the new flag. A failed
+  /// settings write must never disturb the live capture; the in-session flag
+  /// below is applied regardless.
+  Future<void> _setShowCamera(bool on) async {
+    setState(() => _showCamera = on);
+    try {
+      await ScanStore.setCameraImageEnabled(on);
+    } catch (_) {
+      // Keep capture running; the persisted choice just stays stale.
+    }
+    if (!mounted) return;
+    await _channel.setShowCamera(on);
   }
 
   /// Flip the occlusion of the camera-view surface preview (the Details-panel
@@ -2630,6 +2669,22 @@ class _CaptureScreenState extends State<CaptureScreen>
             child: _Scrim(height: 260, fromTop: false),
           ),
 
+          // Camera image hidden and nothing measured yet: the native view is
+          // one flat dark grey — one calm hint so that doesn't read as a
+          // frozen app. IgnorePointer: it must never eat a touch.
+          if (_showCameraHint)
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: Center(
+                  child: Text(
+                    'Point the phone at a surface and move slowly',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white54, fontSize: 14),
+                  ),
+                ),
+              ),
+            ),
+
           // top chrome: Close, status chip, Details toggle
           SafeArea(
             child: Column(
@@ -2667,58 +2722,62 @@ class _CaptureScreenState extends State<CaptureScreen>
                   ),
                 ),
                 if (_live && _detailsOpen)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: _DetailsPanel(
-                        mode: _mode,
-                        record: _record,
-                        liveSurfacePreview: _liveSurfacePreview,
-                        onLiveSurfacePreview: _setLiveSurfacePreview,
-                        pointOcclusion: _pointOcclusion,
-                        pointOcclusionAvailable: _pointOcclusionAvailable,
-                        onPointOcclusion: _setPointOcclusion,
-                        appliedConfig: _appliedConfig,
-                        integrationMode: _integrationMode,
-                        rawStatus: _status,
-                        counters: _counters,
-                        loopDrift: _loopDrift,
-                        // Live fitting (Phase 2): the provisional objects
-                        // summary and the last fit's moment.
-                        liveObjects: _liveVectorize && _liveObjects.isNotEmpty
-                            ? liveObjectsSummary(_liveObjects)
-                            : null,
-                        liveFitAt: _lastLiveFitSeconds != null
-                            ? 'at ${formatCaptureElapsed(Duration(seconds: _lastLiveFitSeconds!))} elapsed'
-                            : null,
-                        // Drift handling (Phase 3): the honest staleness
-                        // labels — tracking loss dims everything until the
-                        // forced re-fit lands; per-object "updated" labels
-                        // disclose region changes between fits.
-                        liveStaleNote:
-                            _liveVectorize && _liveTrackingLost && _liveObjects.isNotEmpty
-                                ? 'provisional — tracking lost, refitting'
-                                : null,
-                        liveUpdatedNote:
-                            _liveVectorize && _liveUpdatedIds.isNotEmpty
-                                ? '${_liveUpdatedIds.length} of ${_liveObjects.length} '
-                                    'updated since the last fit'
-                                : null,
-                        // The aim-to-fit preview's cheap diagnostics: how
-                        // many points the last attempt selected, how long it
-                        // took (measured wall time — honest, not a score).
-                        aimFit: _aimSeen
-                            ? '$_aimFitPoints points, '
-                                '${_aimFitMs.toStringAsFixed(1)} ms'
-                            : null,
-                        // Live coverage for the Details row: the relative
-                        // numbers straight from the capture events (the
-                        // empty pre-event state shows the placeholder).
-                        sectors: _sectors,
-                        floorCoverage: _floorCoverage,
-                        ceilingCoverage: _ceilingCoverage,
-                        cameraYawDeg: _cameraYawDeg,
+                  Flexible(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: _DetailsPanel(
+                          mode: _mode,
+                          record: _record,
+                          liveSurfacePreview: _liveSurfacePreview,
+                          onLiveSurfacePreview: _setLiveSurfacePreview,
+                          showCamera: _showCamera,
+                          onShowCamera: _setShowCamera,
+                          pointOcclusion: _pointOcclusion,
+                          pointOcclusionAvailable: _pointOcclusionAvailable,
+                          onPointOcclusion: _setPointOcclusion,
+                          appliedConfig: _appliedConfig,
+                          integrationMode: _integrationMode,
+                          rawStatus: _status,
+                          counters: _counters,
+                          loopDrift: _loopDrift,
+                          // Live fitting (Phase 2): the provisional objects
+                          // summary and the last fit's moment.
+                          liveObjects: _liveVectorize && _liveObjects.isNotEmpty
+                              ? liveObjectsSummary(_liveObjects)
+                              : null,
+                          liveFitAt: _lastLiveFitSeconds != null
+                              ? 'at ${formatCaptureElapsed(Duration(seconds: _lastLiveFitSeconds!))} elapsed'
+                              : null,
+                          // Drift handling (Phase 3): the honest staleness
+                          // labels — tracking loss dims everything until the
+                          // forced re-fit lands; per-object "updated" labels
+                          // disclose region changes between fits.
+                          liveStaleNote:
+                              _liveVectorize && _liveTrackingLost && _liveObjects.isNotEmpty
+                                  ? 'provisional — tracking lost, refitting'
+                                  : null,
+                          liveUpdatedNote:
+                              _liveVectorize && _liveUpdatedIds.isNotEmpty
+                                  ? '${_liveUpdatedIds.length} of ${_liveObjects.length} '
+                                      'updated since the last fit'
+                                  : null,
+                          // The aim-to-fit preview's cheap diagnostics: how
+                          // many points the last attempt selected, how long it
+                          // took (measured wall time — honest, not a score).
+                          aimFit: _aimSeen
+                              ? '$_aimFitPoints points, '
+                                  '${_aimFitMs.toStringAsFixed(1)} ms'
+                              : null,
+                          // Live coverage for the Details row: the relative
+                          // numbers straight from the capture events (the
+                          // empty pre-event state shows the placeholder).
+                          sectors: _sectors,
+                          floorCoverage: _floorCoverage,
+                          ceilingCoverage: _ceilingCoverage,
+                          cameraYawDeg: _cameraYawDeg,
+                        ),
                       ),
                     ),
                   ),
@@ -3184,6 +3243,8 @@ class _DetailsPanel extends StatelessWidget {
     required this.record,
     required this.liveSurfacePreview,
     required this.onLiveSurfacePreview,
+    required this.showCamera,
+    required this.onShowCamera,
     required this.pointOcclusion,
     required this.pointOcclusionAvailable,
     required this.onPointOcclusion,
@@ -3212,6 +3273,13 @@ class _DetailsPanel extends StatelessWidget {
   /// persists the choice for future sessions.
   final bool liveSurfacePreview;
   final ValueChanged<bool> onLiveSurfacePreview;
+
+  /// Whether the live camera image is drawn in the capture view at all, and
+  /// its Details-panel switch: toggling applies to the live native view
+  /// immediately and persists the choice for future sessions. Off (the
+  /// default), the view shows one neutral dark grey instead.
+  final bool showCamera;
+  final ValueChanged<bool> onShowCamera;
 
   /// Whether the surface preview hides scanned points behind nearer real
   /// objects (faded where the phone's live depth shows a nearer surface),
@@ -3282,101 +3350,129 @@ class _DetailsPanel extends StatelessWidget {
           color: _hudPanel,
           borderRadius: BorderRadius.circular(12),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _detailLine('Mode', captureModeLabel(mode)),
-            if (record) _detailLine('Frames', 'recording for diagnostics'),
-            if (integrationMode == 'VOXEL_CENTER')
-              _detailLine(
-                'Integration',
-                'flatter walls (experimental)',
-                color: _hudBlue,
-              ),
-            if (appliedConfig != null)
-              _detailLine('Config', appliedConfig!, color: _hudBlue),
-            if (rawStatus != null)
-              _detailLine('Native', rawStatus!, color: _hudAmber),
-            if (counters != null) _detailLine('Counters', counters!),
-            if (liveObjects != null)
-              _detailLine(
-                'Provisional objects',
-                liveObjects!,
-                color: _hudBlue,
-              ),
-            if (liveFitAt != null) _detailLine('Live fit', liveFitAt!),
-            if (liveStaleNote != null)
-              _detailLine('Live objects', liveStaleNote!, color: _hudAmber),
-            if (liveUpdatedNote != null)
-              _detailLine('Live objects', liveUpdatedNote!, color: _hudBlue),
-            if (aimFit != null) _detailLine('Aim fit', aimFit!),
-            if (loopDrift != null)
-              _detailLine(
-                'Loop closed',
-                'seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
-                color: _hudGreen,
-              ),
-            // Live relative coverage: the compass's numbers as labelled
-            // bars. Placeholder until the first coverage event lands.
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: CoverageBars(
-                sectors: sectors,
-                floorCoverage: floorCoverage,
-                ceilingCoverage: ceilingCoverage,
-                cameraYawDeg: cameraYawDeg,
-              ),
-            ),
-            // The camera-view surface preview switch: toggles the native
-            // whole-view point pass live and persists the choice beside the
-            // geotag flag for future sessions.
-            SizedBox(
-              width: double.infinity,
-              child: SwitchListTile(
-                value: liveSurfacePreview,
-                onChanged: onLiveSurfacePreview,
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text(
-                  'Show scanned surface in camera view',
-                  style: TextStyle(color: Colors.white70, fontSize: 12),
+        // The panel grew past one small viewport once the camera-image
+        // switch joined the two existing ones (and text scale inflates it
+        // further): scroll instead of overflowing — no row may be cut off
+        // or drawn over the screen edge. Content shorter than the viewport
+        // sizes exactly as before.
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _detailLine('Mode', captureModeLabel(mode)),
+              if (record) _detailLine('Frames', 'recording for diagnostics'),
+              if (integrationMode == 'VOXEL_CENTER')
+                _detailLine(
+                  'Integration',
+                  'flatter walls (experimental)',
+                  color: _hudBlue,
                 ),
-                subtitle: const Text(
-                  'Draws the scan so far over the camera image, fixed in '
-                  'the room.',
-                  style: TextStyle(color: Colors.white38, fontSize: 11),
+              if (appliedConfig != null)
+                _detailLine('Config', appliedConfig!, color: _hudBlue),
+              if (rawStatus != null)
+                _detailLine('Native', rawStatus!, color: _hudAmber),
+              if (counters != null) _detailLine('Counters', counters!),
+              if (liveObjects != null)
+                _detailLine(
+                  'Provisional objects',
+                  liveObjects!,
+                  color: _hudBlue,
+                ),
+              if (liveFitAt != null) _detailLine('Live fit', liveFitAt!),
+              if (liveStaleNote != null)
+                _detailLine('Live objects', liveStaleNote!, color: _hudAmber),
+              if (liveUpdatedNote != null)
+                _detailLine('Live objects', liveUpdatedNote!, color: _hudBlue),
+              if (aimFit != null) _detailLine('Aim fit', aimFit!),
+              if (loopDrift != null)
+                _detailLine(
+                  'Loop closed',
+                  'seam ≈ ${(loopDrift! * 100).toStringAsFixed(0)} cm',
+                  color: _hudGreen,
+                ),
+              // Live relative coverage: the compass's numbers as labelled
+              // bars. Placeholder until the first coverage event lands.
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: CoverageBars(
+                  sectors: sectors,
+                  floorCoverage: floorCoverage,
+                  ceilingCoverage: ceilingCoverage,
+                  cameraYawDeg: cameraYawDeg,
                 ),
               ),
-            ),
-            // The occlusion switch, directly under the surface-preview one:
-            // Android only, disabled while the preview itself is off.
-            if (pointOcclusionAvailable)
+              // The camera-image switch, first of the three: the default-OFF
+              // master for what the view shows at all. Toggling flips the
+              // native background pass live and persists the choice.
               SizedBox(
                 width: double.infinity,
                 child: SwitchListTile(
-                  value: pointOcclusion,
-                  // The native side fades points only while the preview is
-                  // drawn; the control follows that dependency.
-                  onChanged: liveSurfacePreview ? onPointOcclusion : null,
+                  value: showCamera,
+                  onChanged: onShowCamera,
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: const Text(
-                    'Hide points behind nearer objects (experimental)',
+                    'Show camera image',
                     style: TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                   subtitle: const Text(
-                    'Fades scanned points where the phone measures a '
-                    'nearer surface in front of them. Off by default; '
-                    'points stay visible wherever the depth is uncertain.',
+                    'Off by default — the view stays one calm dark grey while '
+                    'scanning continues as usual.',
                     style: TextStyle(color: Colors.white38, fontSize: 11),
                   ),
                 ),
               ),
-          ],
+              // The camera-view surface preview switch: toggles the native
+              // whole-view point pass live and persists the choice beside the
+              // geotag flag for future sessions.
+              SizedBox(
+                width: double.infinity,
+                child: SwitchListTile(
+                  value: liveSurfacePreview,
+                  onChanged: onLiveSurfacePreview,
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Show scanned surface in camera view',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                  subtitle: const Text(
+                    'Draws the scan so far over the camera image, fixed in '
+                    'the room.',
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                ),
+              ),
+              // The occlusion switch, directly under the surface-preview one:
+              // Android only, disabled while the preview itself is off.
+              if (pointOcclusionAvailable)
+                SizedBox(
+                  width: double.infinity,
+                  child: SwitchListTile(
+                    value: pointOcclusion,
+                    // The native side fades points only while the preview is
+                    // drawn; the control follows that dependency.
+                    onChanged: liveSurfacePreview ? onPointOcclusion : null,
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Hide points behind nearer objects (experimental)',
+                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                    subtitle: const Text(
+                      'Fades scanned points where the phone measures a '
+                      'nearer surface in front of them. Off by default; '
+                      'points stay visible wherever the depth is uncertain.',
+                      style: TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-      ),
-    );
+      );
   }
 
   static Widget _detailLine(String label, String value, {Color? color}) {

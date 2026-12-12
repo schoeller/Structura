@@ -399,6 +399,17 @@ class StructuraCapturePlugin(private val activity: Activity) :
   val pointOcclusion: Boolean get() = pointOcclusionFlag.enabled
 
   /**
+   * The camera-image flag (`setShowCamera`): default FALSE — the capture view
+   * starts as one neutral dark grey — reset by every `start`, written by the
+   * Details-panel switch through the channel. The GL thread reads it each
+   * frame in the background pass.
+   */
+  private val showCameraFlag = ShowCameraFlag()
+
+  /** The GL thread's per-frame read: draw the camera image, or clear? */
+  val showCamera: Boolean get() = showCameraFlag.enabled
+
+  /**
    * `setLiveOverlay` — the Phase 3 channel contract: Dart hands the renderer
    * each provisional object's closed outline in the scan world frame, its
    * class code and its confidence-derived alpha. Validation is strict and
@@ -473,6 +484,27 @@ class StructuraCapturePlugin(private val activity: Activity) :
       return
     }
     pointOcclusionFlag.set(enabled)
+    result.success(null)
+  }
+
+  /**
+   * `setShowCamera` — the Details-panel switch that shows or hides the live
+   * camera image ([ArDepthRenderer.drawCameraBackground]; hidden shows ONE
+   * neutral dark grey instead). Strict and typed like `setLiveSurfacePreview`:
+   * a non-boolean argument answers `invalid-argument` and leaves the flag
+   * UNCHANGED. The write is visible to the GL thread's next frame (volatile) —
+   * no session churn, no events.
+   */
+  private fun setShowCamera(call: MethodCall, result: MethodChannel.Result) {
+    val enabled = ShowCameraFlag.parseArgument(
+        call.argument<Any>(ShowCameraFlag.ARG_ENABLED))
+    if (enabled == null) {
+      result.error("invalid-argument",
+          "${ShowCameraFlag.METHOD} needs a boolean " +
+              "'${ShowCameraFlag.ARG_ENABLED}'.", null)
+      return
+    }
+    showCameraFlag.set(enabled)
     result.success(null)
   }
 
@@ -588,6 +620,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       "setLiveOverlay" -> setLiveOverlay(call, result)
       "setLiveSurfacePreview" -> setLiveSurfacePreview(call, result)
       "setPointOcclusion" -> setPointOcclusion(call, result)
+      "setShowCamera" -> setShowCamera(call, result)
       "requestInstall" -> requestInstall(result)
       "runSelfTest" -> runSelfTest(result)
       "replayRecording" -> replayRecording(
@@ -649,6 +682,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
     liveSurfacePreviewFlag.resetForNewStart()
     // …and the point occlusion re-arms at its default OFF, the same way.
     pointOcclusionFlag.resetForNewStart()
+    // …and the camera image re-arms at its default HIDDEN, the same way.
+    showCameraFlag.resetForNewStart()
     if (liveVectorize) {
       Log.i("StructuraCapture",
           "liveVectorize enabled — live plane fit snapshots every " +
