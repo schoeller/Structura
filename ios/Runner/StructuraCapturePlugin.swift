@@ -192,9 +192,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// coloring can draw on views of the whole space — not just wherever the camera
   /// happened to point at finish(). Without this, only the last frame's field of
   /// view got real color and the rest of the export came out grey (the exact
-  /// grey-scan problem we set out to fix). Bounded, sampled by travel distance.
+  /// grey-scan problem we set out to fix). Bounded, sampled by travel distance
+  /// or turn angle (`keyframeTurnDegrees`) so pans on the spot are covered too.
   private var keyframes: [ColorSampler] = []
   private var lastKeyframePosition: SIMD3<Float>?
+  /// The camera's forward direction (−Z of its transform) at the last
+  /// keyframe — the rotation half of the capture rule, always set together
+  /// with `lastKeyframePosition`.
+  private var lastKeyframeForward: SIMD3<Float>?
   /// Count cap of the keyframe ring. Each retained keyframe owns a deep
   /// copy of the frame's Y + CbCr planes (about 4 MB at 1920×1440), so the
   /// ring holds at most about 96 MB — bounded, not growing with the scan.
@@ -202,6 +207,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// Set per mode in start(): room 0.35 m, object 0.2 m (finer detail),
   /// outdoor 0.5 m (bigger strides).
   private var keyframeSpacingMeters: Float = 0.35
+  /// A keyframe is ALSO captured when the camera has turned at least this many
+  /// degrees since the last one, even without translating: panning on the spot
+  /// is how a room is first looked over, and a distance-only rule never
+  /// photographs the surfaces a pan reveals (they stayed grey/white live).
+  private let keyframeTurnDegrees: Float = 30
 
   /// The Flutter platform-view id of the AR camera view — must match the
   /// Dart side's UiKitView viewType exactly.
@@ -473,6 +483,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     planeAnchors.removeAll()
     keyframes.removeAll()
     lastKeyframePosition = nil
+    lastKeyframeForward = nil
     lastFrame = nil
     lastState = nil
     sessionStats.reset()
@@ -588,16 +599,20 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                          nowNanos: SessionStats.nowNanos())
     if tracking && depthSeen { sessionStats.onFreshFrame() }
 
-    // Keyframe ring: whenever the camera has travelled far enough since the last
-    // keyframe, snapshot a ColorSampler for this pose. Sampled by DISTANCE (not
-    // time) so a slow, thorough scan and a quick one both get even coverage. This
-    // is what lets finish() color the whole space, not just the final view.
-    // The spacing is mode-dependent (object scans stride finer).
+    // Keyframe ring: whenever the camera has travelled far enough — or TURNED
+    // far enough on the spot — since the last keyframe, snapshot a ColorSampler
+    // for this pose. Sampled by DISTANCE and TURN ANGLE (not time) so a slow,
+    // thorough scan and a quick one both get even coverage: panning on the spot
+    // reveals surfaces a distance-only rule never photographs. This is what
+    // lets finish() color the whole space, not just the final view. The spacing
+    // is mode-dependent (object scans stride finer).
     let camPos = SIMD3<Float>(frame.camera.transform.columns.3.x,
                               frame.camera.transform.columns.3.y,
                               frame.camera.transform.columns.3.z)
-    if shouldCaptureKeyframe(at: camPos) {
-      captureKeyframe(frame: frame, at: camPos)
+    let fwd4 = frame.camera.transform * SIMD4<Float>(0, 0, -1, 0)
+    let camFwd = SIMD3<Float>(fwd4.x, fwd4.y, fwd4.z)
+    if shouldCaptureKeyframe(at: camPos, forward: camFwd) {
+      captureKeyframe(frame: frame, at: camPos, forward: camFwd)
     }
 
     // Spatial coverage: recompute every ~36th frame over the accumulated
@@ -631,9 +646,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       liveSnapshot = makeLivePointsSnapshot()
       if let s = liveSnapshot, s.count > 0 {
         // The positions snapshot is applied through the colour pass — real
-        // keyframe colour, computed off the main thread (see the method).
+        // keyframe colour, computed off the main thread (see the method). A
+        // cheap colour sample of THIS frame rides along: it colours points NO
+        // keyframe saw (built on main while ARKit still owns the buffers; the
+        // previous job's copy dies with that job).
+        let freshColour = ReducedFrameSampler(frame: frame)
         pushColouredSurfacePoints(positions: s.floats, normals: s.normals,
-                                  count: s.count)
+                                  count: s.count, freshColour: freshColour)
       } else {
         cancelLiveColourJobs()
         forEachArView { $0.clearSurfacePoints() }
@@ -699,20 +718,32 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     event["cameraYawDeg"] = SpatialCoverageMath.cameraYawDeg(forwardX: fwd.x, forwardZ: fwd.z)
   }
 
-  /// True when the camera has moved at least `keyframeSpacingMeters` from the last
-  /// keyframe (or there is none yet).
-  private func shouldCaptureKeyframe(at pos: SIMD3<Float>) -> Bool {
+  /// True when the camera has moved at least `keyframeSpacingMeters` from the
+  /// last keyframe (or there is none yet), OR turned at least
+  /// `keyframeTurnDegrees` since it — a pan on the spot photographs surfaces a
+  /// distance-only rule would miss.
+  private func shouldCaptureKeyframe(at pos: SIMD3<Float>,
+                                     forward: SIMD3<Float>) -> Bool {
     guard let last = lastKeyframePosition else { return true }
-    return simd_distance(pos, last) >= keyframeSpacingMeters
+    if simd_distance(pos, last) >= keyframeSpacingMeters { return true }
+    guard let lastFwd = lastKeyframeForward,
+          simd_length(forward) > 0, simd_length(lastFwd) > 0 else { return false }
+    // The angle between the two view directions (dot → clamp → acos). A tilt
+    // or pan in any direction counts; the cap bounds how fast the ring churns.
+    let dot = max(-1, min(1, simd_dot(simd_normalize(forward),
+                                      simd_normalize(lastFwd))))
+    return acos(dot) >= keyframeTurnDegrees * Float.pi / 180
   }
 
   /// Snapshot a posed color sampler for this frame, evicting the oldest when full
   /// so memory stays bounded (a ColorSampler deep-copies the frame's Y + CbCr
   /// planes — several MB each — and never retains the ARFrame itself).
-  private func captureKeyframe(frame: ARFrame, at pos: SIMD3<Float>) {
+  private func captureKeyframe(frame: ARFrame, at pos: SIMD3<Float>,
+                               forward: SIMD3<Float>) {
     let sampler = ColorSampler(frame: frame, retainPixels: true)
     keyframes.append(sampler)
     lastKeyframePosition = pos
+    lastKeyframeForward = forward
     if keyframes.count > maxKeyframes { keyframes.removeFirst() }
   }
 
@@ -946,15 +977,19 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// the ≤ [livePointBudget] cap keeps the message small. The colour of each
   /// point is the EXACT scoring finish uses ([bestColor]: best keyframe that
   /// saw the point — in front, in-frame, facing the camera, nearest), so live
-  /// and export agree; a point no keyframe saw takes finish's neutral grey,
-  /// and a session without keyframes yet keeps the old white. Positions and
-  /// normals are read HERE on the main thread (the mesh-anchor buffers are
-  /// only read synchronously on the delegate queue); the per-point colour
-  /// pass then runs on [liveColourQueue] off the hot path — 20,000 × up to
-  /// 24 keyframe projections would eat a frame or two of main. A sequence
-  /// gate applies only the LATEST job's payload.
+  /// and export agree. A point NO keyframe saw takes [freshColour]'s colour
+  /// when the CURRENT frame sees it (in-frame, facing the camera) — newly
+  /// appeared surfaces get real colour within a beat, without waiting for a
+  /// keyframe — and only otherwise the fallbacks: finish's neutral grey when
+  /// keyframes exist, white while none do yet. Positions and normals are read
+  /// HERE on the main thread (the mesh-anchor buffers are only read
+  /// synchronously on the delegate queue); the per-point colour pass then runs
+  /// on [liveColourQueue] off the hot path — 20,000 × up to 24 keyframe
+  /// projections would eat a frame or two of main. A sequence gate applies
+  /// only the LATEST job's payload.
   private func pushColouredSurfacePoints(positions: [Float], normals: [Float],
-                                         count: Int) {
+                                         count: Int,
+                                         freshColour: ReducedFrameSampler?) {
     liveColourJobSeq += 1
     let job = liveColourJobSeq
     let samplers = keyframes // ColorSampler instances are immutable after init
@@ -966,18 +1001,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         floats.append(positions[i * 3])
         floats.append(positions[i * 3 + 1])
         floats.append(positions[i * 3 + 2])
+        let p = SIMD3<Float>(positions[i * 3], positions[i * 3 + 1],
+                             positions[i * 3 + 2])
+        let nRaw = SIMD3<Float>(normals[i * 3], normals[i * 3 + 1],
+                                normals[i * 3 + 2])
+        let n = simd_length(nRaw) > 0 ? simd_normalize(nRaw)
+                                      : SIMD3<Float>(0, 1, 0)
         let rgb: (UInt8, UInt8, UInt8)
-        if samplers.isEmpty {
-          rgb = (255, 255, 255)
+        if let c = self.bestColor(atWorld: p, normal: n, samplers: samplers) {
+          rgb = c
+        } else if let c = freshColour?.color(atWorld: p, normal: n) {
+          rgb = c // the current frame saw it even though no keyframe did
+        } else if samplers.isEmpty {
+          rgb = (255, 255, 255) // no keyframe yet, and this frame can't see it either
         } else {
-          let p = SIMD3<Float>(positions[i * 3], positions[i * 3 + 1],
-                               positions[i * 3 + 2])
-          let nRaw = SIMD3<Float>(normals[i * 3], normals[i * 3 + 1],
-                                  normals[i * 3 + 2])
-          let n = simd_length(nRaw) > 0 ? simd_normalize(nRaw)
-                                        : SIMD3<Float>(0, 1, 0)
-          rgb = self.bestColor(atWorld: p, normal: n, samplers: samplers)
-              ?? (180, 176, 170) // finish's unseen-vertex grey
+          rgb = (180, 176, 170) // finish's unseen-vertex grey
         }
         floats.append(Float(rgb.0) / 255)
         floats.append(Float(rgb.1) / 255)
@@ -1445,6 +1483,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     lastFrame = nil
     keyframes.removeAll()
     lastKeyframePosition = nil
+    lastKeyframeForward = nil
     checkpointLive = false
     userPaused = false
     sessionRunning = false
@@ -1916,6 +1955,127 @@ final class ColorSampler {
     }
 
     // BT.601 full-range YCbCr → RGB.
+    let r = yVal + 1.402 * cr
+    let g = yVal - 0.344136 * cb - 0.714136 * cr
+    let b = yVal + 1.772 * cb
+    func clamp(_ x: Float) -> UInt8 { UInt8(max(0, min(255, x))) }
+    return (clamp(r), clamp(g), clamp(b))
+  }
+}
+
+/// A cheap, RECENT colour sampler: ONE camera frame downsampled to a small
+/// luma grid (~[targetLumaWidth] px wide — a few hundred KB, never the ~4 MB
+/// full-resolution deep copy a keyframe keeps) plus de-interleaved Cb/Cr, the
+/// pose and the projection it needs, all copied OUT of the frame at init so
+/// ARKit's buffer recycling never matters. Immutable afterwards, so — like a
+/// ColorSampler — safe to read from the live-colour background queue.
+///
+/// Purpose: a surface point NO keyframe saw (newly appeared geometry, or the
+/// first moments of a scan before any keyframe exists) still takes the
+/// CURRENT frame's colour when that frame sees it — in frame, facing the
+/// camera. Rebuilt fresh for every live colour pass (about 6×/s), so colours
+/// track the scene within a second of a surface first appearing.
+///
+/// The subsampling mirrors `makeFramePacketRecord`'s reduced camera image and
+/// the YCbCr→RGB conversion mirrors `ColorSampler.sampleYCbCr` exactly.
+@available(iOS 13.4, *)
+final class ReducedFrameSampler {
+  /// Downsample so the luma plane is about this many pixels wide — plenty for
+  /// preview-point colour, bounded memory.
+  private static let targetLumaWidth = 320
+
+  private let width: Int   // reduced luma width (height below)
+  private let height: Int
+  private let yPlane: [UInt8]
+  private let cbPlane: [UInt8] // de-interleaved chroma, half the luma dims
+  private let crPlane: [UInt8]
+  let cameraPositionWorld: SIMD3<Float>
+  private let projectPoint: (SIMD3<Float>) -> CGPoint?
+
+  /// Fails (nil) when the frame's planes cannot be read or the reduced grid
+  /// degenerates — the caller simply skips the fallback for that pass.
+  init?(frame: ARFrame) {
+    let img = frame.capturedImage
+    let iw = CVPixelBufferGetWidth(img)
+    let ih = CVPixelBufferGetHeight(img)
+    let stride = max(1, iw / Self.targetLumaWidth)
+    // Even dims so the chroma grid is exactly half the luma grid.
+    let yw = (iw / stride) & ~1
+    let yh = (ih / stride) & ~1
+    guard yw > 0, yh > 0, yw / 2 > 0, yh / 2 > 0 else { return nil }
+    CVPixelBufferLockBaseAddress(img, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(img, .readOnly) }
+    guard let yBase = CVPixelBufferGetBaseAddressOfPlane(img, 0),
+          let cBase = CVPixelBufferGetBaseAddressOfPlane(img, 1) else { return nil }
+    let yRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 0)
+    let cRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 1)
+    let ySrc = yBase.assumingMemoryBound(to: UInt8.self)
+    let cSrc = cBase.assumingMemoryBound(to: UInt8.self)
+    var yPlane = [UInt8](repeating: 0, count: yw * yh)
+    var uPlane = [UInt8](repeating: 0, count: (yw / 2) * (yh / 2))
+    var vPlane = [UInt8](repeating: 0, count: uPlane.count)
+    for j in 0..<yh {
+      let srcRow = ySrc.advanced(by: (j * stride) * yRowBytes)
+      var o = j * yw
+      for i in 0..<yw {
+        yPlane[o] = srcRow[i * stride]
+        o += 1
+      }
+    }
+    // Interleaved Cb,Cr (8-bit bi-planar 420): U takes the Cb byte, V the Cr
+    // byte, sampled at the same integer stride.
+    for j in 0..<(yh / 2) {
+      let srcRow = cSrc.advanced(by: (j * stride) * cRowBytes)
+      var o = j * (yw / 2)
+      for i in 0..<(yw / 2) {
+        let x = i * stride * 2 // 2 bytes per chroma sample
+        uPlane[o] = srcRow[x]
+        vPlane[o] = srcRow[x + 1]
+        o += 1
+      }
+    }
+    self.width = yw
+    self.height = yh
+    self.yPlane = yPlane
+    self.cbPlane = uPlane
+    self.crPlane = vPlane
+    // Pose + projection: the same capture ColorSampler does at init.
+    let cam = frame.camera
+    let res = cam.imageResolution
+    self.cameraPositionWorld = SIMD3<Float>(cam.transform.columns.3.x,
+                                            cam.transform.columns.3.y,
+                                            cam.transform.columns.3.z)
+    let camCopy = cam
+    self.projectPoint = { p in
+      let pt = camCopy.projectPoint(p, orientation: .portrait, viewportSize: res)
+      let u = Float(pt.x) / Float(res.width)
+      let v = Float(pt.y) / Float(res.height)
+      if u < 0 || u > 1 || v < 0 || v > 1 { return nil }
+      return CGPoint(x: CGFloat(u), y: CGFloat(v))
+    }
+  }
+
+  /// The colour this frame gives a world point — only when the point projects
+  /// INSIDE the image AND faces the camera (the same facing rule `bestColor`
+  /// applies); nil otherwise, so the caller keeps its own fallbacks.
+  func color(atWorld p: SIMD3<Float>, normal n: SIMD3<Float>) -> (UInt8, UInt8, UInt8)? {
+    guard let uv = projectPoint(p) else { return nil }
+    let toCam = cameraPositionWorld - p
+    let dist = simd_length(toCam)
+    if dist < 1e-4 { return nil }
+    if simd_dot(n, toCam / dist) <= 0.05 { return nil } // camera sees the back
+    return sampleYCbCr(u: Float(uv.x), v: Float(uv.y))
+  }
+
+  /// Read the reduced planes at a normalized (0..1) position — the BT.601
+  /// full-range conversion ColorSampler uses, verbatim.
+  private func sampleYCbCr(u: Float, v: Float) -> (UInt8, UInt8, UInt8) {
+    let px = Int(u * Float(width - 1))
+    let py = Int(v * Float(height - 1))
+    let yVal = Float(yPlane[py * width + px])
+    let cIdx = (py / 2) * (width / 2) + px / 2
+    let cb = Float(cbPlane[cIdx]) - 128
+    let cr = Float(crPlane[cIdx]) - 128
     let r = yVal + 1.402 * cr
     let g = yVal - 0.344136 * cb - 0.714136 * cr
     let b = yVal + 1.772 * cb
