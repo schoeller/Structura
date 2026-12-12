@@ -459,3 +459,17 @@ How it decides:
 
 The two tolerances, the confidence floor and the age limit are starting
 values. None of them has been measured on a device.
+
+## The splat seed as an export row — 2026-12-12
+
+The viewer's export sheet offers the captured cloud as one extra row,
+"Gaussian splat seed (untrained)": the captured point set written in the
+3DGS PLY layout by the existing `encodeSeedPly`, shared as a local file
+`<scan>-splat-seed.ply` through the same system share sheet as the other
+formats — no network, no photo library, no location ask (the seed carries
+no GPS). The row is enabled only when the scan has a captured cloud (the
+same gate as LAS) and greys out otherwise; its sub-text states plainly
+that the file is not a trained splat and needs training on a computer.
+The PLY header already says "untrained" and is unchanged, as are all
+other exports. The capture screen's separate unsaved-scan sheet is
+untouched.

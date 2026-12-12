@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../mesh/splat.dart';
 import '../model/scan.dart';
 import 'exporters.dart';
 import 'gltf_exporter.dart';
@@ -141,6 +142,59 @@ class ExportService {
       }
     }
     await Gal.putImageBytes(pngBytes, album: album);
+  }
+
+  // ── the untrained Gaussian splat seed ──────────────────────────────────────
+
+  /// The export-sheet label for the splat seed row. "(untrained)" is the
+  /// point: the file is the captured point set in the 3DGS file format, not
+  /// a trained radiance field — it must never read as a finished or
+  /// photorealistic capture.
+  static const String seedLabel = 'Gaussian splat seed (untrained)';
+
+  /// The seed row's always-on sub-text, in plain words: what the file is,
+  /// what it is not, and what it still needs.
+  static const String seedSubtitle = 'The captured point set in the splat '
+      'file format — not a trained splat. It needs training on a computer.';
+
+  /// The honest reason the seed row is disabled for [scan], or null when the
+  /// captured cloud can be seeded from. Same gate as LAS: the seed IS the
+  /// captured points, so without a cloud there is nothing to write — the
+  /// sheet greys the row out with this reason.
+  static String? seedDisabledReason(Scan scan) =>
+      (scan.pointCloud == null || scan.pointCloud!.isEmpty)
+          ? 'No points in this scan'
+          : null;
+
+  /// Write the untrained Gaussian splat seed ([SplatExporter.encodeSeedPly])
+  /// to a temp file named `<scan>-splat-seed.ply` and return its path.
+  ///
+  /// Throws a typed [ExportException] on a scan with no points, so a caller
+  /// that bypassed the sheet's greyed-out row gets an honest, toastable
+  /// failure — never an empty "seed" file.
+  Future<String> writeSeedToFile(Scan scan) async {
+    if (seedDisabledReason(scan) != null) {
+      throw const ExportException(
+        'No points in this scan — nothing to seed a splat from.',
+      );
+    }
+    final dir = await getTemporaryDirectory();
+    final safe = scan.name.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    final path = p.join(dir.path, '$safe-splat-seed.ply');
+    await File(path).writeAsBytes(SplatExporter.encodeSeedPly(scan));
+    return path;
+  }
+
+  /// Share the untrained seed through the same system share sheet as the
+  /// other formats. A local file only: no network, no upload, no photo
+  /// library. The seed carries no GPS position, so there is no location ask.
+  Future<void> shareSeedPly(Scan scan) async {
+    final path = await writeSeedToFile(scan);
+    await Share.shareXFiles(
+      [XFile(path, mimeType: ExportFormat.ply.mimeType)],
+      subject: '${scan.name} — Structura export '
+          '(Gaussian splat seed, untrained)',
+    );
   }
 
   /// A convenience list of formats to offer in the UI, in a sensible order.
