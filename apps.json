@@ -13,6 +13,15 @@
       "screenshotURLs": [],
       "versions": [
         {
+          "version": "0.15.8",
+          "build": "40",
+          "date": "2026-12-12T00:00:00Z",
+          "size": "8241286",
+          "downloadURL": "https://github.com/schoeller/Structura/releases/download/v0.15.8/Structura-ios-unsigned.ipa",
+          "sha256": "a163c03ab761011d8682e6cfbbf1969472cafce412504975d3d080e376488014",
+          "minOSVersion": "14.0"
+        },
+        {
           "version": "0.15.7",
           "build": "39",
           "date": "2026-12-12T00:00:00Z",
