@@ -743,3 +743,20 @@ line are built for the day the iPhone plugin writes a `poses` array into the
 finish result. Nothing merges the loop, nothing corrects geometry. Because
 no iPhone or Android scan stores poses today, the Report tab and the PDF
 print no loop-seam line for any real scan at this time.
+### R30 — Absolute coverage guidance measures cell evidence, never invents it
+**Decided by the owner's plan (I04).** The capture screen gains an absolute
+coverage line fed only by data native already delivers. Cell states come from
+measured evidence: well-observed = re-observation in ≥ 2 delivered geometry
+batches (a CHOICE — camera poses are not handed to Dart, so "two viewing
+directions / two distances" is NOT computable); stale = tracking was lost at
+or after the cell's last observation (DERIVED from the delivered typed
+state), or the cell went unrefreshed for 90 frames (a CHOICE, ≈3 s at
+~30 fps). Shares count the stored bounding volume, an honest lower bound.
+The memory warning exists ONLY where the fused grid fill is delivered
+(Android `voxelFill`/`voxelCapReached` at the HUD's 0.8 bar); with no
+delivered value there is NO memory warning, never a guess. Scene-size warns
+strictly past the preset's depth range mirrored from native settings
+(room/outdoor 12 m, object 2.5 m). Shares travel under the report metrics'
+named `coverage` key; old scans show no coverage rows. The live-fit verdict
+is never changed — a contradiction with the shares is reported beside it.
+Coverage colour stays an explicit alternative (R19 unchanged).

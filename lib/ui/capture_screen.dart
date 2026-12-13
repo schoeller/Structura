@@ -13,8 +13,10 @@ import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import '../capture/capture_channel.dart';
 import '../capture/capture_preset.dart';
+import '../capture/coverage.dart';
 import 'coverage_bars.dart';
 import 'coverage_compass.dart';
+import 'coverage_guidance.dart';
 import 'capture_setup_sheet.dart'
     show accessDeniedSnackBarDuration, openSettingsSnackBarAction;
 import 'export_location_sheet.dart';
@@ -306,6 +308,20 @@ CaptureStatusKind? captureStatusKindFromState(String? state) => switch (state) {
       'paused' => CaptureStatusKind.paused,
       'error' => CaptureStatusKind.error,
       _ => null, // "busy", null, or a name this build doesn't know
+    };
+
+/// The tracking state in words for the absolute-coverage guidance line (I04)
+/// — the same facts the status chip shows, as lower-case words that read
+/// inside a `·`-separated sentence. Pure; unit-testable without widgets.
+String coverageTrackingWords(CaptureStatusKind kind) => switch (kind) {
+      CaptureStatusKind.starting => 'starting',
+      CaptureStatusKind.recording => 'tracking ok',
+      CaptureStatusKind.limitedTracking => 'limited tracking',
+      CaptureStatusKind.trackingLost => 'tracking lost',
+      CaptureStatusKind.waitingForDepth => 'waiting for depth',
+      CaptureStatusKind.paused => 'paused',
+      CaptureStatusKind.finishing => 'finishing',
+      CaptureStatusKind.error => 'error',
     };
 
 /// Pure mapping from a raw native status line (the `status(...)` strings in
@@ -603,6 +619,43 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// one-line grid warning via [voxelGridWarning].
   double? _voxelFill;
   bool _voxelCapReached = false;
+
+  /// Absolute coverage (I04): the measured cell evidence, fed from every
+  /// world-space geometry batch the events deliver (`incrementalMesh`, and
+  /// the live-fit snapshots' `livePoints`). Null until the first batch —
+  /// nothing measured, nothing claimed. The grid's staleness rules read the
+  /// events' frame count and typed tracking state.
+  final CoverageGrid _coverageGrid = CoverageGrid();
+  CoverageSummary? _absoluteCoverage;
+
+  /// The latest event's frame count — the "now" the staleness rules compare
+  /// against (and the `currentFrame` of the summary computed from it).
+  int _lastFrameCount = 0;
+
+  /// Feed one event's geometry into the absolute-coverage grid and refresh
+  /// the summary. Both delivered streams are world-space XYZ float triples:
+  /// the decimated incremental mesh and (flag ON) the live-fit snapshots.
+  /// A typed tracking loss in this event is recorded FIRST, so the summary
+  /// computed from it already carries the staleness. Nothing here touches
+  /// geometry or guidance steering — measurement only.
+  void _updateAbsoluteCoverage(CaptureEvent e) {
+    final kind = captureStatusKindFromState(e.state);
+    if (kind == CaptureStatusKind.trackingLost ||
+        kind == CaptureStatusKind.limitedTracking) {
+      _coverageGrid.markTrackingLost(e.frameCount);
+    }
+    final mesh = e.incrementalMesh;
+    if (mesh != null && mesh.positions.isNotEmpty) {
+      _coverageGrid.addVertices(mesh.positions, frameCount: e.frameCount);
+    }
+    final live = e.livePoints;
+    if (live != null && live.length >= 3) {
+      _coverageGrid.addVertices(live, frameCount: e.frameCount);
+    }
+    _lastFrameCount = e.frameCount;
+    _absoluteCoverage = _coverageGrid.summary(currentFrame: _lastFrameCount);
+  }
+
 
   // ── live object fitting (Phase 2; only when the preset opted in) ──────────
 
@@ -1036,6 +1089,11 @@ class _CaptureScreenState extends State<CaptureScreen>
     _cameraYawDeg = 0;
     _voxelFill = null;
     _voxelCapReached = false;
+    // Absolute coverage (I04): the dead session's cell evidence must never
+    // leak into this one.
+    _coverageGrid.clear();
+    _absoluteCoverage = null;
+    _lastFrameCount = 0;
     // A retry is a FRESH scan generation: the live fit's objects, verdict
     // and enough-moment belong to the dead session and must never leak.
     _liveSeqGate.reset();
@@ -1293,6 +1351,9 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (e.floorCoverage != null) _floorCoverage = e.floorCoverage!;
       if (e.ceilingCoverage != null) _ceilingCoverage = e.ceilingCoverage!;
       if (e.cameraYawDeg != null) _cameraYawDeg = e.cameraYawDeg!;
+      // Absolute coverage (I04): feed the cell grid from the geometry this
+      // event delivered, then recompute the shares. Measurement only.
+      _updateAbsoluteCoverage(e);
       // Voxel-grid headroom: kept only when reported (keys are absent on
       // iOS / older builds) so the last known state stays honest otherwise.
       if (e.voxelFill != null) _voxelFill = e.voxelFill!;
@@ -1988,6 +2049,11 @@ class _CaptureScreenState extends State<CaptureScreen>
           'colourCbOffset': m.colourCbOffset,
           'colourCrOffset': m.colourCrOffset,
         },
+        // Absolute coverage (I04): the three measured shares of the stored
+        // cells at the last event, under the named `coverage` key the report
+        // parses back. Absent when no geometry was ever delivered.
+        if (_absoluteCoverage != null)
+          'coverage': _absoluteCoverage!.toReportJson(),
       });
     } else if (_liveVectorize ||
         (_colourNeutralise && scan.mesh.hasColors)) {
@@ -2002,6 +2068,9 @@ class _CaptureScreenState extends State<CaptureScreen>
           'liveFitEnoughSeconds': _liveEnoughSeconds,
         if (_stabilisedSeconds != null)
           'stabilisedSeconds': _stabilisedSeconds,
+        // Absolute coverage (I04), same named key as above.
+        if (_absoluteCoverage != null)
+          'coverage': _absoluteCoverage!.toReportJson(),
         if (_colourNeutralise && scan.mesh.hasColors)
           ...ColourNeutralisation.measured.toMetricsJson(),
       });
@@ -2867,6 +2936,16 @@ class _CaptureScreenState extends State<CaptureScreen>
                           floorCoverage: _floorCoverage,
                           ceilingCoverage: _ceilingCoverage,
                           cameraYawDeg: _cameraYawDeg,
+                          // Absolute coverage (I04): the measured shares +
+                          // goals + tracking words + the two warnings, under
+                          // the bars. Null until geometry was delivered.
+                          absoluteCoverage: _absoluteCoverage,
+                          trackingWords: coverageTrackingWords(chip),
+                          voxelFill: _voxelFill,
+                          voxelCapReached:
+                              (_voxelFill != null || _voxelCapReached)
+                                  ? _voxelCapReached
+                                  : null,
                         ),
                       ),
                     ),
@@ -3352,6 +3431,10 @@ class _DetailsPanel extends StatelessWidget {
     this.floorCoverage = 0,
     this.ceilingCoverage = 0,
     this.cameraYawDeg = 0,
+    this.absoluteCoverage,
+    this.trackingWords = 'tracking ok',
+    this.voxelFill,
+    this.voxelCapReached,
   });
 
   final CaptureMode mode;
@@ -3430,6 +3513,21 @@ class _DetailsPanel extends StatelessWidget {
   final double ceilingCoverage;
   final double cameraYawDeg;
 
+  /// Absolute coverage (I04): the measured cell shares, shown under the bars
+  /// as `Covered N% · floor goal F% / ceiling goal C% · tracking words` plus
+  /// the active scene-size / grid-memory warnings. Null before the first
+  /// delivered geometry — nothing measured, nothing shown.
+  final CoverageSummary? absoluteCoverage;
+
+  /// The tracking state in words for that line (see [coverageTrackingWords]).
+  final String trackingWords;
+
+  /// The delivered fused-grid fill (0..1) and hard-cap state — the memory
+  /// warning's only permitted inputs. Null when the build doesn't deliver
+  /// them: no memory warning is shown then, never a guess.
+  final double? voxelFill;
+  final bool? voxelCapReached;
+
   @override
   Widget build(BuildContext context) {
     return ConstrainedBox(
@@ -3492,6 +3590,20 @@ class _DetailsPanel extends StatelessWidget {
                   cameraYawDeg: cameraYawDeg,
                 ),
               ),
+              // Absolute coverage (I04): the measured shares, floor/ceiling
+              // goals, tracking words and warnings — under the bars, in the
+              // same panel scale. Absent until geometry was delivered.
+              if (absoluteCoverage != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: CoverageGuidanceLine(
+                    summary: absoluteCoverage!,
+                    trackingWords: trackingWords,
+                    mode: mode,
+                    voxelFill: voxelFill,
+                    voxelCapReached: voxelCapReached,
+                  ),
+                ),
               // The camera-image switch, first of the three: the default-OFF
               // master for what the view shows at all. Toggling flips the
               // native background pass live and persists the choice.
