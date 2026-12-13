@@ -18,7 +18,7 @@
 ## A. Capture (get the data)
 | Capability | Structura | Notes | Validation |
 |---|---|---|---|
-| LiDAR mesh (rooms/objects) | 🟡 | Runs on an iPhone 15 Pro (owner, 2026-12-12): tracking without loss, plane fitting and export work; the latest phone-tested build is v0.15.7 — the v0.15.6–v0.15.9 fixes are not phone-confirmed. Open: per-face classes not read; ceiling often under-scanned; weak planes doubtful (marked since v0.15.6) | phone-tested (iPhone 15 Pro, v0.15.7) |
+| LiDAR mesh (rooms/objects) | 🟡 | Runs on an iPhone 15 Pro (owner, 2026-12-12): tracking without loss, plane fitting and export work; the owner last reported on v0.15.7 (camera image hidden, switch works); the features of v0.15.6 and the fixes of v0.15.8 and v0.15.9 (colours, thinning) are not phone-confirmed. Open: per-face classes not read; ceiling often under-scanned; weak planes doubtful (marked since v0.15.6) | phone-tested (iPhone 15 Pro, v0.15.7) |
 | Depth point cloud + confidence | 🟡 | Native iOS depth cloud is last-frame; the saved processed cloud is whole-mesh-derived and confidence-free (`ScanProcessor` stores the processed mesh's vertex set). Raw capture clouds stay diagnostic artifacts (`raw_*`); mesh vertices are not independent LiDAR returns | phone-tested (iOS v0.15.7; Android v0.11.0) |
 | **Photo mode (photogrammetry)** | ⬜ | RealityKit `PhotogrammetrySession` → textured USDZ; far more detail than LiDAR for objects. On-device iPhone support not verified | unverified (planned) |
 | **Face/bust mode (front TrueDepth)** | ⬜ | structured-light depth, close range | unverified (planned) |
