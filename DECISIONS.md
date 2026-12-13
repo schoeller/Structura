@@ -688,3 +688,38 @@ byte-identical to before, and scans predating the feature read as "as
 seen" (absent flag = off). Where the estimate WAS applied, the scan record,
 the review bundle (scan.json, report.json, README), the Report tab and the
 PDF state that the colours are neutralised by estimate, with the offset.
+
+### R28 — PTS point-cloud export carries its provenance in a trailing comment block; LAS keeps its one spec fix; LAZ is not built
+I08 (open-format interoperability). PTS (the Leica text family) joins the
+export sheet (`lib/export/pts_exporter.dart`): count line, then
+`x y z intensity [r g b]` in metres — intensity is the cloud's confidence
+scaled to 0–255 when the cloud carries the buffer and **0** when it does not
+(PTS family convention: Open3D's own writer emits 0.0; the comment block
+states `intensity: none`), colour columns only when the cloud has colours
+(readers detect the column layout from the first data line). The plan asked
+for the provenance (unit, colour, origin) in "header comment lines"; it is
+written as a `//` comment block AFTER the points instead, on reader
+evidence: Open3D's PTS reader (verified against the installed 0.20.0)
+rejects ANY line between the count and the points, while CloudCompare's
+ASCII `.pts` filter skips `//` lines anywhere — a header block makes the
+file unreadable in the one independent reader available here, and "other
+programs read the files correctly" outweighs comment placement. Unknown
+origin: no origin line, rest byte-identical. No geotag: PTS has no CRS slot.
+One change to an existing format, wrong against the published spec:
+`lib/export/las_exporter.dart` writes the geotagged file's OGC WKT CRS VLR
+payload now as a NULL-TERMINATED string (LAS 1.4 R15 §3.2.2 "shall be a
+null-terminated string"); untagged exports are byte-identical. The rest of
+the LAS 1.4 output was audited against the spec by header offset and read
+back with laspy 2.7.0 — no other deviation found (the GPS-time bit stays 0:
+legal, the spec leaves the meaning to the bit and our time is 0.0 either
+way). LAZ (compressed LAS) is NOT built and no `.laz` name is ever written:
+LAZ is LASzip's chunked adaptive-arithmetic coding of separated point-record
+dimensions with an indexed chunk table — a decoder-compatible encoder is a
+large, numerically exact implementation needing verification against real
+laszip/lazrs decoders, which this task does not have; it needs a Dart (or
+FFI/platform-channel) LASzip codec plus those decoders in CI. Round-trips:
+files were read back with laspy 2.7.0 and open3d 0.20.0 (independent
+open-source readers installed from PyPI into the project venv) — both parse
+the output correctly; no commercial reader (LAStools, CloudCompare, PDAL,
+Cyclone) exists on this machine, and CloudCompare/Open3D acceptance above
+rests on their published sources.

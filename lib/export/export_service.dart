@@ -15,6 +15,7 @@ import 'gltf_exporter.dart';
 import 'ifc_exporter.dart';
 import 'e57_exporter.dart';
 import 'las_exporter.dart';
+import 'pts_exporter.dart';
 
 /// Turns a [Scan] into a file in the chosen format, then hands it to the system
 /// share sheet or saves it to the photo library. This is where "shareable to
@@ -114,9 +115,10 @@ class ExportService {
             : null;
       case ExportFormat.e57:
       case ExportFormat.las:
-        // LAS is points-only by definition. A meshed scan without a stored
-        // cloud still has vertex geometry, but LAS wants the dense cloud —
-        // only offer it when the cloud exists.
+      case ExportFormat.pts:
+        // LAS and PTS are points-only by definition. A meshed scan without a
+        // stored cloud still has vertex geometry, but both want the dense
+        // cloud — only offer them when the cloud exists.
         final hasCloud = scan.pointCloud != null && !scan.pointCloud!.isEmpty;
         return hasCloud ? null : 'No points in this scan';
     }
@@ -180,6 +182,24 @@ class ExportService {
   }
 
   static String _count(int n, String noun) => '$n $noun${n == 1 ? '' : 's'}';
+
+  /// The export sheet's summary line for the PTS point cloud: how many points
+  /// are written and where the saved cloud comes from — e.g. "PTS: 84,412
+  /// points, cloud origin: fused-depth". Null for every other format and for
+  /// scans without points (the row shows its disabled reason instead). A scan
+  /// with no recorded origin gets only the count: unknown stays unknown,
+  /// nothing is guessed (the same rule as the PLY origin comment).
+  static String? ptsExportSummary(Scan scan, ExportFormat format) {
+    if (format != ExportFormat.pts) return null;
+    final cloud = scan.pointCloud;
+    final count =
+        (cloud != null && cloud.count > 0) ? cloud.count : scan.mesh.vertexCount;
+    if (count == 0) return null;
+    final origin = scan.pointCloudOrigin;
+    return origin == null
+        ? 'PTS: $count points'
+        : 'PTS: $count points, cloud origin: ${origin.wireName}';
+  }
 
   /// Export + open the system share sheet (send to any app / AirDrop / Files).
   /// [includeLocation] and [includeDoubtful] are passed through to
@@ -285,6 +305,7 @@ class ExportService {
         ExportFormat.stl,
         ExportFormat.dxf,
         ExportFormat.las,
+        ExportFormat.pts,
         ExportFormat.e57,
         ExportFormat.ifc,
       ];
@@ -346,6 +367,12 @@ class ExportService {
         // LAS 1.4 point cloud — the surveying/GIS deliverable (CloudCompare,
         // QGIS, LAStools). Points come from the scan's cloud.
         return encodeLasPointCloud(scan);
+      case ExportFormat.pts:
+        // ASCII PTS point cloud — the interchange text form of the Leica PTS
+        // family (opens in CloudCompare, Open3D, Cyclone importers). Points
+        // come from the scan's cloud; the trailing comment block carries the
+        // provenance (unit, colour, intensity, cloud origin).
+        return encodePtsPointCloud(scan);
       case ExportFormat.e57:
         // ASTM E57 point cloud — the exchange format for Cyclone 3DR,
         // CloudCompare and ReCap (the open route into Leica's tools).
