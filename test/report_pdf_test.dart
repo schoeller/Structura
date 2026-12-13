@@ -21,6 +21,8 @@ void main() {
     bool gravityAligned = false,
     ScanLoopInfo? loop,
     ScanCalibration? calibration,
+    List<MeasuredSpan> spans = const [],
+    List<LoopSeamPose>? loopPoses,
   }) =>
       Scan(
         id: 'report-test-1',
@@ -31,6 +33,8 @@ void main() {
         gravityAligned: gravityAligned,
         loop: loop,
         calibration: calibration,
+        spans: spans,
+        loopPoses: loopPoses,
         mesh: MeshData(
           positions: Float32List.fromList(const [
             0, 0, 0, //
@@ -455,6 +459,128 @@ void main() {
     expect(words, contains('verify.'));
     // Android footnote: the diagnostics carry no counters.
     expect(words, contains('Android.'));
+  });
+
+  group('span accuracy rows in the PDF (plan I03)', () {
+    // The same hand-derived numbers as test/accuracy_spans_test.dart: two
+    // control spans fit factor 1.05 exactly; the withheld checks carry
+    // residuals +0.005 m (+0.250%) and -0.410 m (-10.250%), RMS 29.0 cm.
+    final c1 = MeasuredSpan(
+      tapeMeters: 2.100,
+      scanMeters: 2.000,
+      role: SpanRole.control,
+      createdAt: DateTime(2026, 1, 1, 12),
+    );
+    final c2 = MeasuredSpan(
+      tapeMeters: 3.150,
+      scanMeters: 3.000,
+      role: SpanRole.control,
+      createdAt: DateTime(2026, 1, 1, 12, 1),
+    );
+    final k1 = MeasuredSpan(
+      tapeMeters: 2.000,
+      scanMeters: 1.900,
+      role: SpanRole.check,
+      createdAt: DateTime(2026, 1, 1, 12, 2),
+      label: 'door leaf',
+    );
+    final k2 = MeasuredSpan(
+      tapeMeters: 4.000,
+      scanMeters: 4.200,
+      role: SpanRole.check,
+      createdAt: DateTime(2026, 1, 1, 12, 3),
+    );
+
+    test('two control + two withheld spans print the rows and the RMS line',
+        () async {
+      final words = pdfWords(
+        await buildUncompressed(makeScan(spans: [c1, c2, k1, k2])),
+      );
+      // The scale fit and the verdict come from the SAME strings the Report
+      // tab shows (CaptureReport.accuracySpanRows / .accuracyVerdict).
+      for (final w in [
+        'Scale',
+        'fit',
+        '×1.0500',
+        'from',
+        '2',
+        'control',
+        'spans',
+      ]) {
+        expect(words, contains(w), reason: 'missing scale-fit word "$w"');
+      }
+      for (final w in ['Control', 'span', 'tape', '2.100', 'diff', '+0.000']) {
+        expect(words, contains(w), reason: 'missing control word "$w"');
+      }
+      for (final w in [
+        'Check',
+        '(withheld)',
+        '1.900',
+        '+0.005',
+        '(+0.250%)',
+        '(door',
+        'leaf)',
+        '4.200',
+        '-0.410',
+        '(-10.250%)',
+      ]) {
+        expect(words, contains(w), reason: 'missing check word "$w"');
+      }
+      for (final w in ['Checked', 'withheld', 'RMS', '29.0', 'cm.']) {
+        expect(words, contains(w), reason: 'missing verdict word "$w"');
+      }
+    });
+
+    test('fewer than two withheld spans print "not checked" and no RMS',
+        () async {
+      final words =
+          pdfWords(await buildUncompressed(makeScan(spans: [c1, k1])));
+      for (final w in ['Accuracy', 'not', 'checked', 'fewer', 'two']) {
+        expect(words, contains(w), reason: 'missing verdict word "$w"');
+      }
+      // No positive verdict ("Checked with N withheld spans: RMS …") — note
+      // the pre-existing wall-flatness row already contains the word "RMS",
+      // so the absence is pinned on the verdict's own words and number.
+      expect(words, isNot(contains('Checked')));
+      expect(words, isNot(contains('29.0')));
+    });
+
+    test('the loop-seam line appears only when poses are stored', () async {
+      const poses = [
+        LoopSeamPose(x: 0, y: 0, z: 0),
+        LoopSeamPose(x: 0.12, y: 0, z: 0),
+      ];
+      final withSeam =
+          pdfWords(await buildUncompressed(makeScan(loopPoses: poses)));
+      for (final w in [
+        'Loop',
+        'seam',
+        'Ends',
+        'were',
+        '12',
+        'cm',
+        'method:',
+        'first',
+        'vs',
+        'last',
+        'stored',
+        'camera',
+        'pose',
+        '(iPhone',
+        'poses)',
+        '(2',
+        'poses).',
+      ]) {
+        expect(withSeam, contains(w), reason: 'missing seam word "$w"');
+      }
+      // A scan without poses prints no seam line at all — and, sharing the
+      // row builder with every pre-feature scan, no accuracy row beyond the
+      // sections that always existed.
+      final without = pdfWords(await buildUncompressed(makeScan()));
+      expect(without, isNot(contains('seam')));
+      expect(without, isNot(contains('withheld')));
+      expect(without, isNot(contains('×1.0500')));
+    });
   });
 }
 

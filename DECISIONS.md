@@ -740,4 +740,6 @@ pose (iPhone poses)"). DATA SEAM, not built: no build stores per-frame poses
 with an iPhone scan (the STR1 recording is writer-only, no iOS/Dart reader);
 the Dart measurement, model field (`Scan.loopPoses`), persistence and report
 line are built for the day the iPhone plugin writes a `poses` array into the
-finish result. Nothing merges the loop, nothing corrects geometry.
+finish result. Nothing merges the loop, nothing corrects geometry. Because
+no iPhone or Android scan stores poses today, the Report tab and the PDF
+print no loop-seam line for any real scan at this time.

@@ -302,6 +302,20 @@ List<pw.Widget> _reportWidgets(
     for (final span in r.wallSpanSummaries) ('Wall to wall', span),
     ('Loop check', r.loopSummary),
     ('Scale', r.scaleStatus),
+    // Span accuracy check (plan I03): the SAME rows the Report tab shows —
+    // the scale fit, one row per span (role, tape vs scan length, signed
+    // difference in metres and percent) and the verdict ("not checked"
+    // below two withheld spans). Strings come from the shared getters, so
+    // PDF, Report tab and report.json cannot drift apart. Guarded on the
+    // scan carrying spans: a spanless scan then prints exactly the same
+    // Accuracy text as before this feature (its unchecked state is already
+    // stated by the Scale row above).
+    if (r.scaleFit != null)
+      for (final row in r.accuracySpanRows) (row.$1, row.$2),
+    // Loop seam from STORED poses (iPhone data seam): only when a seam was
+    // measurable, with its method stated — the same line the Report tab
+    // shows. No scan stores poses yet, so real reports print no seam line.
+    if (r.loopSeamSummary != null) ('Loop seam', r.loopSeamSummary!),
     (
       'Depth usable (share of tracked time)',
       CaptureReport.formatRatio01(r.depthAvailability),
