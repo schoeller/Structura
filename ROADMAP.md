@@ -92,6 +92,19 @@ Version history, chronological. The validation state is stated per release
   of the saved point cloud, saved scans linked to their recording, and an
   optional colour neutralisation switch. Desktop-tested; NOT run on a phone
 
+- ✅ **v0.15.11** — four changes. (1) PTS point-cloud export with a
+  provenance block, one LAS 1.4 correction, LAZ not built (I08, read
+  back with laspy and Open3D). (2) Check spans withheld from the scale fit
+  and an accuracy verdict in the report and PDF (I03, measurement only;
+  no loop seam is shown because iPhone scans store no camera positions).
+  (3) Coverage guidance during and after a scan: seen, well-observed and
+  stale cells, floor and ceiling goals, tracking state and scene-size
+  warnings (I04; guidance only). (4) A small same-class patch on the floor
+  or ceiling inside the larger surface's footprint is no longer a second
+  level (I07 follow-up; found on the owner's Corridor_2c scan). All
+  four compiled and tested on the desktop; none run on a phone. The floor
+  rule was checked by hand against that one scan and not seen working in
+  a fit reproduced here.
 Feature highlights without a single version:
 
 - ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the
@@ -155,10 +168,10 @@ phone qualification and measurement first, visualisation research last.
    scanned with Dot3D and Structura, three paired runs; report surface-distance
    median/p95, completeness at 5 cm, five known-span errors, repeatability and
    region/ceiling coverage.
-3. ⬜ **I03 — Minimum accuracy assurance**: multiple control/check spans (at
+3. 🟡 **I03 — Minimum accuracy assurance** (check spans and verdict merged in v0.15.11, desktop-tested; not run on a phone; loop seam needs stored poses and is open): multiple control/check spans (at
    least two withheld from calibration) and the loop-seam measurement ported
    to iPhone poses — measurement only, no geometry correction.
-4. ⬜ **I04 — Absolute coverage guidance**: stored surface cells (seen /
+4. 🟡 **I04 — Absolute coverage guidance** (coverage line and warnings merged in v0.15.11, desktop-tested; not run on a phone; iPhone gives no poses and no memory value): stored surface cells (seen /
    well-observed / stale), ceiling/floor goals, tracking state and
    scene-size/memory warnings; coverage colour stays an explicit alternative
    to real colour.
@@ -171,7 +184,7 @@ phone qualification and measurement first, visualisation research last.
 7. 🟡 **I07 — Plane fitting and export gating** (code merged in v0.15.10, desktop-tested on one real scan; not run on a phone; the rest of the item is open): merge coplanar duplicates,
    detect incompatible gravity classes, non-convex outlines; DXF/IFC default
    to firm planes, doubtful only on request on a separate layer.
-8. ⬜ **I08 — Open-format interoperability**: add PTS and LAZ, standardise
+8. 🟡 **I08 — Open-format interoperability** (PTS export and one LAS 1.4 correction merged in v0.15.11, read back with open-source readers; LAZ and tests with commercial readers are open): add PTS and LAZ, standardise
    units/RGB/provenance, round-trip through independent readers; proprietary
    RCS/POD deferred.
 9. ⬜ **I09 — Large-scan envelope**: measure and bound iPhone long-scan memory
