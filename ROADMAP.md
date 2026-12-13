@@ -84,6 +84,14 @@ Version history, chronological. The validation state is stated per release
   bounding box (Room_3 replay: 105,755 of 128,533 points kept where the old
   rule kept 3,988). Desktop-tested; NOT run on a phone
 
+- ✅ **v0.15.10** — six changes from the external review and from the
+  owner's phone test of v0.15.9: thinning of large scans keeps the surface
+  and stays under the triangle limit (v0.15.9 saved 4,995 of 580,972 points
+  on a corridor scan), plane repair (duplicate walls, one floor level,
+  outlines with corners), firm planes by default in DXF and IFC, the origin
+  of the saved point cloud, saved scans linked to their recording, and an
+  optional colour neutralisation switch. Desktop-tested; NOT run on a phone
+
 Feature highlights without a single version:
 
 - ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the
@@ -157,10 +165,10 @@ phone qualification and measurement first, visualisation research last.
 5. ⬜ **I05 — Colour correctness and calibration**: test YCbCr matrix/range,
    transfer function, orientation and exposure with swatches; one colour
    policy for live and saved output.
-6. ⬜ **I06 — Point-cloud provenance and confidence**: preserve source
+6. 🟡 **I06 — Point-cloud provenance and confidence** (origin statement merged in v0.15.10, desktop-tested; the rest of the item is open): preserve source
    metadata, keep raw STC1 diagnostic-only, export the whole processed cloud
    by default, represent absent confidence as absent.
-7. ⬜ **I07 — Plane fitting and export gating**: merge coplanar duplicates,
+7. 🟡 **I07 — Plane fitting and export gating** (code merged in v0.15.10, desktop-tested on one real scan; not run on a phone; the rest of the item is open): merge coplanar duplicates,
    detect incompatible gravity classes, non-convex outlines; DXF/IFC default
    to firm planes, doubtful only on request on a separate layer.
 8. ⬜ **I08 — Open-format interoperability**: add PTS and LAZ, standardise
