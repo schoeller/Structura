@@ -11,7 +11,7 @@ import 'package:structura/mesh/optimize.dart';
 /// 10-bit cluster key) turned the whole cell-size search into a SINGLE sample
 /// whenever stray far geometry inflated the bounding box: a 1.05M-triangle
 /// room scan collapsed to 10k triangles / 5k points (0.9% of its points) —
-/// see DECISIONS R25. These tests pin the contract: an over-budget mesh is
+/// see DECISIONS R26. These tests pin the contract: an over-budget mesh is
 /// reduced only as far as needed to be just under the budget, the search is
 /// deterministic, and the result is never above the budget.
 ///

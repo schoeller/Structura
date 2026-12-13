@@ -224,7 +224,7 @@ class MeshOptimizer {
   /// guess can never ship. (v0.15.9 could ship one: its cell-size floor of
   /// maxDim/1000 turned the search into a single sample whenever stray far
   /// geometry inflated the bounding box — a 1.05M-triangle room collapsed to
-  /// 10k triangles; see DECISIONS R25. The floor now sits at maxDim/2e6, made
+  /// 10k triangles; see DECISIONS R26. The floor now sits at maxDim/2e6, made
   /// legal by the 21-bit-per-axis cluster key, and the search refines from
   /// every starting point.)
   ///
