@@ -2479,8 +2479,8 @@ class _CaptureScreenState extends State<CaptureScreen>
                     ),
                     // The plane deliverables' summary line (R20): how many
                     // planes are written and how many were left out as
-                    // doubtful.
-                    subtitle: _planeExportSummaryText(scan, f),
+                    // doubtful; PTS gets its cloud summary instead.
+                    subtitle: _exportSummaryText(scan, f),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: (cloudOnly && ExportService.formatNeedsMesh(f))
                         ? null
@@ -2506,9 +2506,11 @@ class _CaptureScreenState extends State<CaptureScreen>
   Future<bool?> _askExportIncludeDoubtfulPlanes(ExportFormat f) =>
       askExportIncludeDoubtfulPlanes(context, f);
 
-  /// The summary line under the DXF/IFC rows (R20), null for other formats.
-  Widget? _planeExportSummaryText(Scan scan, ExportFormat f) {
-    final summary = ExportService.planeExportSummary(scan, f);
+  /// The summary line under the DXF/IFC rows (R20) and the PTS cloud row:
+  /// null for other formats.
+  Widget? _exportSummaryText(Scan scan, ExportFormat f) {
+    final summary = ExportService.planeExportSummary(scan, f) ??
+        ExportService.ptsExportSummary(scan, f);
     return summary == null
         ? null
         : Text(summary, style: const TextStyle(fontSize: 11));

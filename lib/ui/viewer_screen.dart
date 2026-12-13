@@ -978,8 +978,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
     final greyed = theme.colorScheme.onSurface.withValues(alpha: 0.38);
     // The plane deliverables' summary line (R20): how many planes are written
     // and how many were left out as doubtful — e.g. "DXF: 6 firm planes; 9
-    // doubtful planes not exported".
-    final summary = ExportService.planeExportSummary(_scan, f);
+    // doubtful planes not exported". The PTS cloud format gets its own
+    // summary: the point count and the cloud's stated origin.
+    final summary = ExportService.planeExportSummary(_scan, f) ??
+        ExportService.ptsExportSummary(_scan, f);
     return ListTile(
       enabled: !disabled,
       leading: Icon(

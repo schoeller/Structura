@@ -411,6 +411,10 @@ void main() {
       final payload = ascii.decode(bytes.sublist(429, 429 + len));
       expect(payload, startsWith('GEOGCS['));
       expect(payload, contains('"EPSG","4979"'));
+      // The spec (LAS 1.4 R15 §3.2.2) requires the WKT VLR data to be a
+      // null-terminated string — the terminator is part of the payload.
+      expect(payload.codeUnitAt(payload.length - 1), 0x00);
+      expect(payload.substring(0, payload.length - 1), endsWith(']]'));
       final off = bd.getUint32(96, Endian.little);
       expect(off, 375 + 54 + len, reason: 'offset to point data skips the VLR');
       expect(bytes.length, off + 3 * 67);

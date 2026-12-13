@@ -38,7 +38,8 @@ import '../model/scan.dart';
 ///    | 38  | 29   | waveform packet fields, zero (no waveform packets) |
 ///
 ///  * VLRs: an OGC Coordinate System WKT record ("LASF_Projection", record id
-///    2112, EPSG:4979) **only** when the scan is geotagged — otherwise no CRS
+///    2112, EPSG:4979, payload a null-terminated string per LAS 1.4 R15
+///    §3.2.2) **only** when the scan is geotagged — otherwise no CRS
 ///    VLR is written and the points stay in the scan's local metres frame.
 ///    Formats 8–10 pair with WKT CRS VLRs (formats 0–5 are the GeoTIFF ones),
 ///    and global-encoding bit 4 (WKT) is set exactly when the VLR is written.
@@ -172,7 +173,10 @@ Uint8List encodeLasPointCloud(Scan scan) {
       _vlr(
         'LASF_Projection',
         2112,
-        ascii.encode(wkt),
+        // The spec (LAS 1.4 R15, §3.2.2) requires the OGC Coordinate System
+        // WKT VLR data to be a null-terminated string — the terminator byte
+        // is part of the payload.
+        ascii.encode('$wkt\x00'),
         'OGC WKT CRS EPSG:4979',
       ),
     );

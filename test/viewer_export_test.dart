@@ -336,7 +336,7 @@ void main() {
       await tester.pumpAndSettle();
     });
 
-    testWidgets('the other rows are unchanged: still exactly the 8 offered '
+    testWidgets('the other rows are unchanged: still exactly the 9 offered '
         'formats, plus the seed row', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -350,7 +350,7 @@ void main() {
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
-      expect(ExportService.offered.length, 8);
+      expect(ExportService.offered.length, 9);
       for (final label in ExportService.offered.map((f) => f.label)) {
         expect(find.text(label), findsOneWidget, reason: '$label still offered');
         expect(tileOf(tester, label).enabled, isTrue);
@@ -593,6 +593,59 @@ void main() {
     });
   });
 
+  group('PTS', () {
+    const row = 'PTS point cloud (.pts)';
+
+    testWidgets('the row shows the point count summary; an unknown origin '
+        'stays unknown', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ViewerScreen(
+            scan: scan()..pointCloudOrigin = PointCloudOrigin.fusedDepth,
+            ar: _StubAr(ArAvailability.supported),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Export'));
+      await tester.pumpAndSettle();
+      final tile = tileOf(tester, row);
+      expect(tile.enabled, isTrue);
+      expect(
+        (tile.subtitle! as Text).data,
+        'PTS: 3 points, cloud origin: fused-depth',
+      );
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('produces an ASCII PTS file: count line, x y z i points, '
+        'trailing provenance', (tester) async {
+      final call = await exportViaSheet(tester, scan: scan(), option: row);
+      final path = (call['paths']! as List).first as String;
+      expect(path, endsWith('.pts'));
+      expect((call['mimeTypes']! as List).first, 'application/octet-stream');
+
+      final text = await readSharedText(tester, path);
+      final lines = text.split('\n');
+      expect(lines.first, '3', reason: 'the PTS count line');
+      // This fixture cloud has no colours → x y z i, 4 columns.
+      expect(lines[1].split(' ').length, 4);
+      expect(double.parse(lines[1].split(' ')[0]), 0);
+      expect(lines[2].split(' ')[0], '1.000000');
+      // The provenance block trails the points (see pts_exporter.dart).
+      final comments = lines.skip(4).where((l) => l.isNotEmpty).join('\n');
+      expect(comments, contains('// Structura point cloud'));
+      expect(comments, contains('// unit: metre'));
+      expect(comments, contains('// colour: none'));
+      expect(comments, contains('// intensity: none'));
+      expect(
+        comments,
+        isNot(contains('// origin:')),
+        reason: 'this fixture scan states no origin',
+      );
+    });
+  });
+
   group('IFC', () {
     testWidgets('IFC4x3 STEP file: ISO-10303-21 wrapper with both planes',
         (tester) async {
@@ -784,11 +837,17 @@ void main() {
     });
 
     testWidgets('a geotagged scan is not asked for a format that carries no '
-        'position (LAS, GLB)', (tester) async {
+        'position (LAS, PTS, GLB)', (tester) async {
       await exportViaSheet(
         tester,
         scan: scan(geo: geo),
         option: 'LAS point cloud (.las)',
+        afterTap: () async => expect(ask, findsNothing),
+      );
+      await exportViaSheet(
+        tester,
+        scan: scan(geo: geo),
+        option: 'PTS point cloud (.pts)',
         afterTap: () async => expect(ask, findsNothing),
       );
       await exportViaSheet(
