@@ -329,6 +329,27 @@ const double duplicateMaxGapMeters = 0.30;
 /// its class. Unvalidated beyond this recording.
 const double surfaceLevelStepMeters = 0.5;
 
+/// A same-class surface that lies WITHIN the footprint of the best-measured
+/// floor (or ceiling), under one [surfaceLevelStepMeters] from its plane and
+/// holding at most this share of its inliers, is not a second level: the
+/// real Corridor_2c scan (v0.15.10) kept a 200-point patch tilted 1.9° INSIDE
+/// the 11,863-point floor, 0.15 m above it, as a second "ground". A level a
+/// person walks on has its own footprint beside or at the edge of the floor
+/// (a step, a platform: the surface rule test keeps those); a low object on
+/// the floor (a rug, a flat-topped piece of furniture) is not a floor either
+/// and reads more honestly as an unclassified plane. A choice of threshold:
+/// the measured patch was 1.7% of its floor.
+const double surfacePatchMaxInlierShare = 0.05;
+
+/// How much of a small patch's measured points must lie inside the larger
+/// surface's rectangle for the patch to count as "within its footprint"
+/// (one rectangle cell of tolerance at the edges). A choice of threshold.
+const double surfacePatchInsideFraction = 0.9;
+
+/// Largest angle between the patch's normal and the floor's (or ceiling's)
+/// for the footprint rule (the measured patch was tilted 1.9°). A choice.
+const double surfacePatchMaxAngleDeg = 25.0;
+
 // ── rectilinear wall outline (L / T shaped walls) ────────────────────────────
 
 /// Grid cell (metres) the wall-outline tracer bins the wall's in-plane
@@ -838,7 +859,7 @@ PlaneFitResult fitPlanes(
   // own object (a second floor seeds the next fit — demoting it would
   // lose the surface the snapshot saw).
   final inconsistentSurfaces = sourcePass == FitSource.finalPass
-      ? _demoteInconsistentSurfaces(drafts)
+      ? _demoteInconsistentSurfaces(drafts, positions, o.voxelSizeMeters)
       : 0;
 
   final objects = <PrimitiveObject>[
@@ -1822,8 +1843,24 @@ bool _isWallCandidateForMerge(
 /// 6,494-point floor. The others are demoted to `unclassifiedPlane` — kept
 /// on the map, never deleted — and the count is reported as
 /// [PlaneFitResult.inconsistentSurfaces]. Returns how many were demoted.
-int _demoteInconsistentSurfaces(List<_ObjectDraft> drafts) {
+///
+/// A second, narrower rule for the case the step above cannot see: a small
+/// same-class surface lying INSIDE the keeper's footprint, under one step
+/// from the keeper's plane ([surfacePatchMaxInlierShare] of its inliers or
+/// fewer) is a patch on the floor, not a level beside it, and is demoted the
+/// same way. The points are read from [positions]; [voxel] is the edge
+/// tolerance of the footprint test.
+int _demoteInconsistentSurfaces(
+  List<_ObjectDraft> drafts,
+  Float32List positions,
+  double voxel,
+) {
   var demoted = 0;
+  void demoteToUnclassified(_ObjectDraft d) {
+    d.cls = VectorClass.unclassifiedPlane;
+    demoted++;
+  }
+
   void arbitrate(VectorClass cls, bool keepHighest) {
     final members = [
       for (final d in drafts)
@@ -1844,9 +1881,27 @@ int _demoteInconsistentSurfaces(List<_ObjectDraft> drafts) {
       if (identical(m, keeper)) continue;
       if ((m.region.centroid.y - keeper.region.centroid.y).abs() >
           surfaceLevelStepMeters) {
-        m.cls = VectorClass.unclassifiedPlane;
-        demoted++;
+        demoteToUnclassified(m);
+        continue;
       }
+      // Under the step: a level of its own unless it is a small patch on
+      // the keeper's surface. Its plane must be near the keeper's plane
+      // (angle and distance; a tilted patch rides one edge on the floor)
+      // and its points must lie within the keeper's footprint.
+      if (m.meshInliers >
+          keeper.meshInliers * surfacePatchMaxInlierShare) {
+        continue;
+      }
+      final planeGap = _planeDistanceOf(keeper.region, m.region.centroid);
+      if (planeGap >= surfaceLevelStepMeters) continue;
+      final cosPatch = math.cos(surfacePatchMaxAngleDeg * math.pi / 180.0);
+      if (m.region.normal.dot(keeper.region.normal).abs() < cosPatch) {
+        continue;
+      }
+      if (!_liesWithinFootprint(m.region, keeper.region, positions, voxel)) {
+        continue;
+      }
+      demoteToUnclassified(m);
     }
   }
 
@@ -1855,6 +1910,53 @@ int _demoteInconsistentSurfaces(List<_ObjectDraft> drafts) {
   return demoted;
 }
 
+/// Distance of [p] from the plane of [r] (the file-wide n·p − d convention).
+double _planeDistanceOf(_Region r, Vector3 p) =>
+    (r.normal.x * p.x + r.normal.y * p.y + r.normal.z * p.z - r.d).abs();
+
+/// Whether at least [surfacePatchInsideFraction] of [patch]'s points lie
+/// inside the rectangle of [surface]'s outline in [surface]'s own plane
+/// axes, each edge widened by [voxel]. Falls back to the outline vertices
+/// when the patch carries no vertex list. Reads only geometry: the patch's
+/// rectangle in its own tilted axes is not used (a tilted patch measures
+/// larger than its true footprint).
+bool _liesWithinFootprint(
+  _Region patch,
+  _Region surface,
+  Float32List positions,
+  double voxel,
+) {
+  final ids = patch.verts.isNotEmpty
+      ? patch.verts
+      : const <int>[];
+  if (ids.isEmpty && patch.outline.isEmpty) return false;
+  var inside = 0;
+  var total = 0;
+  final uMin = surface.uMin - voxel,
+      uMax = surface.uMax + voxel,
+      vMin = surface.vMin - voxel,
+      vMax = surface.vMax + voxel;
+  final t1 = surface.t1, t2 = surface.t2, c = surface.centroid;
+  void count(double x, double y, double z) {
+    final dx = x - c.x, dy = y - c.y, dz = z - c.z;
+    final u = dx * t1.x + dy * t1.y + dz * t1.z;
+    final v = dx * t2.x + dy * t2.y + dz * t2.z;
+    total++;
+    if (u >= uMin && u <= uMax && v >= vMin && v <= vMax) inside++;
+  }
+
+  for (final i in ids) {
+    final k = i * 3;
+    if (k + 2 >= positions.length) return false;
+    count(positions[k], positions[k + 1], positions[k + 2]);
+  }
+  if (total == 0) {
+    for (final p in patch.outline) {
+      count(p.x, p.y, p.z);
+    }
+  }
+  return total > 0 && inside / total >= surfacePatchInsideFraction;
+}
 
 class _Region {
   _Region({

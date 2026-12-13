@@ -201,6 +201,111 @@ void main() {
               'surface level was inconsistent',);
     });
 
+    // A small tilted patch ON the floor: 0.2 m above it at its low edge,
+    // tilted 1.9° like the real Corridor_2c patch (200 points inside an
+    // 11,863-point floor).
+    Builder patchOnFloorScene({
+      required List<double> uAxis,
+      List<double>? origin,
+      int steps = 12,
+    }) {
+      final b = Builder();
+      // 4 × 3 m floor and its ceiling.
+      for (final y in [0.0, 2.5]) {
+        b.grid(
+          origin: [-2, y, -1.5],
+          uAxis: [0.05, 0, 0],
+          vAxis: [0, 0, 0.05],
+          stepsU: 80,
+          stepsV: 60,
+        );
+      }
+      b.grid(
+        origin: origin ?? [-0.3, 0.2, -0.3],
+        uAxis: uAxis,
+        vAxis: [0, 0, 0.05],
+        stepsU: steps,
+        stepsV: 12,
+      );
+      return b;
+    }
+
+    test('a small patch lying on the floor is not a second floor level',
+        () {
+      // 0.6 m × 0.6 m, rising 0.106 m over 0.6 m (10°), its low edge 0.2 m
+      // above the floor: 3.4% of the floor. Tilts at least 5° off the floor
+      // (the merge angle gate) are used: a patch within 5° and over the
+      // floor's footprint is first united with the floor by the
+      // thick-surface merge (max 0.35 m; one ground reporting 0.21 m
+      // thickness), so the level rule never sees it. The real Corridor_2c
+      // patch was only 1.9° off its floor and stayed apart on the phone.
+      final r = fitPlanes(
+        patchOnFloorScene(uAxis: [0.05, 0.0088, 0]).mesh(),
+        const [],
+        scanId: 'patch-on-floor',
+      );
+      final grounds = r.objects.where((o) => o.cls == VectorClass.ground);
+      expect(grounds, hasLength(1),
+          reason: 'a patch inside the floor\'s footprint, under one step '
+              'above its plane and a small share of its points, is not a '
+              'level',);
+      expect(r.inconsistentSurfaces, 1, reason: 'demoted and counted');
+    });
+
+    test('a small surface whose points lie outside the floor stays ground',
+        () {
+      // Same patch, but beside the floor (x from 2.05 m: edge gap 0.05 m).
+      final r = fitPlanes(
+          patchOnFloorScene(
+            uAxis: [0.05, 0.0017, 0],
+            origin: [2.05, 0.2, -0.3],
+          ).mesh(),
+          const [],
+          scanId: 'patch-beside-floor',
+      );
+      final grounds = r.objects.where((o) => o.cls == VectorClass.ground);
+      expect(
+        grounds,
+        hasLength(2),
+        reason: 'outside the footprint it is a level of its own',
+      );
+      expect(r.inconsistentSurfaces, 0);
+    });
+
+    test('a small surface inside the floor at a steep tilt stays ground',
+        () {
+      // The same footprint, but 40° to the floor: not a patch on it.
+      final r = fitPlanes(patchOnFloorScene(uAxis: [0.05, 0.042, 0]).mesh(),
+          const [],
+          scanId: 'patch-steep',
+      );
+      final objects = r.objects
+          .where((o) => o.cls == VectorClass.ground)
+          .length;
+      expect(objects, greaterThanOrEqualTo(1));
+      expect(
+        r.inconsistentSurfaces,
+        0,
+        reason: 'a tilted surface is not removed by the footprint rule',
+      );
+    });
+
+    test('a small surface inside the floor but a step above it is demoted '
+        'by the level rule, not by being inside', () {
+      final r = fitPlanes(
+          patchOnFloorScene(
+            uAxis: [0.05, 0, 0],
+            origin: [-0.3, 0.7, -0.3],
+            steps: 60,
+          ).mesh(),
+          const [],
+          scanId: 'patch-high',
+      );
+      final grounds = r.objects.where((o) => o.cls == VectorClass.ground);
+      expect(grounds, hasLength(1));
+      expect(r.inconsistentSurfaces, 1);
+    });
+
     test('a 0.4 m platform beside the floor is a real level and stays '
         'ground', () {
       final b = Builder();
