@@ -674,6 +674,19 @@ class _ReviewScreenState extends State<ReviewScreen>
               // scans whose colours were neutralised — an "as seen" scan
               // shows no colour row at all, exactly as before the feature.
               if (r.colourSummary != null) _Row('Colour', r.colourSummary!),
+              // Absolute coverage (I04): the three measured shares and the
+              // floor/ceiling goals, only for scans that recorded them —
+              // older scans show no rows at all.
+              if (r.coverageSummary != null)
+                _Row('Coverage', r.coverageSummary!),
+              if (r.coverageGoalsSummary != null)
+                _Row('Coverage goals', r.coverageGoalsSummary!),
+              // The honesty note when the live-fit verdict contradicts the
+              // measured shares — the verdict is reported, not changed.
+            ],
+            children: [
+              if (r.coverageVerdictNote != null)
+                _Note(r.coverageVerdictNote!),
             ],
           ),
           _Section(

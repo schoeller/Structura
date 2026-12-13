@@ -6,6 +6,7 @@ import '../mesh/colour_neutralise.dart' show ColourNeutralisation;
 import '../mesh/regularize.dart'
     show RoomMeasurements, WallSpan, measureRoom, scanPlanesFromObjects;
 import '../mesh/straighten.dart' show straightenedKey;
+import '../vectorize/coverage_verdict.dart' show kVerdictMinSectorCoverage;
 import '../vectorize/plane_objects.dart';
 import '../vectorize/persistence.dart';
 import 'scan.dart';
@@ -52,6 +53,7 @@ class CaptureReport {
     this.colourCbOffset,
     this.colourCrOffset,
     this.recommendations = const <String>[],
+    this.coverageShares,
   });
 
   /// The capture quality the scan actually achieved.
@@ -217,6 +219,13 @@ class CaptureReport {
   /// [noSessionStatsMessage] (see [recommendationsFor]).
   final List<String> recommendations;
 
+  /// Absolute coverage (I04): the three measured shares of the stored cells
+  /// (covered / well-observed / stale, each 0..1), read from the capture
+  /// session's `coverage` process-metrics key. Null for scans captured
+  /// before the feature (and when nothing was measured) — the report then
+  /// shows no coverage row at all, exactly as before.
+  final CoverageShares? coverageShares;
+
   /// The one line shown when no measured trigger fired AND the session
   /// reported statistics — a calm statement about what was checked, not a
   /// claim that everything is perfect.
@@ -340,6 +349,45 @@ class CaptureReport {
   String? get liveProvisionalSummary =>
       liveFitActive ? liveObjectsProvisionalNote : null;
 
+  /// The absolute-coverage row (I04): the three measured shares as text —
+  /// "covered 42% · well-observed 18% · stale 3%". Null when the scan
+  /// carries no coverage shares (flag-era scans, nothing measured) — no row
+  /// is shown, exactly as before the feature. Wording shared by the Report
+  /// tab, the bundle's report.json and the tests.
+  String? get coverageSummary {
+    final c = coverageShares;
+    if (c == null) return null;
+    return 'covered ${formatRatio01(c.covered)} · '
+        'well-observed ${formatRatio01(c.wellObserved)} · '
+        'stale ${formatRatio01(c.stale)}';
+  }
+
+  /// The floor/ceiling goals row (I04): "floor goal 71% / ceiling goal 34%"
+  /// — the same goals the capture guidance shows. Null with [coverageShares].
+  String? get coverageGoalsSummary {
+    final c = coverageShares;
+    if (c == null) return null;
+    return 'floor goal ${formatRatio01(c.floorGoal)} / '
+        'ceiling goal ${formatRatio01(c.ceilingGoal)}';
+  }
+
+  /// The honesty note when the existing live-fit verdict CONTRADICTS the
+  /// measured shares: the fit judged the scan complete while the covered
+  /// share sits below the verdict's own minimum-coverage bar
+  /// ([kVerdictMinSectorCoverage], reused as the comparison bar — named
+  /// reuse, not a new threshold). The verdict is NOT changed; the report
+  /// states the disagreement and lets the shares speak. Null when there is
+  /// no live-fit "enough", no shares, or no contradiction.
+  String? get coverageVerdictNote {
+    final c = coverageShares;
+    if (c == null) return null;
+    if (liveFitEnoughSeconds == null) return null;
+    if (c.covered >= kVerdictMinSectorCoverage) return null;
+    return 'The live fit judged the scan complete while only '
+        '${formatRatio01(c.covered)} of the stored cells hold data — the '
+        'verdict stands; the shares above are the measurement.';
+  }
+
   static String _fmtAccuracy(double m) => m >= 10
       ? m.toStringAsFixed(0)
       : m.toStringAsFixed(m < 1 ? 2 : 1);
@@ -443,6 +491,7 @@ class CaptureReport {
       colourNeutralised: metrics['colourNeutralised'] == true,
       colourCbOffset: _double(metrics['colourCbOffset']),
       colourCrOffset: _double(metrics['colourCrOffset']),
+      coverageShares: CoverageShares.fromMetrics(metrics),
       recommendations: recommendationsFor(
         session: base.session,
         frames: base.frames,
@@ -1089,4 +1138,83 @@ double? _remeasureObjectRmsMm(MeshData mesh, PrimitiveObject o, bool gravity) {
   if (planes.isEmpty || mesh.isEmpty) return null;
   final r = measureRoom(mesh, planes, gravityAligned: gravity);
   return r.planes.isEmpty ? null : r.planes.first.rmsResidualMeters * 1000.0;
+}
+
+/// The absolute-coverage shares (I04) a capture session measured over its
+/// stored cells, stored under the process metrics' named `coverage` key and
+/// surfaced by the Report tab and the bundle's report.json. Parsing is
+/// tolerant: an absent, mistyped or partial key reads as null shares — an
+/// old report (or a corrupt one) loads exactly as before, never throws.
+class CoverageShares {
+  const CoverageShares({
+    required this.covered,
+    required this.wellObserved,
+    required this.stale,
+    required this.floorGoal,
+    required this.ceilingGoal,
+  });
+
+  /// Cells with at least one observation, over the stored cells (0..1).
+  final double covered;
+
+  /// Cells observed in at least two delivered batches, over the stored
+  /// cells (0..1).
+  final double wellObserved;
+
+  /// Cells currently stale (tracking lost since, or long unrefreshed), over
+  /// the stored cells (0..1).
+  final double stale;
+
+  /// Floor layer seen over its footprint extent (0..1); same for the
+  /// ceiling layer (see [CoverageSummary]).
+  final double floorGoal;
+  final double ceilingGoal;
+
+  /// Parse the metrics map's `coverage` entry: {"covered": 0..1,
+  /// "wellObserved": 0..1, "stale": 0..1, "floorGoal": 0..1,
+  /// "ceilingGoal": 0..1}. All five numbers must be present and numeric — a
+  /// partial record is not a measurement, so it reads as absent rather than
+  /// half-claimed.
+  static CoverageShares? fromMetrics(Map<String, dynamic> metrics) =>
+      fromJson(metrics['coverage']);
+
+  static CoverageShares? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final covered = _share(raw['covered']);
+    final wellObserved = _share(raw['wellObserved']);
+    final stale = _share(raw['stale']);
+    final floorGoal = _share(raw['floorGoal']);
+    final ceilingGoal = _share(raw['ceilingGoal']);
+    if (covered == null ||
+        wellObserved == null ||
+        stale == null ||
+        floorGoal == null ||
+        ceilingGoal == null) {
+      return null;
+    }
+    return CoverageShares(
+      covered: covered,
+      wellObserved: wellObserved,
+      stale: stale,
+      floorGoal: floorGoal,
+      ceilingGoal: ceilingGoal,
+    );
+  }
+
+  /// One share: a finite num clamped into 0..1; anything else → null.
+  static double? _share(Object? v) {
+    if (v is! num) return null;
+    final d = v.toDouble();
+    if (d.isNaN || d.isInfinite) return null;
+    return d.clamp(0.0, 1.0).toDouble();
+  }
+
+  /// The bundle's report.json shape — the named `coverage` key verbatim.
+  Map<String, double> toJson() => {
+        'covered': covered,
+        'wellObserved': wellObserved,
+        'stale': stale,
+        'floorGoal': floorGoal,
+        'ceilingGoal': ceilingGoal,
+      };
 }

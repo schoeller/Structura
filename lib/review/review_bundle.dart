@@ -540,6 +540,10 @@ Map<String, dynamic> _reportJson(
               'summary': r.loopSeamSummary,
             },
     },
+    // Absolute coverage (I04): the three measured shares under the named
+    // `coverage` key — present ONLY for scans that recorded them, so older
+    // bundles are byte-identical to before.
+    if (r.coverageShares != null) 'coverage': r.coverageShares!.toJson(),
     // The opt-in colour estimate (ON only): the bundle states plainly that
     // mesh.ply's vertex colours were neutralised by estimate, with the
     // applied chroma offsets. Absent for "as seen" scans.
