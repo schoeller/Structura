@@ -593,3 +593,58 @@ file rejects the save rather than linking `.partial`. Recording-off iOS
 checkpoints and all Android checkpoint/Continue behaviour stay unchanged. A
 checkpoint finalized later by Done also replaces its saved diagnostics with the
 closing finish's diagnostics. No numeric threshold was added.
+
+### R25 — Plane fitting repairs for I07: duplicate-wall merge, one level per surface, bent-ceiling merge, rectilinear wall outlines
+**Decided 2026-12-13, implementing review item I07** (measured against
+private iPhone scans; see the eval tables in the session record):
+
+- **Duplicate walls merge only when the union stays honest.** Two
+  near-vertical patches whose planes are ≤ `duplicateMaxAngleDeg` (12°)
+  apart and ≤ `duplicateMaxGapMeters` (0.30 m) apart at the seam unite
+  into one wall — walls only; for horizontal surfaces a 0.3 m offset is a
+  real level, not a twin. The binding gate is the UNION's re-projected
+  spread ≤ `maxMergedThicknessMeters` (0.50 m), measured after the refit
+  (`_uniteRegions`' `maxSpreadMeters`), with a cheap centroid-offset
+  pre-filter first. Reason: two ~12°-apart corridor wall patches pass the
+  centroid gate yet sit 0.64 m apart at the union's centre — merging them
+  produced a 178 mm-RMS "wall"; a wrong merge is worse than two honest
+  pieces. The gate now applies to EVERY union, coplanar ones included.
+- **One level per surface.** Horizontal patches are grouped by
+  `surfaceLevelStepMeters` (0.5 m): levels within half a step of a bigger
+  level merge into it; a level a full step beyond the nearest bigger one
+  is a phantom (Room_2's 1.0 m ghost floor) and is demoted to
+  `unclassifiedPlane`, counted in the new
+  `PlaneFitResult.inconsistentSurfaces`. Scoped to the FINAL pass only
+  (`sourcePass == FitSource.finalPass`): a live fit is provisional and
+  its warm-start architecture counts on a newly seen parallel plane
+  surviving as its own object — the live_fit warm-start regression
+  ("a second parallel floor is a second plane") pinned this. Deviation
+  from the task's
+  literal "keep the lowest/highest": the BEST-MEASURED member of the
+  closest cluster keeps the class (most inliers; ties → lowest ground /
+  highest ceiling) — Room_2's literal lowest ground is an 866-point
+  phantom at y=−2.04, and literal-keeping would demote the real
+  6,494-point floor at y=−1.49. A step ≤ 0.5 m beside the floor stays
+  its own ground (furniture grade).
+- **Bent ceilings merge through a second tier.** The strict tier (both
+  pieces within the 25° ceiling tolerance of each other, upper half)
+  is now qualified by the PAIR's relative angle; pieces beyond it but
+  both in the top height band within `ceilingMaxBandTiltDeg` (45°) of
+  horizontal — the drift-bent 26–36° fragments the old gate kept apart —
+  merge via the band tier (fold-gap + outline contact), reporting the
+  member planes' spread as thickness. Every union still respects the
+  0.50 m spread cap.
+- **Rectilinear wall outlines replace the hull only when clearly
+  supported.** The inlier footprint is binned into
+  `wallOutlineCellMeters` (0.12 m) cells; the largest 4-connected
+  component (≥ 90% of filled cells) is traced as an axis-aligned
+  polygon, collinear runs merged, one-cell jogs straightened. The trace
+  replaces the hull only when it keeps ≥
+  `wallOutlineMinNotchFraction` (8%) less area than the hull (a genuine
+  notch), stays within the hull + 10%, ≤ 24 vertices, and ≤ 2% of
+  points fall outside with a 1.5-cell grace; rectangles and ambiguous
+  shapes keep the hull. Implementation note: the tracer's direction
+  codes originally used a multiplier of 2 over a 3-valued axis — codes
+  collided, every walk died unclosed and the feature silently fell back
+  to the hull everywhere; found by instrumenting the gates, fixed to a
+  multiplier of 3.

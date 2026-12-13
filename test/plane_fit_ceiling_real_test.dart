@@ -40,9 +40,11 @@ import 'package:vector_math/vector_math_64.dart';
 /// 25° tilt tolerance, so tilt-only classing left them `unclassifiedPlane`.
 /// The height-band rule now finishes the classification: those fragments'
 /// centroids sit in the top 30% of the height range and 27–36° is within
-/// the band's 45° tilt tolerance, so the fixture classes FIVE ceilings
-/// (the ≈87-point ≈23° patch via the exact rule; the four 27–36°
-/// fragments via the band) plus two walls — 7 of 7 objects classed. The
+/// the band's 45° tilt tolerance, so all five ceiling regions class
+/// ceiling (the ≈87-point ≈23° patch via the exact rule; the four 27–36°
+/// fragments via the band) and the one-ceiling merge (review item I07 —
+/// one room, one ceiling) unites them into ONE object reporting the
+/// member planes' spread as its thickness, next to the two walls. The
 /// two smaller evidence patches (131/78 pts ≈ 16/10 points here) fall
 /// below `minRegionPoints` and cannot appear at all. The full-scan
 /// 12–20° patches are covered by the synthetic drift tests below.
@@ -146,7 +148,6 @@ void main() {
       final positions = loadCeilingFixture();
       final mesh = MeshData(positions: positions, indices: Uint32List(0));
       final (boundsMin, boundsMax) = mesh.bounds();
-      final midHeight = (boundsMin.y + boundsMax.y) / 2;
       final heightRange = boundsMax.y - boundsMin.y;
       final ceilingBandBottomY =
           boundsMax.y -
@@ -156,58 +157,36 @@ void main() {
 
       final ceilings =
           r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
-      expect(ceilings, hasLength(5), reason: 'what the fixture yields now: '
-          'the ≈87-point ≈23° patch classes ceiling by the exact tilt rule; '
-          'the four larger fragments fit at 27–36° from horizontal on this '
-          'slice — beyond the exact 25° tolerance — but their centroids sit '
-          'in the top 30% of the height range, so the height-band rule '
-          'classes them ceiling too (a ceiling is the room\'s TOP surface '
-          'even where it slopes)',);
-
-      // The exact-rule patch: within the 25° exact ceiling tolerance.
-      final exact = ceilings
-          .where((o) => tiltFromHorizontal(o.normal) <= 25.0)
-          .toList();
-      expect(exact, hasLength(1));
-      final c = exact.single;
-      expect(c.inlierCount, greaterThanOrEqualTo(80));
+      // Review item I07 (repair plane fitting): pieces of ONE ceiling
+      // merge into ONE object. What the fixture yields now: the five
+      // ceiling regions (the ≈87-point ≈23° patch plus the four larger
+      // fragments the height band classes ceiling) unite through the
+      // ceiling merge — the exact-tilt tier pulls in the ≈23° patch, the
+      // band tier (fold gap, not midpoint gap — bent pieces fold along a
+      // shared edge, where the midpoint gap grows with the fold depth)
+      // pulls in the 27–36° fragments — see [_mergeRule].
+      expect(ceilings, hasLength(1));
+      final c = ceilings.single;
+      expect(
+        tiltFromHorizontal(c.normal),
+        lessThanOrEqualTo(PlaneFitOptions().ceilingMaxTiltDeg),
+        reason: 'the merged refit lands back inside the exact tolerance',
+      );
+      expect(
+        c.inlierCount,
+        greaterThanOrEqualTo(900),
+        reason: 'the merge unions the members\' inliers',
+      );
       expect(
         c.frame.centroid.y,
-        greaterThanOrEqualTo(midHeight),
-        reason: 'upper half of the height range',
+        greaterThanOrEqualTo(ceilingBandBottomY),
+        reason: 'the top band is what classed the bent fragments',
       );
-
-      // The band ceilings: beyond the exact tolerance, inside the top
-      // band, inside the 45° band tilt — and NOT classed by anything
-      // middle-band.
-      final band = ceilings
-          .where((o) => tiltFromHorizontal(o.normal) > 25.0)
-          .toList();
-      expect(band, hasLength(4));
-      for (final o in band) {
-        expect(
-          tiltFromHorizontal(o.normal),
-          lessThanOrEqualTo(PlaneFitOptions.ceilingMaxBandTiltDeg),
-          reason: '${o.inlierCount} pts at '
-              '${tiltFromHorizontal(o.normal).toStringAsFixed(1)}° — '
-              'drift-bent but inside the band tolerance',
-        );
-        expect(
-          o.frame.centroid.y,
-          greaterThanOrEqualTo(ceilingBandBottomY),
-          reason: 'the top band is what classes it — a middle-band '
-              'near-horizontal surface would stay unclassified',
-        );
-      }
-
-      // The full-scan patches at 12–20° are represented here by exactly
-      // one exact-rule ceiling object: report the merge count honestly —
-      // no ceiling pieces merged on the slice (the captured patches have
-      // holes between them, so their outlines do not overlap).
       expect(
-        ceilings.every((o) => o.thicknessMeters == null),
-        isTrue,
-        reason: 'no merge happened on the slice, so no ceiling reports '
+        c.thicknessMeters,
+        isNotNull,
+        reason: 'the merge is a THICK one, so the ceiling reports the '
+            'member planes\' spread — the drift-bent surface\'s honest '
             'thickness',
       );
     });
@@ -232,10 +211,14 @@ void main() {
       // (27–36° from horizontal, centroids in the top 30%) class ceiling
       // via the height band — before the band rule they were the four
       // `unclassifiedPlane` objects this test pinned; the ≈23° patch
-      // classes ceiling via the exact rule; both walls are unchanged.
+      // classes ceiling via the exact rule; and review item I07's
+      // one-ceiling merge unites all five into ONE object (the room's
+      // TOP surface is one ceiling even where drift bent it). Both walls
+      // are unchanged.
       expect(
         r.objects.where((o) => o.cls == VectorClass.ceiling),
-        hasLength(5),
+        hasLength(1),
+        reason: 'five ceiling regions, one merged ceiling',
       );
       expect(
         r.objects.where((o) => o.cls == VectorClass.wall),
@@ -565,13 +548,27 @@ void main() {
       );
     });
 
-    test('pieces tilted 30° apart (beyond the ceiling tolerance) stay '
-        'separate ceilings', () {
+    test('pieces tilted 30° apart (beyond the 25° strict tier) merge via '
+        'the 45° band tier into ONE ceiling', () {
       final (r, _) = buildSplitCeiling(15);
       final ceilings =
           r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
-      expect(ceilings, hasLength(2), reason: '30° of relative drift is '
-          'beyond the ceiling merge tolerance',);
+      expect(ceilings, hasLength(1), reason: 'a 30° relative fold is '
+          'beyond the strict ceiling tolerance but one bent ceiling — '
+          'the band tier merges it (the real recording\'s 26–36° '
+          'fragments stayed doubtful objects before)',);
+      expect(ceilings.single.thicknessMeters, isNotNull,
+          reason: 'the merge is a thick merge and reports its spread',);
+      expect(ceilings.single.thicknessMeters!, greaterThan(0.05));
+    });
+
+    test('pieces tilted 50° apart (beyond the 45° band tier) stay separate '
+        'ceilings', () {
+      final (r, _) = buildSplitCeiling(25);
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(ceilings, hasLength(2), reason: '50° of relative drift is '
+          'beyond every ceiling merge tier',);
       expect(
         ceilings.every((o) => o.thicknessMeters == null),
         isTrue,
