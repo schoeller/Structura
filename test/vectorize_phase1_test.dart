@@ -194,6 +194,19 @@ void main() {
     ];
   }
 
+  /// [fiveClassObjects] with firm support facts (R13: ≥1000 inliers,
+  /// confidence ≥0.25). The room fit's own objects are all doubtful (a few
+  /// dozen points each), and since R20 the CAD/BIM exports write firm planes
+  /// by default — so the class-layer / entity-mapping tests export THESE.
+  List<PrimitiveObject> fiveClassFirmObjects() => [
+        for (final o in fiveClassObjects())
+          PrimitiveObject.fromJson(
+            o.toJson()
+              ..['inlierCount'] = 5000
+              ..['confidence'] = 0.5,
+          ),
+      ];
+
   group('flag ON: process → primitives → sidecar round trip', () {
     late Directory tmp;
     setUp(() async {
@@ -557,7 +570,9 @@ void main() {
   group('DXF outlines', () {
     test('one closed POLYLINE per object on STRUCTURAVECTOR_<CLASS> layers',
         () {
-      final objects = fiveClassObjects();
+      // Firm facts (R13): since R20 only firm objects are exported by
+      // default, so only they ever reach the class layers.
+      final objects = fiveClassFirmObjects();
       final dxf = MeshExporters.encodeDxfVectorObjects(objects);
       // 5 objects → 5 POLYLINE entities; each a closed R12 3D polyline
       // (flag 70 = 9) whose vertices carry the 3D vertex flag 32.
@@ -575,7 +590,7 @@ void main() {
     });
 
     test('scan dispatch: objects win when present, planes otherwise', () {
-      final scan = roomScan(primitives: fiveClassObjects());
+      final scan = roomScan(primitives: fiveClassFirmObjects());
       expect(
         MeshExporters.encodeDxfForScan(scan),
         MeshExporters.encodeDxfVectorObjects(scan.primitives!),
@@ -592,7 +607,8 @@ void main() {
     String text(Scan scan) => ascii.decode(encodeIfcPlanes(scan));
 
     test('each vector object maps to its IFC 4x3 entity', () {
-      final scan = roomScan(primitives: fiveClassObjects());
+      // Firm facts (R13): since R20 only firm objects are exported by default.
+      final scan = roomScan(primitives: fiveClassFirmObjects());
       final t = text(scan);
       // With vector objects present the detected planes are NOT exported as
       // proxies (they would duplicate every surface): only the 1 unclassified

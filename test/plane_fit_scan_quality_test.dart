@@ -203,7 +203,17 @@ void main() {
       ),
     ];
     final dxf = MeshExporters.encodeDxfVectorObjects(objects);
-    expect(dxf, contains('STRUCTURAVECTOR_CEILING'));
+    // R20: the ceiling carries only 100 points, so it stands doubtful and is
+    // OMITTED from the default DXF — the class layer is never written.
+    expect(dxf, isNot(contains('STRUCTURAVECTOR_CEILING')));
+    // On request it is written — but on the separate doubtful layer, never
+    // the class layer (R20).
+    final optedIn = MeshExporters.encodeDxfVectorObjects(
+      objects,
+      includeDoubtful: true,
+    );
+    expect(optedIn, contains('STRUCTURA_DOUBTFUL'));
+    expect(optedIn, isNot(contains('STRUCTURAVECTOR_CEILING')));
     expect(
       vectorSummaryFor(objects),
       // The synthetic ceiling carries only 100 points — thin support, so
@@ -558,7 +568,11 @@ void main() {
       planes: const [],
       primitives: [obj(VectorClass.ground, 0), obj(VectorClass.ceiling, 2.5)],
     );
-    final t = ascii.decode(encodeIfcPlanes(scan));
+    final t = ascii.decode(
+      // R20: the fixture objects carry only 100 points (doubtful), so the
+      // class→entity mapping is exercised on the opted-in export.
+      encodeIfcPlanes(scan, includeDoubtful: true),
+    );
     expect('IFCSLAB('.allMatches(t).length, 2, reason: 'ground + ceiling');
     expect(t, contains('.ROOF.'));
     expect(t, contains("'Ceiling'"));

@@ -58,6 +58,11 @@ extension ExportFormatMeta on ExportFormat {
   bool get isDart => this != ExportFormat.usdz;
 }
 
+/// The one DXF layer the doubtful fitted planes are written on when the
+/// export includes them (R20): a name no firm deliverable uses, so the
+/// doubtful outlines cannot be confused with the firm ones.
+const String dxfDoubtfulLayer = 'STRUCTURA_DOUBTFUL';
+
 /// Pure-Dart mesh/cloud encoders. Each returns bytes ready to write to a file.
 class MeshExporters {
   /// Minimal DXF (R12 ASCII) for the structural planes. Per plane:
@@ -166,6 +171,7 @@ class MeshExporters {
         'STRUCTURAVECTOR_WALL' => 1, // red
         'STRUCTURAVECTOR_SHEETPILE' => 5, // blue
         'STRUCTURAVECTOR_CEILING' => 2, // yellow
+        dxfDoubtfulLayer => 6, // magenta: doubtful planes (opt-in only)
         _ => 6, // magenta: UNCLASSIFIED + anything future
       };
 
@@ -244,10 +250,19 @@ class MeshExporters {
   /// `STRUCTURAVECTOR_<CLASS>`; without them the historical plane export
   /// runs unchanged. Either way the file carries the same HEADER + TABLES
   /// prologue.
-  static String encodeDxfForScan(Scan scan) {
+  ///
+  /// Standing (R20): by default only objects that stand firm — plus objects
+  /// with no standing (provisional live fits, legacy paths) — are written;
+  /// doubtful objects are left out. With [includeDoubtful] the doubtful
+  /// objects are written too, every one of them on the single separate layer
+  /// `STRUCTURA_DOUBTFUL` so they cannot be confused with the firm deliverable.
+  static String encodeDxfForScan(
+    Scan scan, {
+    bool includeDoubtful = false,
+  }) {
     final objects = scan.primitives;
     if (objects != null && objects.isNotEmpty) {
-      return encodeDxfVectorObjects(objects);
+      return encodeDxfVectorObjects(objects, includeDoubtful: includeDoubtful);
     }
     return encodeDxfPlanes(scan.planes);
   }
@@ -257,14 +272,25 @@ class MeshExporters {
   /// in world coordinates on layer `STRUCTURAVECTOR_<CLASS>`
   /// (GROUND/ROAD/WALL/SHEETPILE/CEILING/UNCLASSIFIED). The HEADER + TABLES
   /// prologue defines every layer used. Deterministic, object order.
-  static String encodeDxfVectorObjects(List<PrimitiveObject> objects) {
+  ///
+  /// Standing (R20): doubtful objects ([planeStanding]) are written only when
+  /// [includeDoubtful] is set, and then on the separate `STRUCTURA_DOUBTFUL`
+  /// layer — never on a class layer. Objects without a standing (provisional)
+  /// are written as before, on their class layer.
+  static String encodeDxfVectorObjects(
+    List<PrimitiveObject> objects, {
+    bool includeDoubtful = false,
+  }) {
     final b = StringBuffer();
     final layers = <String>[];
     for (final o in objects) {
-      // Same skip rule as the entity pass below: the LAYER table defines
+      // Same skip rules as the entity pass below: the LAYER table defines
       // exactly the layers this export writes entities on.
       if (o.outline.length < 3) continue;
-      final layer = 'STRUCTURAVECTOR_${vectorClassLayerSuffix(o.cls)}';
+      if (planeStanding(o) == PlaneStanding.doubtful && !includeDoubtful) {
+        continue;
+      }
+      final layer = _dxfObjectLayer(o);
       if (!layers.contains(layer)) layers.add(layer);
     }
     _writeDxfPreamble(b, layers);
@@ -273,7 +299,10 @@ class MeshExporters {
       // The outline is ≥ 3 CCW points by construction; a degenerate (shorter)
       // outline cannot close, so it is skipped rather than written broken.
       if (o.outline.length < 3) continue;
-      final layer = 'STRUCTURAVECTOR_${vectorClassLayerSuffix(o.cls)}';
+      if (planeStanding(o) == PlaneStanding.doubtful && !includeDoubtful) {
+        continue;
+      }
+      final layer = _dxfObjectLayer(o);
       final flat = <double>[];
       for (final p in o.outline) {
         flat..add(p.x)..add(p.y)..add(p.z);
@@ -283,6 +312,14 @@ class MeshExporters {
     b.writeln('0\nENDSEC\n0\nEOF');
     return b.toString();
   }
+
+  /// The DXF layer an object's outline is written on: the doubtful planes'
+  /// single separate layer, the class layer otherwise. (Doubtful objects only
+  /// reach the writers at all when the export includes them.)
+  static String _dxfObjectLayer(PrimitiveObject o) =>
+      planeStanding(o) == PlaneStanding.doubtful
+          ? dxfDoubtfulLayer
+          : 'STRUCTURAVECTOR_${vectorClassLayerSuffix(o.cls)}';
 
   /// Wavefront OBJ of a point cloud: vertices only, no faces (a points-only
   /// scan has none to write). Colours use the common "v x y z r g b" extension.

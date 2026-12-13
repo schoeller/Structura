@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../mesh/splat.dart';
 import '../model/scan.dart';
+import '../vectorize/persistence.dart';
 import 'exporters.dart';
 import 'gltf_exporter.dart';
 import 'ifc_exporter.dart';
@@ -29,10 +30,16 @@ class ExportService {
   /// carry the scan's geotag (E57 `coordinateMetadata`, the IFC `IfcSite`).
   /// It defaults to FALSE — the same opt-in as the PDF report and the review
   /// bundle — and is ignored by every format that never writes a position.
+  ///
+  /// [includeDoubtful] is the per-export choice for the CAD/BIM plane
+  /// deliverables (DXF, IFC): by default only planes that stand firm (R13/R20)
+  /// are written; doubtful fitted planes are written only on request, on
+  /// their own separate layer/property. Ignored by every other format.
   Future<String> writeToFile(
     Scan scan,
     ExportFormat format, {
     bool includeLocation = false,
+    bool includeDoubtful = false,
   }) async {
     final dir = await getTemporaryDirectory();
     final safe = scan.name.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
@@ -61,7 +68,8 @@ class ExportService {
       return result ?? path;
     }
 
-    final bytes = _encode(scan, format, includeLocation: includeLocation);
+    final bytes =
+        _encode(scan, format, includeLocation: includeLocation, includeDoubtful: includeDoubtful);
     final file = File(path);
     if (bytes is String) {
       await file.writeAsString(bytes);
@@ -114,14 +122,80 @@ class ExportService {
     }
   }
 
+  /// True when [scan] carries fitted plane objects that stand doubtful
+  /// (R13/R20) — the planes the CAD/BIM exports (DXF, IFC) leave out by
+  /// default. Drives the per-export doubtful ask: without doubtful planes
+  /// there is nothing to ask about, exactly like the location ask without
+  /// a geotag.
+  static bool hasDoubtfulPlanes(Scan scan) {
+    final objects = scan.primitives;
+    if (objects == null) return false;
+    for (final o in objects) {
+      // Degenerate outlines are never written, on request or not.
+      if (o.outline.length < 3) continue;
+      if (planeStanding(o) == PlaneStanding.doubtful) return true;
+    }
+    return false;
+  }
+
+  /// The export sheet's summary line for the plane deliverables (DXF, IFC):
+  /// how many planes are written and how many were left out as doubtful
+  /// (R20) — e.g. "DXF: 6 firm planes; 9 doubtful planes not exported".
+  /// Null for every other format and for scans with neither fitted objects
+  /// nor detected planes (the row shows its disabled reason instead).
+  ///
+  /// Objects WITHOUT a standing (provisional live fits, legacy paths) are
+  /// written as before, so they are counted in the written planes and named
+  /// "provisional"; scans without fitted objects have no standing at all and
+  /// keep the plain "N planes" line.
+  static String? planeExportSummary(Scan scan, ExportFormat format) {
+    if (format != ExportFormat.dxf && format != ExportFormat.ifc) return null;
+    final tag = format == ExportFormat.dxf ? 'DXF' : 'IFC';
+    final objects = scan.primitives;
+    if (objects != null && objects.isNotEmpty) {
+      var firm = 0, provisional = 0, doubtful = 0;
+      for (final o in objects) {
+        // Degenerate outlines are never written, on request or not.
+        if (o.outline.length < 3) continue;
+        switch (planeStanding(o)) {
+          case PlaneStanding.firm:
+            firm++;
+          case PlaneStanding.doubtful:
+            doubtful++;
+          case null:
+            provisional++;
+        }
+      }
+      final written = [
+        _count(firm, 'firm plane'),
+        if (provisional > 0) _count(provisional, 'provisional plane'),
+      ].join(', ');
+      return doubtful > 0
+          ? '$tag: $written; ${_count(doubtful, 'doubtful plane')} not exported'
+          : '$tag: $written';
+    }
+    // Legacy path: detected planes carry no standing — all are written.
+    if (scan.planes.isEmpty) return null;
+    return '$tag: ${_count(scan.planes.length, 'plane')}';
+  }
+
+  static String _count(int n, String noun) => '$n $noun${n == 1 ? '' : 's'}';
+
   /// Export + open the system share sheet (send to any app / AirDrop / Files).
-  /// [includeLocation] is passed through to [writeToFile] (see there).
+  /// [includeLocation] and [includeDoubtful] are passed through to
+  /// [writeToFile] (see there).
   Future<void> shareToTools(
     Scan scan,
     ExportFormat format, {
     bool includeLocation = false,
+    bool includeDoubtful = false,
   }) async {
-    final path = await writeToFile(scan, format, includeLocation: includeLocation);
+    final path = await writeToFile(
+      scan,
+      format,
+      includeLocation: includeLocation,
+      includeDoubtful: includeDoubtful,
+    );
     await Share.shareXFiles(
       [XFile(path, mimeType: format.mimeType)],
       subject: '${scan.name} — Structura export (${format.label})',
@@ -217,7 +291,12 @@ class ExportService {
 
   // ── encoding dispatch ──────────────────────────────────────────────────────
 
-  Object _encode(Scan scan, ExportFormat format, {bool includeLocation = false}) {
+  Object _encode(
+    Scan scan,
+    ExportFormat format, {
+    bool includeLocation = false,
+    bool includeDoubtful = false,
+  }) {
     final m = scan.mesh;
     switch (format) {
       case ExportFormat.obj:
@@ -252,7 +331,12 @@ class ExportService {
         // of the recognition layer. With fitted vector objects
         // (vectorizePlanes ON) the objects' closed outlines export instead
         // (layers STRUCTURAVECTOR_<CLASS>); the flag OFF path is unchanged.
-        return MeshExporters.encodeDxfForScan(scan);
+        // Doubtful fitted planes are written only on request, on the separate
+        // STRUCTURA_DOUBTFUL layer (R20).
+        return MeshExporters.encodeDxfForScan(
+          scan,
+          includeDoubtful: includeDoubtful,
+        );
       case ExportFormat.las:
         // LAS 1.4 point cloud — the surveying/GIS deliverable (CloudCompare,
         // QGIS, LAStools). Points come from the scan's cloud.
@@ -265,8 +349,13 @@ class ExportService {
       case ExportFormat.ifc:
         // IFC4x3 structural planes — the BIM deliverable (Revit/BlenderBIM/
         // Solibri read IFC via STEP). The IfcSite (the position on Earth)
-        // is written only when the user opted in.
-        return encodeIfcPlanes(scan, includeLocation: includeLocation);
+        // is written only when the user opted in; doubtful fitted planes
+        // likewise only on request, then with their standing property (R20).
+        return encodeIfcPlanes(
+          scan,
+          includeLocation: includeLocation,
+          includeDoubtful: includeDoubtful,
+        );
     }
   }
 
