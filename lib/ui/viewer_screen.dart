@@ -215,12 +215,96 @@ class _ViewerScreenState extends State<ViewerScreen> {
         factor: factor,
         createdAt: DateTime.now(),
       );
+      // The calibrating span is also a CONTROL span of the accuracy check
+      // (plan I03): it takes part in the multi-span scale fit the report
+      // shows. Recording never rescales anything — the correction above is
+      // the calibration's own, unchanged behaviour.
+      _scan.spans = [
+        ..._scan.spans,
+        MeasuredSpan(
+          tapeMeters: reference,
+          scanMeters: measured,
+          role: SpanRole.control,
+          createdAt: DateTime.now(),
+        ),
+      ];
       _lastMeasure = null; // the measurement was consumed by the calibration
       _drift = DeDrift.analyze(_scan.mesh);
     });
     _toast(_scan.calibration!.summary);
     // Persist when this is a saved scan; unsaved (simulated) scans stay
     // in-memory, consistent with the rename behaviour.
+    try {
+      await ScanStore.save(_scan);
+    } catch (_) {
+      // Simulated/unsaved: in-memory only is fine.
+    }
+  }
+
+  /// Record the measured span as a WITHHELD CHECK span of the accuracy
+  /// check (plan I03): measurement only — no calibration, no geometry
+  /// change. The span tests the scale fit that the control spans define;
+  /// with fewer than two of them the report states the accuracy is not
+  /// checked.
+  Future<void> _recordCheckSpan(double measured) async {
+    final controller = TextEditingController();
+    final tape = await showDialog<double>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Record check span'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+                'You measured this span in the scan. Enter its TAPE '
+                'length to record a withheld check span — it is NOT used '
+                'for calibration and does not change the scan; it only '
+                'tests the scale in the report.'),
+            const SizedBox(height: Insets.m),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'Tape length (m)',
+                hintText: 'e.g. 2.415 from a tape measure',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final v = double.tryParse(controller.text.replaceAll(',', '.'));
+              if (v != null && v > 0) Navigator.of(context).pop(v);
+            },
+            child: const Text('Record'),
+          ),
+        ],
+      ),
+    );
+    if (tape == null || tape <= 0 || !mounted) return;
+    setState(() {
+      _scan.spans = [
+        ..._scan.spans,
+        MeasuredSpan(
+          tapeMeters: tape,
+          scanMeters: measured,
+          role: SpanRole.check,
+          createdAt: DateTime.now(),
+        ),
+      ];
+      _lastMeasure = null;
+    });
+    _toast(
+        'Check span recorded (withheld from calibration) — '
+        '${_scan.spans.where((s) => s.role == SpanRole.check).length} '
+        'withheld so far.');
     try {
       await ScanStore.save(_scan);
     } catch (_) {
@@ -374,6 +458,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
                       measured: _lastMeasure!,
                       calibrated: _scan.calibration,
                       onCalibrate: _calibrateScale,
+                      onCheckSpan: _recordCheckSpan,
                     ),
                   ),
               ],
@@ -1206,11 +1291,16 @@ class _CalibrationBar extends StatelessWidget {
     required this.measured,
     required this.calibrated,
     required this.onCalibrate,
+    required this.onCheckSpan,
   });
 
   final double measured;
   final ScanCalibration? calibrated;
   final void Function(double measured) onCalibrate;
+
+  /// Records the measured span as a withheld CHECK span — measurement only,
+  /// no calibration, no geometry change (plan I03).
+  final void Function(double measured) onCheckSpan;
 
   @override
   Widget build(BuildContext context) {
@@ -1238,6 +1328,10 @@ class _CalibrationBar extends StatelessWidget {
             TextButton(
               onPressed: () => onCalibrate(measured),
               child: const Text('Set reference…'),
+            ),
+            TextButton(
+              onPressed: () => onCheckSpan(measured),
+              child: const Text('Check span…'),
             ),
           ],
         ),

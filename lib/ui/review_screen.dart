@@ -642,6 +642,16 @@ class _ReviewScreenState extends State<ReviewScreen>
                 _Row('Wall to wall', span),
               _Row('Loop check', r.loopSummary),
               _Row('Scale', r.scaleStatus),
+              // Span accuracy check (plan I03): control/check spans with
+              // tape vs scan lengths and signed differences, the number of
+              // withheld spans, and the verdict — "not checked" when fewer
+              // than two check spans were withheld. Same rows the PDF
+              // prints.
+              for (final row in r.accuracySpanRows) _Row(row.$1, row.$2),
+              // Loop seam from STORED POSES (iPhone data seam): only when a
+              // seam was measurable, with its method stated. Null on every
+              // scan today — no build stores poses yet.
+              if (r.loopSeamSummary != null) _Row('Loop seam', r.loopSeamSummary!),
               _Row(
                 'Depth usable (share of tracked time)',
                 CaptureReport.formatRatio01(r.depthAvailability),

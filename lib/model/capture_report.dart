@@ -43,6 +43,8 @@ class CaptureReport {
     this.loopDriftMeters,
     this.loopPathMeters,
     this.calibration,
+    this.scaleFit,
+    this.loopSeam,
     this.depthAvailability,
     this.liveFitActive = false,
     this.liveFitEnoughSeconds,
@@ -155,6 +157,17 @@ class CaptureReport {
   /// length in the viewer. Null until then — the scale status says so.
   final ScanCalibration? calibration;
 
+  /// The scale fit over the recorded spans ([Scan.spans]): control spans
+  /// fit the factor, withheld check spans are compared against it. Null
+  /// when the scan carries no spans at all (old scans, nothing measured).
+  final ScaleFit? scaleFit;
+
+  /// The loop-seam measurement computed FROM STORED POSES
+  /// ([Scan.loopPoses]), with its method stated. Null today on every real
+  /// scan — no build writes poses yet (iPhone data seam, see
+  /// [Scan.loopPoses]) — and built for the moment one does.
+  final LoopSeamMeasurement? loopSeam;
+
   /// Depth-available time as a share of tracked time (depthMs / trackingMs,
   /// both > 0) — a MEASURED ratio, labelled as such, never a coverage score.
   /// Null when either side was not reported.
@@ -224,6 +237,13 @@ class CaptureReport {
   /// The scale line when no reference calibration was measured.
   static const String scaleNotCheckedMessage =
       'Scale not checked — measure a known length in the viewer to verify.';
+
+  /// The accuracy-check verdict when fewer than two check spans were
+  /// withheld from the scale fit (none recorded, or only one): the plan
+  /// (I03) says the report states the accuracy is NOT checked rather than
+  /// showing a number.
+  static const String accuracyNotCheckedMessage =
+      'Accuracy not checked — fewer than two check spans withheld.';
 
   /// The Accuracy note when a live-fit scan never reached "enough" — the
   /// honest counterpart of [liveFitSummary]'s reached case.
@@ -412,6 +432,11 @@ class CaptureReport {
       loopDriftMeters: loopClosed ? loop.driftMeters : null,
       loopPathMeters: loopClosed ? loop.pathMeters : null,
       calibration: scan.calibration,
+      scaleFit:
+          scan.spans.isEmpty ? null : ScaleFit.fromSpans(scan.spans),
+      loopSeam: scan.loopPoses == null
+          ? null
+          : LoopSeamMeasurement.fromPoses(scan.loopPoses!),
       depthAvailability: depthUsable,
       liveFitActive: metrics['liveVectorize'] == true,
       liveFitEnoughSeconds: _int(metrics['liveFitEnoughSeconds']),
@@ -609,6 +634,70 @@ class CaptureReport {
     return 'Scale checked against your reference: '
         'measured error $sign${errPct.toStringAsFixed(1)}% (corrected)';
   }
+
+  /// The accuracy-check verdict (plan I03): when fewer than two check spans
+  /// were withheld from the fit, the report states the accuracy is NOT
+  /// checked — never a number off a single withheld span. With two or more,
+  /// it reports how many were withheld and the RMS of their differences.
+  String get accuracyVerdict {
+    final fit = scaleFit;
+    if (fit == null || !fit.checked) return accuracyNotCheckedMessage;
+    return 'Checked with ${fit.checks.length} withheld spans: '
+        'RMS ${(fit.rmsMeters! * 100).toStringAsFixed(1)} cm.';
+  }
+
+  /// "+0.012" / "-0.030" — a signed difference in metres, three decimals,
+  /// explicit sign (the plan asks for the signed check difference).
+  static String _signed3(double v) =>
+      '${v >= 0 ? '+' : ''}${v.toStringAsFixed(3)}';
+
+  /// The span/seam rows for the Accuracy section — the SAME rows the Report
+  /// tab shows (and the PDF prints once wired, like every other Accuracy
+  /// row). Per span: role, tape length, scan length, and for withheld check
+  /// spans the signed difference and the relative difference in percent;
+  /// then the verdict row ([accuracyVerdict]). Scans with no spans produce
+  /// exactly one honest "not checked" row, so old scans change nothing
+  /// except that one line. No accuracy is claimed beyond these numbers.
+  List<(String, String)> get accuracySpanRows {
+    final fit = scaleFit;
+    final rows = <(String, String)>[];
+    if (fit == null) {
+      rows.add(('Accuracy check', accuracyNotCheckedMessage));
+      return rows;
+    }
+    if (fit.controlCount > 0) {
+      final fitRow = (
+        'Scale fit',
+        '×${fit.factor.toStringAsFixed(4)} from ${fit.controlCount} '
+            'control ${fit.controlCount == 1 ? 'span' : 'spans'}',
+      );
+      rows.add(fitRow);
+    }
+    // Every span shows its role, its tape length and its scan length; the
+    // difference is each span's residual under the fitted scale (±0.000 for
+    // a single control span — it defines the fit).
+    for (final s in fit.all) {
+      final role = s.span.role == SpanRole.control
+          ? 'Control span'
+          : 'Check span (withheld)';
+      final label = s.span.label == null ? '' : ' (${s.span.label})';
+      final row = (
+        role,
+        'tape ${s.span.tapeMeters.toStringAsFixed(3)} m · '
+            'scan ${s.span.scanMeters.toStringAsFixed(3)} m · '
+            'diff ${_signed3(s.differenceMeters)} m '
+            '(${_signed3(s.relativePercent)}%)$label',
+      );
+      rows.add(row);
+    }
+    rows.add(('Accuracy check', accuracyVerdict));
+    return rows;
+  }
+
+  /// The loop-seam line for the report: the gap with its method stated, or
+  /// null when no seam was measurable from stored data (the usual case —
+  /// no build stores poses yet; see [Scan.loopPoses]).
+  String? get loopSeamSummary => loopSeam?.summary;
 
   /// "Walls flat within X mm RMS (N planes, M points)" — the worst per-plane
   /// RMS residual across all measured structural planes, with the plane and
