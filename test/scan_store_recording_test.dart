@@ -90,14 +90,21 @@ void main() {
     // The checkpoint flow's shape: the scan was saved WITHOUT a recording
     // path (the checkpoint result never carries one) and the closed
     // recording's path only arrives with the finalizing finish.
-    final scan = scanWithRecording()..recordingPath = null;
+    final scan = scanWithRecording()
+      ..recordingPath = null
+      ..diagnosticsJson =
+          '{"recording":{"framesWritten":10,"bytesWritten":100}}';
     await ScanStore.save(scan);
     final scanDir = Directory('${root.path}/rec-test');
     expect(await ScanStore.linkedRecordingPath(scanDir), isNull);
 
+    const finalDiagnostics =
+        '{"recording":{"framesWritten":20,"bytesWritten":204,'
+        '"appendFailures":0,"closeFailures":0,"complete":true}}';
     await ScanStore.attachRecording(
       'rec-test',
       '${root.path}/recordings/42/frames.str1',
+      diagnosticsJson: finalDiagnostics,
     );
 
     // The exact linkage a save with a recording writes: recording.json,
@@ -108,6 +115,11 @@ void main() {
     );
     final loaded = await ScanStore.load('rec-test');
     expect(loaded.recordingPath, '${root.path}/recordings/42/frames.str1');
+    expect(
+      loaded.diagnosticsJson,
+      finalDiagnostics,
+      reason: 'the closing finish replaces the open-checkpoint counters',
+    );
     expect(
       File('${root.path}/rec-test/scan.json').readAsStringSync(),
       contains('"recordingPath"'),

@@ -3,9 +3,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:structura/capture/capture_channel.dart';
 import 'package:structura/capture/synthetic_scan.dart';
 
-/// `checkpoint` exists only on Android. On a platform without it (iOS) the
-/// channel must fall back to `finish`, so tapping Finish can never lose a
-/// scan with an unhandled MissingPluginException.
+/// Where `checkpoint` is unavailable — including the deliberate iOS answer
+/// while a recorder is open — the channel must fall back to `finish`, so Finish
+/// cannot lose a scan with an unhandled MissingPluginException.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -43,6 +43,7 @@ void main() {
     final result = await CaptureChannel.instance.checkpoint();
     expect(calls, ['checkpoint', 'finish']);
     expect(result.scan.id, 'fallback-scan');
+    expect(result.sessionClosed, isTrue);
   });
 
   test('finish itself still surfaces a missing implementation', () async {
