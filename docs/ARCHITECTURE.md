@@ -1,7 +1,8 @@
 # Structura — Architecture
 
-One Flutter app, two native capture plugins. Everything after capture is shared
-Dart so iOS and Android behave identically.
+One Flutter app, two native capture plugins. Processing, viewing, storage and
+export are shared Dart; capture itself is NOT identical: on iOS the mesh is
+ARKit's own consolidation and only Android runs Structura's TSDF fusion.
 
 ## Data flow
 
@@ -9,8 +10,10 @@ Dart so iOS and Android behave identically.
                  ┌──────────────────────────────────────────────┐
    depth sensor  │  NATIVE plugin  (per platform)               │
    ────────────► │  iOS:    ARKit ARMeshAnchor + sceneDepth      │
+                 │          (ARKit consolidates the mesh; no     │
+                 │          Structura TSDF on iOS)               │
                  │  Android: ARCore Depth API (16-bit depth)     │
-                 │  → fuse frames → mesh + point cloud           │
+                 │          → Structura TSDF fuses frames → mesh │
                  │  → pack as STM1 / STC1 binary blob            │
                  └───────────────┬──────────────────────────────┘
                                  │  MethodChannel "structura/capture"
@@ -55,6 +58,25 @@ The channel only works if the native plugin is **registered**. That happens in:
   `StructuraCapturePlugin(this).register(engine.dartExecutor.binaryMessenger)`
   and registers the `structura/ar_view` platform view through the plugin
   binding.
+
+### iOS capture pipeline and platform differences
+
+iOS does not run the Kotlin fusion. The Swift plugin
+(`StructuraCapturePlugin.swift`) consolidates ARKit's `ARMeshAnchor`s into
+STM1 at finish and emits the same `live*` keys from tracked feature points.
+
+| | iOS (ARKit) | Android (ARCore) |
+|---|---|---|
+| Mesh | ARKit mesh consolidation | Structura TSDF + Surface-Nets |
+| Native point cloud | last camera frame only | vertex set of the whole fused scan |
+| Vertex colour | keyframe ring (≤ 24), BT.601 projected samples | YUV sampled per point in fusion |
+| Live fitting | tracked feature points | decimated snapshot |
+| Loop seam | not measured | `LoopClosureTracker` |
+| Frame recording | STR1 since v0.15.4, ≤ 10 frames/s, not replayable on the phone | STR1, replay in the Android engine |
+| Checkpoint | whole scan on the main thread — can freeze | worker thread |
+
+The iPhone live fit has run on a device (Room_2, owner iPhone 15 Pro);
+overlays and the v0.15.6–v0.15.9 fixes remain unverified on a phone.
 
 ### Android capture pipeline (shipped, v0.3 correctness milestone)
 
@@ -170,17 +192,38 @@ u32`. flags bit0 = normals, bit1 = colors.
 **STC1 (cloud):** `magic u32 | pCount u32 | flags u32 | positions pCount·3 f32 |
 [colors pCount·4 u8] | [confidence pCount f32]`. flags bit0 = colors, bit1 = conf.
 
+## STR1 v4 recordings and provenance
+
+Frame recordings are STR1 **version 4** (per-frame CRC32; v4 appends the seven
+fusion gate settings; v2/v3/legacy layouts still read). The `.meta.json`
+sidecar carries health and linkage; `scan.json` stores `recordingPath` once
+the recording is linked after Done, and deleting the scan deletes a linked
+recording. iPhone recordings use the same format at up to 10 frames/s
+(`test/fixtures/ios_sample.str1` is read by an Android test); replay exists
+only in the Android engine. Geometry provenance is not yet recorded: exports
+do not state whether points come from native depth, fused surfaces or
+processed-mesh vertices. Planned (review 2026-12-13): source metadata
+(`last-frame-depth`, `fused-surface`, `processed-mesh`) carried through
+export; raw STC1 stays diagnostic-only; absent confidence is represented as
+absent, never as zero.
+
 ## Storage + georeferencing (`lib/storage/scan_store.dart`)
 
 Finished scans **auto-save** (simulated scans don't) to one directory per scan
 under `<documents>/scans/<id>/`:
 
 ```
-scan.json    metadata v1: id, name, createdAt, quality, counts, bbox, geo?
-mesh.stm1    MeshCodec.encodeMesh — same codec as the capture channel
-cloud.stc1   MeshCodec.encodeCloud — positions + RGBA colours
-thumb.png    renderScanToPng at save time (best effort)
-scan.geojson sidecar for geotagged scans (RFC 7946 point, lon/lat/alt order)
+scan.json        metadata v1: id, name, createdAt, quality, counts, bbox, geo?,
+                 loop, calibration, diagnostics, and `recordingPath` once a
+                 frame recording is linked to the scan (after Done)
+mesh.stm1        MeshCodec.encodeMesh — same codec as the capture channel
+cloud.stc1       MeshCodec.encodeCloud — the PROCESSED mesh's vertex set
+                 (+ RGBA); no confidence
+raw_mesh.stm1    native finish blobs archived as delivered, when the native
+raw_cloud.stc1   side returns them (Android); diagnostic only
+primitives.json  fitted plane objects (Vectorize Phase 1 sidecar, versioned)
+thumb.png        renderScanToPng at save time (best effort)
+scan.geojson     sidecar for geotagged scans (RFC 7946 point, lon/lat/alt order)
 ```
 
 `list()` reads only `scan.json` (fast home grid); `load()` rebuilds the `Scan`
@@ -196,6 +239,17 @@ clockwise from East) is stored with the position as `ScanGeo`, plus the
 GeoJSON sidecar for map placement. Sensor-only — no network, no Geospatial
 API, accuracy reported honestly (phone GPS ±3–5 m).
 
+## Coordinate frames and georeferencing limits
+
+Scan coordinates live in the platform's AR world frame: gravity-aligned, origin
+at session start. On Android the documented alignment is ARCore-world →
+East-North-Up from the single start heading (`worldYawOffsetDegrees`). The same
+shared Dart geotag records GPS and heading on iPhone, but the ARKit-world yaw
+alignment has not been verified on a device. Limits: one heading sample
+(magnetometer ±3–8° outdoors, worse indoors), GPS ±3–5 m, and nothing
+re-localises during a scan. Positions are honest site context for map
+placement — not a georeferenced coordinate reference and not an accuracy claim.
+
 ## Processing (`lib/mesh/scan_processor.dart` + `optimize.dart`)
 
 **`ScanProcessor` is the stage that turns a RAW capture into a usable scan** — the
@@ -208,12 +262,15 @@ straight to the viewer. Now:
 - The viewer's manual "Optimize" button calls **`ScanProcessor.reclean(mesh)`** —
   the same code path, so behaviour can't drift between the two entry points.
 
-`ScanProcessor` **runs off the UI thread** via `compute()` (a background isolate),
-so a 500k-triangle scan never janks, and it **chooses parameters from the capture
-quality** (LiDAR welds tight + keeps detail; depth-from-motion welds loose + culls
-harder). It reports `ProcessStage` progress for the capture spinner. Covered by
-`test/scan_processor_test.dart` (welds seams, drops speckle, unit normals,
-in-range indices, budget, metadata preserved).
+`ScanProcessor` **runs off the UI thread** via `compute()` (a background
+isolate), and it **chooses parameters from the capture quality**
+(LiDAR welds tight + keeps detail; depth-from-motion welds loose + culls
+harder). Published timings are desktop timings (the v0.15.9 thinning step
+takes about one second on a desktop replay mesh); no phone timing exists.
+Exception: the iPhone checkpoint processes the whole scan on the main thread
+and can freeze the screen. It reports `ProcessStage` progress for the capture
+spinner. Covered by `test/scan_processor_test.dart` (welds seams, drops
+speckle, unit normals, in-range indices, budget, metadata preserved).
 
 `MeshOptimizer` (`optimize.dart`) holds the pure ops the processor runs, in order:
 
@@ -226,6 +283,21 @@ in-range indices, budget, metadata preserved).
 The ops are pure + isolate-safe (no Flutter deps); `ScanProcessor` is the only
 thing that should call them, and it does so on the isolate.
 
+## Accuracy and error model
+
+No real-room accuracy is known: Room_2's room was never independently
+measured. Absolute checks use independent room controls; Dot3D/ARKit
+comparisons are labelled relative comparisons. What exists today: one manual
+reference-distance rescale (viewer; scales mesh, cloud and plane polygons
+together), an Android-only loop-seam measurement, and support measures in the
+report (plane fit residual RMS, wall flatness, tilt). A user-entered span
+checks scale locally; neither it nor a small seam proves scene accuracy, and
+residuals are support measures, not surveyed accuracy. Planned (review
+2026-12-13): multiple control/check spans with at least two withheld from
+calibration, and the seam measurement ported to iPhone poses — measurement
+only, no geometry correction. Plane RMS, self-consistency, coverage or
+agreement with another app must never be reported as real-world accuracy.
+
 ### Vertex color + point cloud (native side)
 
 `finish()` in the iOS plugin now also gives the processor the data it's designed
@@ -235,10 +307,29 @@ confidence-weighted point cloud** from `sceneDepth` (unproject depth pixels →
 world). So STM1 now carries colors (flags bit1) and STC1 is populated — the
 confidence heatmap view and point-cloud export finally have real data.
 
-One platform difference to keep in mind: on the iPhone the point cloud of a
-finished scan is built from the **last camera frame only**, while on Android
-it is the vertex set of the whole fused scan. An iPhone point cloud therefore
-covers only what the camera saw at the end of the scan.
+**Raw versus saved cloud (I06).** Native iOS depth cloud is last-frame; the
+saved processed cloud is whole-mesh-derived and confidence-free:
+`ScanProcessor` stores `pointCloud = cloudFromMesh(processedMesh)` — the
+processed mesh's own vertex set, without confidence — and the native capture
+cloud is archived only as the `raw_cloud.stc1` diagnostic (Android finish).
+Mesh vertices are not independent LiDAR returns, and an absent confidence
+value must not be read as a zero. Planned (review 2026-12-13): source
+metadata (`last-frame-depth`, `fused-surface`, `processed-mesh`) preserved
+through export; raw STC1 stays diagnostic-only.
+
+## Colour management
+
+Vertex colour is camera-derived and illumination-dependent, not calibrated
+appearance. The iOS plugin projects mesh vertices into captured camera images
+(BT.601 YCbCr→RGB) through a ring of at most 24 posed keyframes; since v0.15.8
+live points take colour from the current frame first and from stored views
+only once a surface leaves sight — that fix is compiled, not run on a phone.
+A warm cast was observed on the owner's iPhone, and live and saved colour can
+differ because the saved mesh is coloured from stored views only. Planned
+(review 2026-12-13): test YCbCr matrix/range, transfer function, orientation
+and exposure with swatches; one colour policy for live and saved output;
+record dropped-view/uncoloured counts. Where no view survived, colour is
+absent — not invented.
 
 ## 3D viewport (`lib/ui/mesh_view.dart` + `camera_math.dart`)
 
@@ -282,6 +373,26 @@ for `ExportService.saveRenderToPhotos`.
   on both platforms.
 - E57, IFC and the PDF report of a geotagged scan ask per export whether to
   include the position (default off), like the review bundle.
+- Point-cloud formats: PLY, LAS 1.4 and E57 are built; phone export validation
+  is pending. LAZ and PTS are planned; **no Draco/meshopt and no compressed-LAS
+  support exists** (the LAS writer emits uncompressed LAS 1.4 only).
+- Planned export gating (owner decision, review 2026-12-13): DXF/IFC default
+  to firm planes; doubtful planes only on explicit request and on a separate
+  DXF layer / IFC property. Current behaviour: the firm/doubtful standing is
+  display-time only, and doubtful objects enter every export unchanged.
+
+## Resource limits and checkpoints
+
+No tested large-scan envelope exists — publish only measured limits, never
+"unlimited". Known: at the 1.5-million-voxel cap the Android fusion grid alone
+holds about 148 MB of heap (desktop JVM probe), before extraction. The iPhone
+app retains all mesh anchors, memory grows with scan length, and the
+checkpoint processes the whole scan on the main thread and can freeze the
+screen. iPhone replay does not exist, so long-scan behaviour cannot be
+replayed on the phone. Planned (review 2026-12-13): profile anchor/keyframe/
+encode peaks, move checkpoint snapshots and processing off the main thread,
+avoid duplicate full-mesh buffers, and bound peak memory and checkpoint stalls
+with measured numbers before Append.
 
 ## Native wiring checklist (post-scaffold)
 
@@ -351,6 +462,10 @@ Scan.primitives  (in memory)  ──save──►  primitives.json  (versioned s
 - Every threshold is a named constant documented "unvalidated until
   device-tested" and logged in DECISIONS.md (D1, D2, D4 + the full
   PlaneFitOptions table).
+- Planned export gating (owner decision, review 2026-12-13): DXF/IFC export
+  defaults to firm planes; doubtful objects only on explicit request, on a
+  separate DXF layer / IFC property. Today the standing is display-time only
+  and doubtful objects enter every export (lib/vectorize/persistence.dart).
 
 ## Vectorize Phase 2 — live fit
 
@@ -358,8 +473,10 @@ The second vectorize phase: objects are fitted DURING the scan so the user
 can judge while scanning whether more scanning is needed. It ran on Android
 first and, since v0.14.0, on the iPhone too (`ios/Runner/
 StructuraCapturePlugin.swift` reads the `liveVectorize` start argument and
-emits the same `live*` keys; compiled by CI, never run on a device — only
-the Android path is device-validated). Default OFF
+emits the same `live*` keys). The iPhone live fit has run on a device — the
+owner's Room_2 scan was captured with live fitting on (iPhone 15 Pro,
+v0.15.5–v0.15.7 era); the overlays and the latest fixes remain separately
+unverified on a phone. Default OFF
 via `CapturePreset.liveVectorize` (the setup-sheet switch "Live object
 fitting (experimental)", Room scans). Flag OFF (and every
 event without the `live*` keys) is byte-identical to before.
@@ -423,7 +540,8 @@ provisional objects (sourcePass: live)  ──discarded at finish──
 The third vectorize phase: the Phase 2 provisional objects are DRAWN in the
 capture view as translucent overlays (per-class colours, opacity following
 confidence), on Android since this phase and on the iPhone since v0.14.0
-(compiled, never run on a device), and drift is handled
+(compiled; the iPhone overlays are not yet confirmed on a device), and drift
+is handled
 per the brief's accepted behaviours: detected + disclosed during the scan,
 corrected at finish. Decision D3 (DECISIONS.md) records the shipped variant.
 Flag OFF / older builds stay byte-identical: nothing is sent, nothing

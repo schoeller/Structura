@@ -546,3 +546,40 @@ cell size until the result is just under the budget, never over it, and within
 budgets are unchanged. On the real replay mesh this keeps 105,755 of 128,533
 points at 199,129 of 200,000 triangles where the old rule kept 3,988 points at
 8,628 triangles.
+
+## External review of 2026-12-13 — owner decisions
+
+The owner accepted the ranked catalogue (I01–I11) of the external review of
+2026-12-13 as the plan. The decisions taken with it:
+
+### R18 — The external review of 2026-12-13 is accepted as the plan
+**Decided by the owner.** The review's catalogue stands in for the roadmap:
+measure and fix the gaps first (phone qualification, benchmark, accuracy
+assurance, coverage, colour, cloud provenance, planes, formats, large-scan
+envelope, review workflow), visualisation research last.
+
+### R19 — Capture screen: real colour by default, coverage view explicit
+**Decided by the owner.** The capture screen keeps the real room colour by
+default. The coverage view (grey → yellow → green) is an explicit, separately
+switchable view. Green means observation coverage, never accuracy.
+
+### R20 — CAD/BIM export defaults to firm planes
+**Decided by the owner.** DXF/IFC export includes firm planes by default.
+Doubtful planes are exported only on explicit request and on a separate
+layer/property, so a weakly supported surface never passes silently as a
+measured one.
+
+### R21 — ARKit stays the iPhone geometry source
+**Decided by the owner.** The ARKit mesh remains the iPhone geometry until
+measured evidence justifies an iPhone depth-fusion path; the desktop Kotlin
+replay stays the experiment bench.
+
+### R22 — Dot3D/ARKit comparisons are relative comparisons
+**Decided by the owner.** A Dot3D or ARKit comparison is a relative
+comparison. Real accuracy is claimed only against independent room
+measurements.
+
+### R23 — The catalogue order is the Next order
+**Decided by the owner.** `ROADMAP.md`'s Next list follows the catalogue
+order I01 → I11; USDZ/AR, photo/TrueDepth, web sharing and trained splats
+follow after them.
