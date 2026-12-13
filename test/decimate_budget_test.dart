@@ -331,6 +331,39 @@ void main() {
     );
   });
 
+  test('coarse search endpoint cannot return an over-budget fallback', () {
+    // Every triangle is non-degenerate at the old maxDim/2 endpoint, so no
+    // under-budget sample existed and `best ?? result` returned all 300k.
+    final indices = Uint32List(300000 * 3);
+    for (var t = 0; t < 300000; t++) {
+      indices[t * 3] = 0;
+      indices[t * 3 + 1] = 1;
+      indices[t * 3 + 2] = 2;
+    }
+    final m = MeshData(
+      positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      indices: indices,
+    );
+    final out = MeshOptimizer.decimate(m, targetRatio: 200000 / 300000);
+    expectUnderBudget(out, 200000, label: 'coarse endpoint fallback');
+  });
+
+  test('coincident degenerate input cannot bypass the triangle budget', () {
+    final indices = Uint32List(250000 * 3);
+    for (var t = 0; t < 250000; t++) {
+      indices[t * 3] = 0;
+      indices[t * 3 + 1] = 1;
+      indices[t * 3 + 2] = 2;
+    }
+    final m = MeshData(
+      positions: Float32List(9), // three distinct indices, one coincident point
+      indices: indices,
+    );
+    final out = MeshOptimizer.decimate(m, targetRatio: 200000 / 250000);
+    expectUnderBudget(out, 200000, label: 'coincident degenerate mesh');
+    expect(out.triangleCount, 0);
+  });
+
   test('under-budget mesh is returned unchanged', () {
     final m = _shellRoom(quads: 30, jitter: 0.0, seed: 3); // 10,800 tris
     final out = MeshOptimizer.decimate(m, targetRatio: 20000 / m.triangleCount);
