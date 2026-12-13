@@ -269,10 +269,10 @@ void main() {
         positions: Float32List.fromList([1, 2, 3, 1, 2, 3]),
         indices: Uint32List.fromList([0, 1, 0, 1, 0, 1]),
       );
-      expect(
-        identical(MeshOptimizer.decimate(point, targetRatio: 0.5), point),
-        isTrue,
-      );
+      // Over-target coincident triangles collapse instead of bypassing the
+      // budget through the degenerate-bounds early return.
+      final pointOut = MeshOptimizer.decimate(point, targetRatio: 0.5);
+      expect(pointOut.triangleCount, 0);
       // Zero surface area (collinear vertices): the surface-based cell guess
       // falls back to the volume rule and must still return a valid mesh.
       final line = MeshData(

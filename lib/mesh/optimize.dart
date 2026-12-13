@@ -236,7 +236,9 @@ class MeshOptimizer {
     final (min, max) = m.bounds();
     final size = max - min;
     final maxDim = math.max(size.x, math.max(size.y, size.z));
-    if (maxDim <= 0) return m;
+    // Coincident positions still need degenerate triangles removed: returning
+    // the input here could ship more triangles than the requested budget.
+    if (maxDim <= 0) return _cluster(m, min, 1.0);
 
     final targetTris = math.max(1, (m.triangleCount * targetRatio).round());
 
@@ -250,7 +252,10 @@ class MeshOptimizer {
     // key in [_cluster] (2e6 < 2^21); it sits far below any useful cell, so it
     // can no longer clamp the search the way the old maxDim/1000 floor did.
     final minCell = maxDim / 2e6;
-    final maxCell = maxDim / 2;
+    // At twice the bounding box's longest axis, every finite vertex
+    // is in cell zero on every axis. This guarantees an under-budget endpoint
+    // even for disconnected/duplicated triangles that survive maxDim / 2.
+    final maxCell = maxDim * 2;
     cell = cell.clamp(minCell, maxCell);
 
     MeshData run(double c) => _cluster(m, min, c);
@@ -261,8 +266,8 @@ class MeshOptimizer {
     // whatever the search does, it can only return a result at or under the
     // target.
     MeshData? best; // most detailed under-budget result seen so far
-    double? over; // smallest tested cell whose result missed the target
-    double? under; // largest tested cell whose result met the target
+    double? over; // coarsest tested cell whose result missed the target
+    double? under; // finest tested cell whose result met the target
     void record(double c, MeshData r) {
       if (r.triangleCount > targetTris) {
         over = c;
@@ -284,8 +289,8 @@ class MeshOptimizer {
 
     // ── phase 1: bracket the target by halving/doubling the cell ─────────
     // Every step moves toward the missing bracket side only, so it cannot
-    // ping-pong; the cap bounds a walk from any first guess down to the key
-    // floor (a ~2e6× span ≈ 21 halvings) with headroom.
+    // ping-pong; the cap bounds a walk between the key floor and the coarse
+    // endpoint (a 4e6× span ≈ 22 doublings) with headroom.
     for (var pass = 0; pass < 24 && (over == null || under == null); pass++) {
       final double next;
       if (result.triangleCount > targetTris) {
@@ -303,8 +308,8 @@ class MeshOptimizer {
     // ── phase 2: bisect the bracket on the MEASURED counts ───────────────
     // The geometric mean keeps the search scale-free; each pass squares the
     // bracket ratio's root (2× → ~0.3% in 8 passes). Exits early once the
-    // remaining bracket could hide at most ~1% of detail — everything in it
-    // is already inside the exit band's neighbourhood.
+    // remaining CELL SIZES differ by at most ~1%. Non-monotonic measured
+    // counts can still step by more; [best] remains the safe answer.
     for (var pass = 0; pass < 12; pass++) {
       final b = best;
       if (b != null && inBand(b)) return b;
@@ -317,10 +322,9 @@ class MeshOptimizer {
       record(mid, result);
     }
 
-    // [best] is under budget by construction. [result] is reached only when
-    // no bracket exists (e.g. a degenerate mesh where even the finest legal
-    // cell misses the target) — the search's last best effort.
-    return best ?? result;
+    // Never fall back to an over-budget [result]. The coarse endpoint puts all
+    // finite vertices in one cell, so it is the guaranteed safe last resort.
+    return best ?? run(maxCell);
   }
 
   /// One clustering sweep at a fixed [cell] size — the original decimation
