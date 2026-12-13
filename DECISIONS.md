@@ -668,3 +668,23 @@ geometric-mean bisection on the MEASURED triangle count — no assumed C/c² law
 no Newton polish. The returned mesh is always the most detailed UNDER-budget
 result; dense shells (240k / 600k / 1.1M triangles) land within ~1% of the
 budget deterministically.
+
+### R27 — Scan colours are "as seen" by default; neutralisation is one opt-in estimate
+**Decided by the owner.** The default keeps saved colours exactly as the
+camera saw them — the faithful record of the room's light. There is no
+neutral reference (grey card, known-white surface) in the capture data, so
+any neutralisation is an ESTIMATE that assumes a typical surface in the room
+is neutral; it must never masquerade as measured appearance.
+
+Consequently: ONE default-off switch ("Neutralise colours (estimate)",
+stored per app in the settings file; scans captured with it on record the
+fact and the applied chroma offset in their own `processMetrics`), applied
+at processing time to the saved mesh's vertex colours so every export
+(OBJ, PLY, GLB, LAS/E57, review bundle, PDF) carries the same corrected
+colours, with the uncorrected native colours archived in the raw capture
+artifacts. The live scan view is NOT affected — it always shows the
+camera's own colours (R19). When the switch is off, every output file is
+byte-identical to before, and scans predating the feature read as "as
+seen" (absent flag = off). Where the estimate WAS applied, the scan record,
+the review bundle (scan.json, report.json, README), the Report tab and the
+PDF state that the colours are neutralised by estimate, with the offset.

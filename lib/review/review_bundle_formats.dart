@@ -57,10 +57,15 @@ const String reviewBundleMeasurementHint =
 /// line each, the privacy statement, and the instructions a reviewing agent
 /// should follow. Axis conventions are QUOTED from the model documentation
 /// (lib/model/scan.dart), never paraphrased into something new.
+///
+/// [colourNote] is the scan's colour-estimate disclosure when the scan's
+/// vertex colours were neutralised by estimate (null = "as seen" — the
+/// README then carries no Colour section, exactly as before the feature).
 String reviewBundleReadme({
   required List<String> included,
   required List<String> omitted,
   required bool locationIncluded,
+  String? colourNote,
 }) {
   final b = StringBuffer();
   b.writeln('Structura review bundle');
@@ -111,6 +116,18 @@ String reviewBundleReadme({
       'calibration, app/device info, user notes) is included exactly as the');
   b.writeln('  app measured it.');
   b.writeln();
+  // The colour-estimate disclosure, present ONLY for scans whose vertex
+  // colours were neutralised by the opt-in switch — a reviewing agent must
+  // never read the estimated colours as measured appearance.
+  if (colourNote != null) {
+    b.writeln('Colour');
+    b.writeln('------');
+    b.writeln('- The vertex colours in mesh.ply are NOT the raw camera');
+    b.writeln('  colours: they were NEUTRALISED BY ESTIMATE. $colourNote');
+    b.writeln('- The uncorrected colours are not in this bundle (the raw');
+    b.writeln('  capture artifacts stay on the device that scanned).');
+    b.writeln();
+  }
   b.writeln('How to use this bundle (for reviewing agents)');
   b.writeln('--------------------------------------------');
   b.writeln('- The mesh units are METRES. Start from diagnostics.json and');

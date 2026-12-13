@@ -126,6 +126,20 @@ const String captureLiveVectorizeSubtitle =
     'Fits planes while you scan and tells you what is still missing. Uses '
     'extra processing.';
 
+/// The opt-in colour-neutralisation switch: title states plainly that the
+/// result is an ESTIMATE. OFF (the default) keeps saved colours exactly as
+/// the camera saw them; ON cancels the measured warm cast in the SAVED
+/// mesh's colours at processing time (see lib/mesh/colour_neutralise.dart).
+/// It lives in the sheet's expandable "<mode> settings" section (shown for
+/// every mode — the setting is per app), so the sheet's default layout and
+/// every mode's quick path stay exactly as they were.
+const String captureColourNeutralTitle = 'Neutralise colours (estimate)';
+const String captureColourNeutralSubtitle =
+    'Cancels the measured warm light cast in the saved scan\'s colours. '
+    'This is an estimate — it assumes a typical surface in the room is '
+    'neutral. Off by default: colours stay as the camera saw them. The '
+    'live view is not affected.';
+
 /// The honest capability line from the SAME source as the home screen's device
 /// card: what `querySupport()` measured, never a dressed-up claim.
 String captureCapabilityLabel(CaptureQuality quality) => switch (quality) {
@@ -149,7 +163,12 @@ const _sheetPad = EdgeInsets.fromLTRB(Insets.l, Insets.m, Insets.l, Insets.l);
 /// [CapturePreset] for `CaptureScreen`; null means the user closed it and
 /// nothing starts.
 class CaptureSetupSheet extends StatefulWidget {
-  const CaptureSetupSheet({super.key, this.querySupport, this.toggleGeotag});
+  const CaptureSetupSheet({
+    super.key,
+    this.querySupport,
+    this.toggleGeotag,
+    this.toggleColourNeutral,
+  });
 
   /// Overridable for tests: where the capability answer comes from. Defaults
   /// to the real [CaptureChannel.instance.querySupport].
@@ -158,6 +177,10 @@ class CaptureSetupSheet extends StatefulWidget {
   /// Overridable for tests: performs the permission-aware toggle. Defaults to
   /// the shared [toggleGeotagSetting].
   final Future<GeotagToggleResult> Function()? toggleGeotag;
+
+  /// Overridable for tests: persists the per-app colour-neutralisation
+  /// choice. Defaults to the real [ScanStore.setColourNeutraliseEnabled].
+  final Future<void> Function(bool)? toggleColourNeutral;
 
   /// Opens the sheet over [context] and resolves with the chosen preset, or
   /// null when dismissed.
@@ -177,6 +200,10 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   bool _record = false;
   bool _flatWalls = false;
   bool _liveVectorize = false;
+
+  /// Per-app stored (ScanStore settings) colour-neutralisation estimate —
+  /// default OFF; only new scans captured while it is on are corrected.
+  bool _colourNeutral = false;
   bool _detailsOpen = false;
   bool _geotag = false;
 
@@ -198,6 +225,7 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
     super.initState();
     _loadSupport();
     _loadGeotag();
+    _loadColourNeutral();
   }
 
   Future<void> _loadSupport() async {
@@ -223,6 +251,13 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   Future<void> _loadGeotag() async {
     final on = await ScanStore.geotagEnabled();
     if (mounted) setState(() => _geotag = on);
+  }
+
+  /// The colour-neutralisation estimate is a per-app setting (like geotagging):
+  /// what the sheet shows is what new scans will do.
+  Future<void> _loadColourNeutral() async {
+    final on = await ScanStore.colourNeutraliseEnabled();
+    if (mounted) setState(() => _colourNeutral = on);
   }
 
   Future<void> _toggleGeotag() async {
@@ -401,10 +436,41 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                           alignment: Alignment.centerLeft,
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: Insets.xs),
-                            child: Text(
-                              captureModeDetails(_mode),
-                              style: tt.bodySmall
-                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  captureModeDetails(_mode),
+                                  style: tt.bodySmall
+                                      ?.copyWith(color: cs.onSurfaceVariant),
+                                ),
+                                // e1. The opt-in ESTIMATED colour
+                                // neutralisation lives in this expander — the
+                                // sheet's "more settings" place — stored per
+                                // app, so it applies to every new scan while
+                                // it is on, in every mode. Default OFF.
+                                SwitchListTile(
+                                  value: _colourNeutral,
+                                  onChanged: (v) async {
+                                    setState(() => _colourNeutral = v);
+                                    await (widget.toggleColourNeutral ??
+                                            ScanStore
+                                                .setColourNeutraliseEnabled)(
+                                        v,
+                                      );
+                                  },
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary: const Icon(Icons.palette_outlined),
+                                  title:
+                                      const Text(captureColourNeutralTitle),
+                                  subtitle: Text(
+                                    captureColourNeutralSubtitle,
+                                    style: TextStyle(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         )

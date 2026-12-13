@@ -20,6 +20,7 @@ import 'capture_setup_sheet.dart'
 import 'export_location_sheet.dart';
 import '../export/export_service.dart';
 import '../export/exporters.dart' show ExportFormat, ExportFormatMeta;
+import '../mesh/colour_neutralise.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan.dart';
 import '../storage/scan_store.dart';
@@ -610,6 +611,14 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// default OFF there.
   bool _liveVectorize = false;
 
+  /// The per-app opt-in ESTIMATED colour neutralisation
+  /// (ScanStore.colourNeutraliseEnabled, loaded in [_prepare]): when on, the
+  /// finished scan's vertex colours are corrected at processing time
+  /// ([ScanProcessor.process], `neutraliseColour`), and the applied offsets
+  /// are recorded in the scan's process metrics. Default OFF — colours stay
+  /// as the camera saw them.
+  bool _colourNeutralise = false;
+
   /// The camera-view surface preview (the scanned snapshot drawn as
   /// room-anchored points across the whole camera view): the user's persisted
   /// choice, loaded in [_prepare], applied after every successful start and
@@ -934,10 +943,12 @@ class _CaptureScreenState extends State<CaptureScreen>
       ScanStore.liveSurfacePreviewEnabled(),
       ScanStore.pointOcclusionEnabled(),
       ScanStore.cameraImageEnabled(),
+      ScanStore.colourNeutraliseEnabled(),
     ]);
     _liveSurfacePreview = previewSettings[0];
     _pointOcclusion = previewSettings[1];
     _showCamera = previewSettings[2];
+    _colourNeutralise = previewSettings[3];
     if (!mounted) return;
     final preset = widget.preset;
     if (preset != null) {
@@ -1898,6 +1909,7 @@ class _CaptureScreenState extends State<CaptureScreen>
           }
         },
         vectorizePlanes: _liveVectorize,
+        neutraliseColour: _colourNeutralise,
       );
     } on CaptureFailure catch (f) {
       // Typed native outcome: the native side has ALREADY closed ARCore
@@ -1968,18 +1980,30 @@ class _CaptureScreenState extends State<CaptureScreen>
         // the scan finished inside the window.
         if (_stabilisedSeconds != null)
           'stabilisedSeconds': _stabilisedSeconds,
+        // The opt-in colour estimate: recorded ONLY when colours were
+        // actually rewritten (an uncoloured mesh has nothing to correct),
+        // with the exact offsets applied. Absent = "as seen".
+        if (m.colourNeutralised) ...{
+          'colourNeutralised': true,
+          'colourCbOffset': m.colourCbOffset,
+          'colourCrOffset': m.colourCrOffset,
+        },
       });
-    } else if (_liveVectorize) {
-      // The metrics callback never fired, but the live-fitting disclosure
-      // must not depend on it: record a MINIMAL metrics map carrying the
-      // flag (and the enough-moment when reached) — the report reads exactly
-      // these keys to state that the live objects were provisional.
+    } else if (_liveVectorize ||
+        (_colourNeutralise && scan.mesh.hasColors)) {
+      // The metrics callback never fired, but the live-fitting disclosure —
+      // and the colour-estimate record — must not depend on it: record a
+      // MINIMAL metrics map carrying the flags (and the enough-moment when
+      // reached) — the report reads exactly these keys to state that the
+      // live objects were provisional, or that the colours are an estimate.
       scan.processMetricsJson = json.encode({
-        'liveVectorize': true,
+        if (_liveVectorize) 'liveVectorize': true,
         if (_liveEnoughSeconds != null)
           'liveFitEnoughSeconds': _liveEnoughSeconds,
         if (_stabilisedSeconds != null)
           'stabilisedSeconds': _stabilisedSeconds,
+        if (_colourNeutralise && scan.mesh.hasColors)
+          ...ColourNeutralisation.measured.toMetricsJson(),
       });
     }
     if (!_channel.simulate) {

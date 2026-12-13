@@ -320,6 +320,10 @@ List<pw.Widget> _reportWidgets(
     // Same row the Report tab shows.
     if (r.liveProvisionalSummary != null)
       ('Live objects', r.liveProvisionalSummary!),
+    // The opt-in colour estimate (ON only): states that the saved colours
+    // were neutralised by estimate, with the applied offset. An "as seen"
+    // scan prints no colour row — the section is unchanged from before.
+    if (r.colourSummary != null) ('Colour', r.colourSummary!),
   ]);
 
   // Location is opt-in for exports, exactly like the review bundle: the row

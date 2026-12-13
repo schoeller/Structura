@@ -6,6 +6,7 @@ import '../model/scan.dart';
 import '../vectorize/plane_fit.dart';
 import '../vectorize/plane_objects.dart';
 import '../vectorize/persistence.dart';
+import 'colour_neutralise.dart';
 import 'dedrift.dart';
 import 'optimize.dart';
 
@@ -55,6 +56,14 @@ class ScanProcessor {
   /// the output is byte-identical (test/vectorize_flagoff_golden_test.dart).
   /// The scan's voxel size comes from the diagnostics'
   /// `settings.voxelSizeMeters` when present, else the fitter's default.
+  ///
+  /// With [neutraliseColour] (default OFF), ONE extra step rewrites the
+  /// processed mesh's vertex colours with the measured warm cast cancelled —
+  /// see lib/mesh/colour_neutralise.dart. An ESTIMATE, applied here (the one
+  /// place every export draws colours from) so the saved mesh, its point
+  /// cloud and every export carry the SAME corrected colours; uncoloured
+  /// meshes stay uncoloured. The flag OFF changes nothing — the colours come
+  /// through byte-identical, and no metrics record the step.
   static Future<Scan> process(
     Scan scan, {
     void Function(ProcessStage stage)? onStage,
@@ -62,6 +71,7 @@ class ScanProcessor {
     void Function(ProcessMetrics metrics)? onMetrics,
     bool autoDeDrift = false,
     bool vectorizePlanes = false,
+    bool neutraliseColour = false,
   }) async {
     if (scan.mesh.isEmpty) {
       onStage?.call(ProcessStage.done);
@@ -87,6 +97,7 @@ class ScanProcessor {
       colors: scan.mesh.colors,
       params: params,
       autoDeDrift: autoDeDrift,
+      neutraliseColour: neutraliseColour,
     );
 
     onStage?.call(ProcessStage.cleaning);
@@ -268,6 +279,7 @@ class _ProcessRequest {
     required this.colors,
     required this.params,
     this.autoDeDrift = false,
+    this.neutraliseColour = false,
   });
   final Float32List positions;
   final Uint32List indices;
@@ -275,6 +287,10 @@ class _ProcessRequest {
   final Uint8List colors;
   final _ProcessParams params;
   final bool autoDeDrift;
+
+  /// Opt-in estimated colour neutralisation (see colour_neutralise.dart) —
+  /// applied to the processed colours at the END of the pipeline.
+  final bool neutraliseColour;
 }
 
 /// Geometry facts measured before/after the clean pipeline — surfaced so a
@@ -290,6 +306,9 @@ class ProcessMetrics {
     required this.decimated,
     required this.componentsBefore,
     required this.componentsAfter,
+    this.colourNeutralised = false,
+    this.colourCbOffset = 0,
+    this.colourCrOffset = 0,
   });
 
   final int verticesBefore;
@@ -304,6 +323,17 @@ class ProcessMetrics {
   /// components) — heavily fragmented extractions show up here immediately.
   final int componentsBefore;
   final int componentsAfter;
+
+  /// True when the opt-in estimated colour neutralisation was applied to the
+  /// processed colours (only possible when the mesh HAS colours). Default
+  /// false — the step never ran and no colour was touched.
+  final bool colourNeutralised;
+
+  /// The measured chroma cast (YCbCr units from neutral, centred 128) that
+  /// the neutralisation removed — see [ColourNeutralisation]. 0/0 when
+  /// [colourNeutralised] is false.
+  final double colourCbOffset;
+  final double colourCrOffset;
 }
 
 class _ProcessResult {
@@ -407,6 +437,20 @@ _ProcessResult _runProcess(_ProcessRequest req) {
 
   m = MeshOptimizer.recomputeNormals(m);
 
+  // Opt-in estimated colour neutralisation, LAST: it rewrites the colours of
+  // the mesh that actually ships (uncoloured meshes pass through untouched —
+  // see colour_neutralise.dart). The applied offsets ride the metrics so the
+  // scan record can state the estimate.
+  var colourNeutralised = false;
+  var cbOffset = 0.0, crOffset = 0.0;
+  if (req.neutraliseColour && m.hasColors) {
+    const applied = ColourNeutralisation.measured;
+    m.colors = neutraliseVertexColours(m.colors, n: applied);
+    colourNeutralised = true;
+    cbOffset = applied.castCb;
+    crOffset = applied.castCr;
+  }
+
   return _ProcessResult(
     positions: m.positions,
     indices: m.indices,
@@ -424,6 +468,9 @@ _ProcessResult _runProcess(_ProcessRequest req) {
       decimated: decimated,
       componentsBefore: componentsBefore,
       componentsAfter: _componentCount(m),
+      colourNeutralised: colourNeutralised,
+      colourCbOffset: cbOffset,
+      colourCrOffset: crOffset,
     ),
   );
 }
