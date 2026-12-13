@@ -23,7 +23,8 @@ import '../model/scan.dart';
 ///    | 0   | 4    | X int32 = round((x − minX) / scale)                |
 ///    | 4   | 4    | Y int32                                            |
 ///    | 8   | 4    | Z int32                                            |
-///    | 12  | 2    | intensity uint16 (sensor confidence, else 0)       |
+///    | 12  | 2    | intensity uint16 (sensor confidence; 0 = none —      |
+///    |     |      | LAS has no "absent" value, see class doc below)      |
 ///    | 14  | 1    | return number (bits 0–3) + number of returns       |
 ///    |     |      | (bits 4–7) → 0x11 = "1 of 1"                       |
 ///    | 15  | 1    | classification flags 0 + scanner channel 0         |
@@ -56,6 +57,22 @@ import '../model/scan.dart';
 /// overflow int32 at that scale (>2000 km across at mm steps). The project
 /// GUID is derived from a stable FNV-1a hash of [Scan.id] — never [Random] —
 /// so re-exports of one scan produce byte-identical files.
+///
+/// Provenance: when the scan states where its saved cloud comes from
+/// ([Scan.pointCloudOrigin]), the header's 32-byte system identifier spells
+/// it out (`Structura cloud=processed-mesh` …) — LAS has no description
+/// field, and the system identifier is the free-text slot the spec reserves
+/// for exactly this. An unknown origin (old scans) keeps the plain
+/// `Structura` identifier, so those exports stay byte-identical.
+///
+/// Confidence and intensity: format 10's `intensity` field carries the
+/// per-point sensor confidence scaled to uint16 when the cloud has it.
+/// When the cloud has NO per-point confidence (a saved scan's cloud is the
+/// processed mesh's vertices — see [PointCloudOrigin]), intensity is written
+/// as **0**: LAS defines no "absent" value for intensity, so 0 (its lowest
+/// legal value) is the convention here for "no intensity/confidence
+/// recorded" — the field is never faked with a plausible non-zero value.
+/// The absence itself is stated in the system identifier provenance above.
 const lasFileExtension = 'las';
 
 /// int32 ceiling used by the scale overflow guard.
@@ -67,6 +84,23 @@ const int _pointFormatId = 10;
 
 /// Point data record length in bytes for format [_pointFormatId].
 const int _pointRecordLength = 67;
+
+/// The header's system identifier (offset 26, 32 ASCII bytes) per saved-cloud
+/// origin — LAS has no description field, so the cloud's provenance lives
+/// here. Unknown/absent origin keeps the plain legacy identifier, which also
+/// keeps old scans' exports byte-identical.
+const String _lasSystemIdDefault = 'Structura';
+
+String _lasSystemId(Scan scan) {
+  final origin = scan.pointCloudOrigin;
+  if (origin == null) return _lasSystemIdDefault;
+  return switch (origin) {
+    // 'Structura cloud=last-frame-depth' — exactly 32 ASCII chars.
+    PointCloudOrigin.lastFrameDepth => 'Structura cloud=last-frame-depth',
+    PointCloudOrigin.fusedDepth => 'Structura cloud=fused-depth',
+    PointCloudOrigin.processedMesh => 'Structura cloud=processed-mesh',
+  };
+}
 
 /// Encodes a scan's points as an uncompressed LAS 1.4 (point format 10) file.
 Uint8List encodeLasPointCloud(Scan scan) {
@@ -162,7 +196,11 @@ Uint8List encodeLasPointCloud(Scan scan) {
   bd.setUint32(20, _fnv1a32('${scan.id}|guid5'), Endian.little);
   bd.setUint8(24, 1); // version major
   bd.setUint8(25, 4); // version minor → 1.4
-  bytes.setRange(26, 58, _padAscii('Structura', 32)); // system identifier
+  bytes.setRange(
+    26,
+    26 + _lasSystemId(scan).length,
+    _padAscii(_lasSystemId(scan), 32),
+  ); // system identifier
   bytes.setRange(58, 90, _padAscii('Structura', 32)); // generating software
   final created = scan.createdAt.toUtc();
   final dayOfYear =
@@ -219,7 +257,11 @@ Uint8List encodeLasPointCloud(Scan scan) {
       ((pos[i * 3 + 2] - minZ) / scale).round(),
       Endian.little,
     );
-    // intensity: sensor confidence scaled to uint16 when the provider sent it
+    // intensity: sensor confidence scaled to uint16 when the provider sent
+    // it; when there is no per-point confidence (the usual saved cloud —
+    // processed mesh vertices) this is 0, LAS's lowest legal value used
+    // here as the documented "no intensity recorded" convention (see the
+    // class doc) — never a faked plausible value.
     final c = (conf != null && i < conf.length) ? conf[i] : 0.0;
     bd.setUint16(o + 12, (c.clamp(0, 1) * 65535).round(), Endian.little);
     // byte 14: 4-bit return number (low) + 4-bit number of returns (high)

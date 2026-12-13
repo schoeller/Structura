@@ -733,6 +733,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
     setState(() {
       _scan.mesh = cleaned;
       _scan.pointCloud = cloudFromMesh(cleaned);
+      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
       _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(cleaned);
       _busy = false;
@@ -751,6 +752,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
     setState(() {
       _scan.mesh = merged;
       _scan.pointCloud = cloudFromMesh(merged);
+      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
       _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(merged);
       _busy = false;
@@ -816,6 +818,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _scan.mesh = result.mesh;
       _scan.planes = List.of(result.planes);
       _scan.pointCloud = result.pointCloud;
+      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
       _scan.processMetricsJson = result.processMetricsJson;
       _drift = DeDrift.analyze(result.mesh);
       _busy = false;
@@ -861,6 +864,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
         _scan.planes = List.of(restored.planes);
       }
       _scan.pointCloud = cloudFromMesh(restored.mesh);
+      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
       _scan.processMetricsJson = restored.processMetricsJson;
       _drift = DeDrift.analyze(restored.mesh);
       _preStraighten = null;

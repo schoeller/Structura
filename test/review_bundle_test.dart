@@ -107,6 +107,45 @@ void main() {
   Map<String, dynamic> manifestOf(Archive archive) =>
       json.decode(textOf(archive, 'manifest.json')) as Map<String, dynamic>;
 
+  test('the saved point cloud states its origin in scan.json and report.json',
+      () async {
+    final bytes = await buildReviewBundle(
+      ReviewBundleRequest(
+        scan: fullScan()
+          ..pointCloudOrigin = PointCloudOrigin.processedMesh,
+      ),
+      clock: () => fixed,
+    );
+    final archive = unzip(bytes);
+
+    // scan.json (the bundle's copy of the store metadata) carries the same
+    // key/value ScanStore.save writes.
+    final scanMeta =
+        json.decode(textOf(archive, 'scan.json')) as Map<String, dynamic>;
+    expect(scanMeta['pointCloudOrigin'], 'processed-mesh');
+
+    // report.json carries the wire name for tolerant readers; the manifest
+    // format version is untouched.
+    final report =
+        json.decode(textOf(archive, 'report.json')) as Map<String, dynamic>;
+    expect(report['pointCloudOrigin'], 'processed-mesh');
+    expect(manifestOf(archive)['formatVersion'], 1);
+  });
+
+  test('a scan with no origin statement omits it (old scans)', () async {
+    final bytes = await buildReviewBundle(
+      ReviewBundleRequest(scan: fullScan()),
+      clock: () => fixed,
+    );
+    final archive = unzip(bytes);
+    final scanMeta =
+        json.decode(textOf(archive, 'scan.json')) as Map<String, dynamic>;
+    expect(scanMeta.containsKey('pointCloudOrigin'), isFalse);
+    final report =
+        json.decode(textOf(archive, 'report.json')) as Map<String, dynamic>;
+    expect(report['pointCloudOrigin'], isNull);
+  });
+
   test('a full scan yields every expected entry, digests verified', () async {
     final bytes = await buildReviewBundle(
       ReviewBundleRequest(

@@ -244,6 +244,11 @@ List<pw.Widget> _reportWidgets(
 
   section('Geometry', [
     ('Points', CaptureReport.formatCount(r.pointCount)),
+    // The saved cloud's provenance, when the scan states it (old saved
+    // files carry no statement → "—"). One short honest sentence, e.g.
+    // "Derived from the processed mesh (67,884 points), no confidence
+    // values."
+    ('Point cloud', r.pointCloudSummary ?? CaptureReport.unavailable),
     ('Triangles', CaptureReport.formatCount(r.triangleCount)),
     ('Structural planes', CaptureReport.formatCount(r.planeCount)),
     ('Voxel grid fill', CaptureReport.formatRatio01(r.voxelFill)),

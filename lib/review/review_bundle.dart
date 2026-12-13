@@ -422,6 +422,9 @@ Map<String, dynamic> _scanMetadata(
     'planes': [for (final p in scan.planes) p.toJson()],
     if (scan.loop != null) 'loop': scan.loop!.toJson(),
     if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
+    // Same key ScanStore.save writes: where the saved cloud comes from.
+    if (scan.pointCloudOrigin != null)
+      'pointCloudOrigin': scan.pointCloudOrigin!.wireName,
     if (_decodeJson(scan.diagnosticsJson) != null)
       'diagnostics': _decodeJson(scan.diagnosticsJson),
     if (_decodeJson(scan.processMetricsJson) != null)
@@ -482,6 +485,7 @@ Map<String, dynamic> _reportJson(
             'framesNoConfidence': depth.framesNoConfidence,
           },
     'pointCount': r.pointCount,
+    'pointCloudOrigin': scan.pointCloudOrigin?.wireName,
     'triangleCount': r.triangleCount,
     'planeCount': r.planeCount,
     'keyframeCount': r.keyframeCount,

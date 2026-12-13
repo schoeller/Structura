@@ -341,6 +341,54 @@ void main() {
       expect(bd.getUint8(104), 10);
       expect(bd.getUint16(105, Endian.little), 67);
     });
+
+    test('the system identifier states the saved cloud origin when known',
+        () {
+      // Zero-padded to the 32-byte field; strip the padding for comparison.
+      String systemId(Scan s) => ascii
+          .decode(encodeLasPointCloud(s).sublist(26, 58))
+          .replaceAll('\x00', '')
+          .trim();
+
+      expect(
+        systemId(_scan()..pointCloudOrigin = PointCloudOrigin.processedMesh),
+        'Structura cloud=processed-mesh',
+        reason: 'the honest provenance, in the spec free-text slot',
+      );
+      expect(
+        systemId(_scan()..pointCloudOrigin = PointCloudOrigin.fusedDepth),
+        'Structura cloud=fused-depth',
+      );
+      expect(
+        systemId(_scan()..pointCloudOrigin = PointCloudOrigin.lastFrameDepth),
+        'Structura cloud=last-frame-depth',
+        reason: 'fits the 32-byte ASCII field exactly',
+      );
+      // Old scans with no origin keep the legacy identifier — byte-identical
+      // export.
+      expect(systemId(_scan()), 'Structura');
+    });
+
+    test('no per-point confidence → intensity 0 (LAS has no absent value)',
+        () {
+      // The usual saved cloud: processed mesh vertices, no confidence
+      // buffer. Intensity must be the documented 0 ("none"), never a faked
+      // plausible value.
+      final cloud = PointCloud(
+        positions: Float32List.fromList([0, 0, 0, 1, 1, 1]),
+        colors: Uint8List.fromList([1, 2, 3, 255, 4, 5, 6, 255]),
+      );
+      final bytes = encodeLasPointCloud(_scan(cloud: cloud));
+      final bd = ByteData.sublistView(bytes);
+      final off = bd.getUint32(96, Endian.little);
+      for (var i = 0; i < 2; i++) {
+        expect(
+          bd.getUint16(off + i * 67 + 12, Endian.little),
+          0,
+          reason: 'intensity stays 0 when the scan has no confidence',
+        );
+      }
+    });
   });
 
   group('LAS 1.4 VLRs', () {

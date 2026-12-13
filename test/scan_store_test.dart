@@ -171,6 +171,58 @@ void main() {
     expect((await ScanStore.load('test-1')).preset, isNull);
   });
 
+  test('point-cloud origin round-trips; old scans without the key load null',
+      () async {
+    // Present: the kebab-case wire name survives save → load.
+    await ScanStore.save(
+      makeScan()..pointCloudOrigin = PointCloudOrigin.processedMesh,
+    );
+    final metaFile = File('${(await ScanStore.root()).path}/test-1/scan.json');
+    final j = json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    expect(j['pointCloudOrigin'], 'processed-mesh');
+    expect(
+      (await ScanStore.load('test-1')).pointCloudOrigin,
+      PointCloudOrigin.processedMesh,
+    );
+
+    // The other values round-trip too.
+    await ScanStore.save(
+      makeScan(id: 'test-2')..pointCloudOrigin = PointCloudOrigin.lastFrameDepth,
+    );
+    expect(
+      (await ScanStore.load('test-2')).pointCloudOrigin,
+      PointCloudOrigin.lastFrameDepth,
+    );
+    await ScanStore.save(
+      makeScan(id: 'test-3')..pointCloudOrigin = PointCloudOrigin.fusedDepth,
+    );
+    expect(
+      (await ScanStore.load('test-3')).pointCloudOrigin,
+      PointCloudOrigin.fusedDepth,
+    );
+
+    // Absent (every scan saved before the field existed): null — an unknown
+    // origin must never be invented on load, and loading must never throw.
+    await ScanStore.save(makeScan());
+    final oldJ =
+        json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    expect(oldJ.containsKey('pointCloudOrigin'), isFalse);
+    expect((await ScanStore.load('test-1')).pointCloudOrigin, isNull);
+
+    // A value a newer build wrote and this build doesn't know: null, and
+    // saving the loaded scan neither throws nor invents a value.
+    final futureJ =
+        json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    futureJ['pointCloudOrigin'] = 'quantum-spline';
+    await metaFile.writeAsString(json.encode(futureJ), flush: true);
+    final loaded = await ScanStore.load('test-1');
+    expect(loaded.pointCloudOrigin, isNull);
+    await ScanStore.save(loaded);
+    final resaved =
+        json.decode(await metaFile.readAsString()) as Map<String, dynamic>;
+    expect(resaved.containsKey('pointCloudOrigin'), isFalse);
+  });
+
   test('loop-closure metadata round-trips through scan.json', () async {
     final scan = makeScan()
       ..loop = const ScanLoopInfo(

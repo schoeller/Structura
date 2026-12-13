@@ -309,27 +309,21 @@ confidence heatmap view and point-cloud export finally have real data.
 
 **Raw versus saved cloud (I06).** Native iOS depth cloud is last-frame; the
 saved processed cloud is whole-mesh-derived and confidence-free:
-`ScanProcessor` stores `pointCloud = cloudFromMesh(processedMesh)` — the
-processed mesh's own vertex set, without confidence — and the native capture
-cloud is archived only as the `raw_cloud.stc1` diagnostic (Android finish).
-Mesh vertices are not independent LiDAR returns, and an absent confidence
-value must not be read as a zero. Planned (review 2026-12-13): source
-metadata (`last-frame-depth`, `fused-surface`, `processed-mesh`) preserved
-through export; raw STC1 stays diagnostic-only.
+`ScanProcessor.process` replaces the scan's saved cloud with the processed
+mesh's own vertex set (`cloudFromMesh`), without confidence — likewise the
+viewer's Optimize, merge, straighten and undo paths. On the iPhone the native
+point cloud of a finished scan is built from the **last camera frame only**
+(per-point confidence kept); on Android it is the vertex set of the whole
+fused scan (no confidence). An iPhone point cloud therefore covers only what
+the camera saw at the end of the scan. The native capture cloud is archived
+only as the `raw_cloud.stc1` diagnostic. Mesh vertices are not independent
+LiDAR returns, and an absent confidence value must not be read as a zero.
+Each scan records where its saved cloud comes from — `Scan.pointCloudOrigin`
+(`last-frame-depth` / `fused-depth` / `processed-mesh`), persisted in
+scan.json and stated in the report and the point-cloud exports; scans saved
+before this was recorded stay "unknown" and nothing is guessed. Shipped on
+the desktop (tests); not yet run on a phone.
 
-## Colour management
-
-Vertex colour is camera-derived and illumination-dependent, not calibrated
-appearance. The iOS plugin projects mesh vertices into captured camera images
-(BT.601 YCbCr→RGB) through a ring of at most 24 posed keyframes; since v0.15.8
-live points take colour from the current frame first and from stored views
-only once a surface leaves sight — that fix is compiled, not run on a phone.
-A warm cast was observed on the owner's iPhone, and live and saved colour can
-differ because the saved mesh is coloured from stored views only. Planned
-(review 2026-12-13): test YCbCr matrix/range, transfer function, orientation
-and exposure with swatches; one colour policy for live and saved output;
-record dropped-view/uncoloured counts. Where no view survived, colour is
-absent — not invented.
 
 ## 3D viewport (`lib/ui/mesh_view.dart` + `camera_math.dart`)
 

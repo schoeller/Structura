@@ -449,13 +449,25 @@ class MeshExporters {
     return Uint8List.fromList([...headBytes, ...body]);
   }
 
-  /// Binary PLY of a point cloud (positions + optional color).
-  static Uint8List encodePlyCloud(PointCloud c) {
+  /// Binary PLY of a point cloud (positions + optional colour). When
+  /// [origin] is given, a second `comment` line states where the cloud comes
+  /// from and whether it carries per-point confidence — PLY's only free-text
+  /// slot, and the honest answer to "is this a LiDAR cloud?". Without an
+  /// origin (old scans) the header is byte-identical to the historical one.
+  static Uint8List encodePlyCloud(PointCloud c, {PointCloudOrigin? origin}) {
     final hasColors = c.colors.isNotEmpty;
+    final hasConfidence = c.confidence.isNotEmpty;
     final header = StringBuffer()
       ..writeln('ply')
       ..writeln('format binary_little_endian 1.0')
-      ..writeln('comment Structura point cloud')
+      ..writeln('comment Structura point cloud');
+    if (origin != null) {
+      header.writeln(
+        'comment cloud origin: ${origin.wireName}; '
+        'confidence: ${hasConfidence || origin == PointCloudOrigin.lastFrameDepth ? 'present' : 'none'}',
+      );
+    }
+    header
       ..writeln('element vertex ${c.count}')
       ..writeln('property float x')
       ..writeln('property float y')

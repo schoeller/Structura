@@ -42,8 +42,10 @@ class ScanProcessor {
   /// merges from the viewer banner) — a measured registration improvement has
   /// not been demonstrated yet, so the raw surface ships untouched.
   ///
-  /// Metadata (loop, geo, calibration, planes) is carried through UNCHANGED.
-  /// Safe on an empty scan (returns it untouched).
+  /// Metadata (loop, geo, calibration, planes) is carried through UNCHANGED;
+  /// the point cloud's origin statement ([Scan.pointCloudOrigin]) is set to
+  /// [PointCloudOrigin.processedMesh] — the cloud this scan saves IS the
+  /// processed mesh's vertices. Safe on an empty scan (returns it untouched).
   ///
   /// With [vectorizePlanes] (default OFF), ONE extra pass runs AFTER the
   /// existing operations: [fitPlanes] fits parametric plane objects to the
@@ -132,6 +134,11 @@ class ScanProcessor {
       name: scan.name,
       gravityAligned: scan.gravityAligned,
       pointCloud: cloudFromMesh(resultMesh),
+      // The saved cloud IS the processed mesh's vertices now — say so. The
+      // native cloud (iOS: one last frame's sceneDepth WITH confidence;
+      // Android: the fused TSDF surface) stays behind only as the archived
+      // raw_* artifact; it carries no confidence here.
+      pointCloudOrigin: PointCloudOrigin.processedMesh,
       planes: scan.planes,
       loop: scan.loop,
       geo: scan.geo,

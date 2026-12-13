@@ -225,18 +225,26 @@ Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
     );
   }
 
-  // STEP envelope with a stable timestamp from the capture itself.
+  // STEP envelope with a stable timestamp from the capture itself. The
+  // FILE_DESCRIPTION free text also states where the scan's saved point
+  // cloud comes from, when the scan records an origin (this file exports
+  // PLANES, not the cloud — the sentence keeps a reader from assuming the
+  // point cloud travelled with it). Unknown origin → the line is unchanged.
   final created = scan.createdAt.toUtc();
   String two(int v) => v.toString().padLeft(2, '0');
   final ts = '${created.year.toString().padLeft(4, '0')}-'
       '${two(created.month)}-${two(created.day)}'
       'T${two(created.hour)}:${two(created.minute)}:${two(created.second)}';
+  final cloudOrigin = scan.pointCloudOrigin;
+  final fileDescription = cloudOrigin == null
+      ? 'Structura structural planes as $_slab m solids'
+      : 'Structura structural planes as $_slab m solids. '
+          'Saved point cloud (not in this file): '
+          '${cloudOrigin.sentence(count: scan.pointCloud?.count ?? 0, confidence: cloudOrigin == PointCloudOrigin.lastFrameDepth)}';
   final step = StringBuffer()
     ..writeln('ISO-10303-21;')
     ..writeln('HEADER;')
-    ..writeln(
-        "FILE_DESCRIPTION(('Structura structural planes as $_slab m solids'),"
-        "'2;1');")
+    ..writeln("FILE_DESCRIPTION(('$fileDescription'),'2;1');")
     ..writeln(
         "FILE_NAME('${_s('Structura ${scan.name}.ifc')}','$ts',('Structura'),"
         "(''),'Structura','Structura','');")
