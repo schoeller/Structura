@@ -293,6 +293,71 @@ const double thickWallMinOverlapFraction = 0.3;
 /// [PrimitiveObject.thicknessMeters]. Unvalidated beyond this recording.
 const double maxThickCeilingGapMeters = 0.35;
 
+// ── duplicate-surface merge (one surface reported twice) ─────────────────────
+
+/// The axis angle up to which two regions of the SAME class merge as twins
+/// of one surface. Evidence: the real Room_2 iPhone scan fitted ONE wall as
+/// TWO planes 8° apart (tracking drift rotated the second fit off the
+/// first); the coplanar merge's [_mergeMaxAngleDeg] (5°) passed the pair by,
+/// so the wall appeared twice. 12° clears the observed 8° with headroom
+/// while staying far below the 25° ceiling drift tolerance — genuinely
+/// different surfaces of a room meet at or near 90°, not at 12°. Unvalidated
+/// beyond this recording.
+const double duplicateMaxAngleDeg = 12.0;
+
+/// The plane gap (at the midpoint of the twins' centroids) up to which two
+/// same-class regions still merge as one surface. Twins pass through the
+/// SAME measured points — their planes rotate about the shared patch (8°
+/// observed) — so at the patch the gap stays a fraction of the drift bend;
+/// 0.30 m keeps that case and still refuses a second, deeper parallel
+/// surface (a splayed reveal) its own object. Walls only: for HORIZONTAL
+/// surfaces a 0.3 m offset is a real second level (a platform), not a twin —
+/// those are arbitrated by the surface-level rule instead. Unvalidated
+/// beyond this recording.
+const double duplicateMaxGapMeters = 0.30;
+
+// ── surface-level consistency (one floor, one ceiling) ───────────────────────
+
+/// The height step within which two surfaces of the same class may still be
+/// ONE physical level. One room has one floor and one ceiling; a level
+/// change a person walks — a step, a low platform — stays well under 0.5 m,
+/// while the real Room_2 scan's phantom grounds lay 0.55 m BELOW and 0.97 m
+/// ABOVE the real floor (drift re-fitted the floor twice) and the review's
+/// case measured ~1.5 m between lowest and highest. Beyond this step the
+/// poorer-measured duplicates are demoted to `unclassifiedPlane` (counted in
+/// [PlaneFitResult.inconsistentSurfaces]); the best-measured surface keeps
+/// its class. Unvalidated beyond this recording.
+const double surfaceLevelStepMeters = 0.5;
+
+// ── rectilinear wall outline (L / T shaped walls) ────────────────────────────
+
+/// Grid cell (metres) the wall-outline tracer bins the wall's in-plane
+/// points into. Coarse enough that a dense 3–5 cm scan fills every surface
+/// cell, fine enough to resolve door-width (≥ 0.9 m) notches. Unvalidated
+/// until device-tested.
+const double wallOutlineCellMeters = 0.12;
+
+/// Occupied grid cells below this count are too small to show a supported
+/// L/T step — the convex hull stays. Unvalidated until device-tested.
+const int wallOutlineMinCells = 24;
+
+/// The largest connected component must hold at least this share of the
+/// occupied cells, else the footprint is fragmented (a patchwork, not one
+/// wall with a notch) and the hull stays — a wrong outline is worse than a
+/// hull. Unvalidated until device-tested.
+const double wallOutlineMajorityFraction = 0.9;
+
+/// The traced outline must cut at least this share of the convex hull's
+/// area away, else the footprint is convex enough that the hull is already
+/// the tight outline (a rectangle traces to the hull anyway) — replace the
+/// hull only when there IS a genuine notch. Unvalidated until device-tested.
+const double wallOutlineMinNotchFraction = 0.08;
+
+/// Share of the wall's points allowed outside the final rectilinear outline
+/// (beyond one cell's grace) before the trace counts as failed and the hull
+/// stays. Unvalidated until device-tested.
+const double wallOutlineMaxOutsideFraction = 0.02;
+
 // ── point-normal estimation (positions-only meshes) ──────────────────────────
 
 /// Point normals are estimated for at most this many points (evenly
@@ -554,6 +619,7 @@ PlaneFitResult fitPlanes(
       normal: seeds[s].normal,
       d: seeds[s].d,
       band: band,
+      options: o,
     );
     if (r == null) continue;
     regions.add(r);
@@ -635,6 +701,7 @@ PlaneFitResult fitPlanes(
         normal: found[k].normal,
         d: found[k].d,
         band: band,
+        options: o,
       );
       if (r == null) continue;
       regions.add(r);
@@ -653,8 +720,13 @@ PlaneFitResult fitPlanes(
   // member planes' spread as its thickness — as do pieces of ONE
   // drift-tilted ceiling (near-horizontal in the upper half, axes within
   // the ceiling tolerance of each other, gap up to
-  // [maxThickCeilingGapMeters]).
-  _mergeCoplanarRegions(regions, positions, band, o, midHeight);
+  // [maxThickCeilingGapMeters]; drift-BENT pieces that merely fold along a
+  // shared edge merge the same way — see [_mergeRule]).
+  _mergeCoplanarRegions(regions, positions, band, o, midHeight, minY, maxY);
+  // Merge same-class DUPLICATES the coplanar rule passed by: one wall
+  // fitted twice as two planes ~8° apart (drift rotated the second fit off
+  // the first on the real Room_2 scan) is ONE wall afterwards.
+  _mergeDuplicateWalls(regions, positions, band, o, lowerQuarter, upperQuarter);
 
   // extentCovered reference density: inliers per m² of the best-covered
   // plane's bounding rectangle. Relative by design — documented in
@@ -667,7 +739,10 @@ PlaneFitResult fitPlanes(
     }
   }
 
-  final objects = <PrimitiveObject>[];
+  // One draft per surviving region: everything the object needs, computed
+  // once, so the surface-level consistency pass below can still CHANGE the
+  // class before the objects are built (they are immutable).
+  final drafts = <_ObjectDraft>[];
   for (final r in regions) {
     // inlierRatio denominator: every point inside the outline's bounding
     // slab (distance band × outline bounding rectangle), claimed or not.
@@ -700,96 +775,21 @@ PlaneFitResult fitPlanes(
             .toDouble()
         : 0.0;
 
-    // Classing — geometry only, road only by explicit user tag. Tilt is
-    // measured against the mesh's height range: a near-horizontal plane is
-    // GROUND below the mesh's mid-height and CEILING at or above it (the
-    // normal may point either way — the axis test already accepts both
-    // signs). Ground and ceiling carry their own drift tolerances — the
-    // real ceiling-pointed room scan tilted its ceiling up to ~20° off
-    // horizontal. Beyond those, a plane within [wallMaxTiltDeg] of
-    // vertical is a wall (sheet-pile gate below), and a plane within
-    // [wallMaxDriftTiltDeg] of vertical whose centroid lies between the
-    // lower and upper quarters of the height range — neither a floor nor a
-    // ceiling candidate — is drift-tilted wall. THEN, only when every
-    // exact tilt rule failed, the HEIGHT BANDS finish what drift started
-    // (the real recording's ceiling fragments bent 26–36° from
-    // horizontal): top band → ceiling, bottom band → ground, middle band →
-    // wall within the band tilt tolerances. Anything still unclassed — a
-    // near-horizontal middle-band surface (a table top: it fails every
-    // band's position test) or a plane steeper than every band's tilt
-    // gate — stays unclassified.
-    final thetaDeg = _deg(math.asin(r.normal.y.abs().clamp(0.0, 1.0)));
+    // Classing — geometry only, road only by explicit user tag (see
+    // [_classifyRegion] for the full rule and its reasoning).
     final isRoad =
         r.detectedIndex >= 0 && roadTagIds.contains('${r.detectedIndex}');
-    var cls = VectorClass.unclassifiedPlane;
-    ({double period, double amplitude})? ripple;
-    if (isRoad) {
-      cls = VectorClass.road;
-    } else if (thetaDeg >= 90.0 - o.groundMaxTiltDeg &&
-        r.centroid.y < midHeight) {
-      cls = VectorClass.ground;
-    } else if (thetaDeg >= 90.0 - o.ceilingMaxTiltDeg &&
-        r.centroid.y >= midHeight) {
-      cls = VectorClass.ceiling;
-    } else if (thetaDeg <= o.wallMaxTiltDeg) {
-      final minExtent = math.min(r.uExtent, r.vExtent);
-      final maxExtent = math.max(r.uExtent, r.vExtent);
-      final aspect =
-          minExtent > _minOutlineRectAreaM2 ? maxExtent / minExtent : 0.0;
-      // The long in-plane axis is the wall's length; the ripple pattern is
-      // searched along the in-plane direction perpendicular to it.
-      final tRipple = r.uExtent >= r.vExtent ? r.t2 : r.t1;
-      ripple = _measureRipple(
-        positions: positions,
-        verts: r.verts,
-        centroid: r.centroid,
-        tRipple: tRipple,
-        normal: r.normal,
-        d: r.d,
-        options: o,
-      );
-      final isSheetPile =
-          aspect >= o.sheetPileMinAspectRatio &&
-              r.polygonArea >= o.sheetPileMinAreaM2 &&
-              ripple != null;
-      cls = isSheetPile ? VectorClass.sheetPile : VectorClass.wall;
-    } else if (thetaDeg <= o.wallMaxDriftTiltDeg &&
-        r.centroid.y >= lowerQuarter &&
-        r.centroid.y <= upperQuarter) {
-      // Drift-tilted wall: off the strict vertical band, but the centroid
-      // sits between the height range's lower and upper quarters — neither
-      // a floor nor a ceiling candidate can land there. No ripple search:
-      // this is a classing tolerance, not a corrugation measurement.
-      cls = VectorClass.wall;
-    } else if (r.centroid.y >= ceilingBandBottomY &&
-        thetaDeg >= 90.0 - PlaneFitOptions.ceilingMaxBandTiltDeg) {
-      // Height-band ceiling: the exact tilt rules passed this fragment by
-      // (drift bent the real recording's ceiling 26–36° from horizontal),
-      // but the centroid sits in the top band of the mesh's height range
-      // and the plane is still within
-      // [PlaneFitOptions.ceilingMaxBandTiltDeg] of horizontal — a ceiling
-      // is the room's TOP surface even where it slopes (sloped ceilings,
-      // vaults). No ripple search: a classing tolerance, not a
-      // corrugation measurement.
-      cls = VectorClass.ceiling;
-    } else if (r.centroid.y <= groundBandTopY &&
-        thetaDeg >= 90.0 - PlaneFitOptions.groundMaxBandTiltDeg) {
-      // Height-band ground: the mirror rule — the room's BOTTOM surface,
-      // even where it slopes. Deliberately tighter tilt than the ceiling
-      // band: floors slope less, and a steeper low surface is a ramp or
-      // pit wall, which stays unclassified unless the wall band takes it.
-      cls = VectorClass.ground;
-    } else if (r.centroid.y > groundBandTopY &&
-        r.centroid.y < ceilingBandBottomY &&
-        thetaDeg <= PlaneFitOptions.wallMaxBandTiltDeg) {
-      // Height-band wall: a centroid in the MIDDLE band — above the ground
-      // band, below the ceiling band — cannot be a floor or a ceiling (a
-      // near-horizontal surface there, e.g. a table top, fails both bands'
-      // position tests and stays unclassified); within
-      // [PlaneFitOptions.wallMaxBandTiltDeg] of vertical it is a drift-
-      // bent wall.
-      cls = VectorClass.wall;
-    }
+    var (:cls, :ripple) = _classifyRegion(
+      r,
+      positions: positions,
+      o: o,
+      midHeight: midHeight,
+      lowerQuarter: lowerQuarter,
+      upperQuarter: upperQuarter,
+      groundBandTopY: groundBandTopY,
+      ceilingBandBottomY: ceilingBandBottomY,
+      isRoad: isRoad,
+    );
 
     var confidence =
         math.sqrt(ratio * extent).clamp(0.0, 1.0).toDouble();
@@ -799,6 +799,7 @@ PlaneFitResult fitPlanes(
         // A candidate this weak is not a sheet pile. It still passed the
         // near-vertical test on the way here, so it stays a wall (the
         // halving no longer applies) rather than losing its class.
+        final thetaDeg = _deg(math.asin(r.normal.y.abs().clamp(0.0, 1.0)));
         cls = thetaDeg <= o.wallMaxTiltDeg
             ? VectorClass.wall
             : VectorClass.unclassifiedPlane;
@@ -814,39 +815,68 @@ PlaneFitResult fitPlanes(
       continue;
     }
 
-    objects.add(
-      PrimitiveObject(
-        id: '$scanId-p${r.seedIndex}',
+    drafts.add(
+      _ObjectDraft(
+        region: r,
         cls: cls,
-        kind: PrimitiveKind.plane,
-        normal: Vector3.copy(r.normal),
-        d: r.d,
-        frame: PrimitiveFrame(
-          centroid: Vector3.copy(r.centroid),
-          basis: [
-            Vector3.copy(r.t1),
-            Vector3.copy(r.t2),
-            Vector3.copy(r.normal),
-          ],
-        ),
-        outline: List.of(r.outline),
-        inlierCount: meshInliers,
+        confidence: confidence,
+        meshInliers: meshInliers,
         inlierRatio: ratio,
         extentCovered: extent,
-        rmsMm: r.rms * 1000.0,
-        confidence: confidence,
-        provisional: provisional,
-        sourcePass: sourcePass,
-        fittedMesh: fittedMesh,
-        bboxExtent: Vector3(r.uExtent, r.vExtent, r.nExtent),
-        ripplePeriod: ripple?.period,
-        rippleAmplitude: ripple?.amplitude,
-        thicknessMeters: r.thickMerge && r.thicknessMeters > _minOutlineRectAreaM2
-            ? r.thicknessMeters
-            : null,
+        ripple: ripple,
       ),
     );
   }
+
+  // Surface-level consistency: one room has ONE floor and ONE ceiling. When
+  // several same-class horizontal surfaces sit more than one step height
+  // apart (drift phantom duplicates of the floor), the best-measured one
+  // keeps its class and the others are demoted to `unclassifiedPlane` —
+  // counted, never deleted (see [_demoteInconsistentSurfaces]). A
+  // FINAL-PASS repair only: a live fit is provisional and its warm-start
+  // architecture counts on a newly seen parallel plane surviving as its
+  // own object (a second floor seeds the next fit — demoting it would
+  // lose the surface the snapshot saw).
+  final inconsistentSurfaces = sourcePass == FitSource.finalPass
+      ? _demoteInconsistentSurfaces(drafts)
+      : 0;
+
+  final objects = <PrimitiveObject>[
+    for (final d in drafts)
+      PrimitiveObject(
+        id: '$scanId-p${d.region.seedIndex}',
+        cls: d.cls,
+        kind: PrimitiveKind.plane,
+        normal: Vector3.copy(d.region.normal),
+        d: d.region.d,
+        frame: PrimitiveFrame(
+          centroid: Vector3.copy(d.region.centroid),
+          basis: [
+            Vector3.copy(d.region.t1),
+            Vector3.copy(d.region.t2),
+            Vector3.copy(d.region.normal),
+          ],
+        ),
+        outline: List.of(d.region.outline),
+        inlierCount: d.meshInliers,
+        inlierRatio: d.inlierRatio,
+        extentCovered: d.extentCovered,
+        rmsMm: d.region.rms * 1000.0,
+        confidence: d.confidence,
+        provisional: provisional,
+        sourcePass: sourcePass,
+        fittedMesh: fittedMesh,
+        bboxExtent:
+            Vector3(d.region.uExtent, d.region.vExtent, d.region.nExtent),
+        ripplePeriod: d.ripple?.period,
+        rippleAmplitude: d.ripple?.amplitude,
+        thicknessMeters:
+            d.region.thickMerge &&
+                d.region.thicknessMeters > _minOutlineRectAreaM2
+            ? d.region.thicknessMeters
+            : null,
+      ),
+  ];
 
   // Stable ordering: descending inlier count, then id.
   objects.sort((a, b) {
@@ -863,6 +893,7 @@ PlaneFitResult fitPlanes(
     pointCount: pointCount,
     unclaimedPointCount: pointCount - claimedByObjects,
     voxelSizeMeters: o.voxelSizeMeters,
+    inconsistentSurfaces: inconsistentSurfaces,
   );
 }
 
@@ -1633,6 +1664,198 @@ List<int> _regionSizes(List<int> owner, int seedCount) {
 
 // ── region geometry: hull, outline, extents ──────────────────────────────────
 
+/// One surviving region's object data, held mutable long enough for the
+/// surface-level consistency pass to change its class before the immutable
+/// [PrimitiveObject]s are built.
+class _ObjectDraft {
+  _ObjectDraft({
+    required this.region,
+    required this.cls,
+    required this.confidence,
+    required this.meshInliers,
+    required this.inlierRatio,
+    required this.extentCovered,
+    required this.ripple,
+  });
+
+  final _Region region;
+  VectorClass cls;
+  double confidence;
+  final int meshInliers;
+  final double inlierRatio;
+  final double extentCovered;
+  final ({double period, double amplitude})? ripple;
+}
+
+/// The classing rule, extracted verbatim from the object loop so callers
+/// (the loop and the merge-time gates) read one definition. Geometry only,
+/// road only by explicit user tag. Tilt is measured against the mesh's
+/// height range: a near-horizontal plane is GROUND below the mesh's
+/// mid-height and CEILING at or above it (the normal may point either way —
+/// the axis test already accepts both signs). Ground and ceiling carry
+/// their own drift tolerances — the real ceiling-pointed room scan tilted
+/// its ceiling up to ~20° off horizontal. Beyond those, a plane within
+/// [PlaneFitOptions.wallMaxTiltDeg] of vertical is a wall (sheet-pile gate
+/// inside), and a plane within [PlaneFitOptions.wallMaxDriftTiltDeg] of
+/// vertical whose centroid lies between the lower and upper quarters of the
+/// height range — neither a floor nor a ceiling candidate — is drift-tilted
+/// wall. THEN, only when every exact tilt rule failed, the HEIGHT BANDS
+/// finish what drift started (the real recording's ceiling fragments bent
+/// 26–36° from horizontal): top band → ceiling, bottom band → ground,
+/// middle band → wall within the band tilt tolerances. Anything still
+/// unclassed — a near-horizontal middle-band surface (a table top: it
+/// fails every band's position test) or a plane steeper than every band's
+/// tilt gate — stays unclassified.
+({VectorClass cls, ({double period, double amplitude})? ripple})
+    _classifyRegion(
+  _Region r, {
+  required Float32List positions,
+  required PlaneFitOptions o,
+  required double midHeight,
+  required double lowerQuarter,
+  required double upperQuarter,
+  required double groundBandTopY,
+  required double ceilingBandBottomY,
+  required bool isRoad,
+  bool skipRipple = false,
+}) {
+  final thetaDeg = _deg(math.asin(r.normal.y.abs().clamp(0.0, 1.0)));
+  if (isRoad) {
+    return (cls: VectorClass.road, ripple: null);
+  } else if (thetaDeg >= 90.0 - o.groundMaxTiltDeg &&
+      r.centroid.y < midHeight) {
+    return (cls: VectorClass.ground, ripple: null);
+  } else if (thetaDeg >= 90.0 - o.ceilingMaxTiltDeg &&
+      r.centroid.y >= midHeight) {
+    return (cls: VectorClass.ceiling, ripple: null);
+  } else if (thetaDeg <= o.wallMaxTiltDeg) {
+    final minExtent = math.min(r.uExtent, r.vExtent);
+    final maxExtent = math.max(r.uExtent, r.vExtent);
+    final aspect =
+        minExtent > _minOutlineRectAreaM2 ? maxExtent / minExtent : 0.0;
+    // The long in-plane axis is the wall's length; the ripple pattern is
+    // searched along the in-plane direction perpendicular to it.
+    final tRipple = r.uExtent >= r.vExtent ? r.t2 : r.t1;
+    final ripple = skipRipple
+        ? null
+        : _measureRipple(
+            positions: positions,
+            verts: r.verts,
+            centroid: r.centroid,
+            tRipple: tRipple,
+            normal: r.normal,
+            d: r.d,
+            options: o,
+          );
+    final isSheetPile = aspect >= o.sheetPileMinAspectRatio &&
+        r.polygonArea >= o.sheetPileMinAreaM2 &&
+        ripple != null;
+    return (
+      cls: isSheetPile ? VectorClass.sheetPile : VectorClass.wall,
+      ripple: ripple,
+    );
+  } else if (thetaDeg <= o.wallMaxDriftTiltDeg &&
+      r.centroid.y >= lowerQuarter &&
+      r.centroid.y <= upperQuarter) {
+    // Drift-tilted wall: off the strict vertical band, but the centroid
+    // sits between the height range's lower and upper quarters — neither
+    // a floor nor a ceiling candidate can land there. No ripple search:
+    // this is a classing tolerance, not a corrugation measurement.
+    return (cls: VectorClass.wall, ripple: null);
+  } else if (r.centroid.y >= ceilingBandBottomY &&
+      thetaDeg >= 90.0 - PlaneFitOptions.ceilingMaxBandTiltDeg) {
+    // Height-band ceiling: the exact tilt rules passed this fragment by
+    // (drift bent the real recording's ceiling 26–36° from horizontal),
+    // but the centroid sits in the top band of the mesh's height range
+    // and the plane is still within
+    // [PlaneFitOptions.ceilingMaxBandTiltDeg] of horizontal — a ceiling
+    // is the room's TOP surface even where it slopes (sloped ceilings,
+    // vaults). No ripple search: a classing tolerance, not a corrugation
+    // measurement.
+    return (cls: VectorClass.ceiling, ripple: null);
+  } else if (r.centroid.y <= groundBandTopY &&
+      thetaDeg >= 90.0 - PlaneFitOptions.groundMaxBandTiltDeg) {
+    // Height-band ground: the mirror rule — the room's BOTTOM surface,
+    // even where it slopes. Deliberately tighter tilt than the ceiling
+    // band: floors slope less, and a steeper low surface is a ramp or
+    // pit wall, which stays unclassified unless the wall band takes it.
+    return (cls: VectorClass.ground, ripple: null);
+  } else if (r.centroid.y > groundBandTopY &&
+      r.centroid.y < ceilingBandBottomY &&
+      thetaDeg <= PlaneFitOptions.wallMaxBandTiltDeg) {
+    // Height-band wall: a centroid in the MIDDLE band — above the ground
+    // band, below the ceiling band — cannot be a floor or a ceiling (a
+    // near-horizontal surface there, e.g. a table top, fails both bands'
+    // position tests and stays unclassified); within
+    // [PlaneFitOptions.wallMaxBandTiltDeg] of vertical it is a drift-
+    // bent wall.
+    return (cls: VectorClass.wall, ripple: null);
+  }
+  return (cls: VectorClass.unclassifiedPlane, ripple: null);
+}
+
+/// Whether [r] classes wall by the EXACT tilt rules — the cheap
+/// ripple-free check the duplicate-wall merge gates on (a sheet-pile
+/// candidate is a wall for merging purposes; the confidence degrade does
+/// not apply pre-object).
+bool _isWallCandidateForMerge(
+  _Region r,
+  PlaneFitOptions o,
+  double lowerQuarter,
+  double upperQuarter,
+) {
+  final thetaDeg = _deg(math.asin(r.normal.y.abs().clamp(0.0, 1.0)));
+  if (thetaDeg <= o.wallMaxTiltDeg) return true;
+  return thetaDeg <= o.wallMaxDriftTiltDeg &&
+      r.centroid.y >= lowerQuarter &&
+      r.centroid.y <= upperQuarter;
+}
+
+/// Surface-level consistency: one room has ONE floor and ONE ceiling. When
+/// several same-class surfaces sit more than [surfaceLevelStepMeters] apart
+/// in height, they cannot be one walking surface — on the real Room_2 scan
+/// drift re-fitted the floor twice (one phantom 0.55 m BELOW the real
+/// floor, one 0.97 m above it). The BEST-MEASURED member (most inliers;
+/// ties to the lowest ground / highest ceiling centroid) keeps its class —
+/// NOT simply the lowest/highest: on Room_2 the literal lowest "ground" was
+/// an 866-point phantom and the literal keep would have demoted the real
+/// 6,494-point floor. The others are demoted to `unclassifiedPlane` — kept
+/// on the map, never deleted — and the count is reported as
+/// [PlaneFitResult.inconsistentSurfaces]. Returns how many were demoted.
+int _demoteInconsistentSurfaces(List<_ObjectDraft> drafts) {
+  var demoted = 0;
+  void arbitrate(VectorClass cls, bool keepHighest) {
+    final members = [
+      for (final d in drafts)
+        if (d.cls == cls) d,
+    ];
+    if (members.length < 2) return;
+    var keeper = members[0];
+    for (final m in members.skip(1)) {
+      if (m.meshInliers != keeper.meshInliers) {
+        if (m.meshInliers > keeper.meshInliers) keeper = m;
+      } else if (keepHighest
+          ? m.region.centroid.y > keeper.region.centroid.y
+          : m.region.centroid.y < keeper.region.centroid.y) {
+        keeper = m;
+      }
+    }
+    for (final m in members) {
+      if (identical(m, keeper)) continue;
+      if ((m.region.centroid.y - keeper.region.centroid.y).abs() >
+          surfaceLevelStepMeters) {
+        m.cls = VectorClass.unclassifiedPlane;
+        demoted++;
+      }
+    }
+  }
+
+  arbitrate(VectorClass.ground, false);
+  arbitrate(VectorClass.ceiling, true);
+  return demoted;
+}
+
+
 class _Region {
   _Region({
     required this.seedIndex,
@@ -1705,6 +1928,7 @@ _Region? _buildRegion({
   required Vector3 normal,
   required double d,
   required double band,
+  PlaneFitOptions? options,
   double offsetLo = 0,
   double offsetHi = 0,
   bool thickMerge = false,
@@ -1772,14 +1996,49 @@ _Region? _buildRegion({
   }
   loop = _simplifyLoop(loop, us, vs, _maxOutlineVertices);
 
-  final outline = <Vector3>[
-    for (final k in loop)
-      Vector3(
-        cx + us[k] * t1.x + vs[k] * t2.x,
-        cy + us[k] * t1.y + vs[k] * t2.y,
-        cz + us[k] * t1.z + vs[k] * t2.z,
-      ),
-  ];
+  // Rectilinear wall outline: for a near-vertical wall the convex hull
+  // cuts an L/T-shaped footprint's notch diagonally (the hull claims
+  // empty space). Try the orthogonal-step trace first; keep the hull
+  // whenever the trace is not clearly supported (the criterion is stated
+  // on [_rectilinearWallOutline]) — a wrong outline is worse than a hull.
+  final thetaDeg = _deg(math.asin(normal.y.abs().clamp(0.0, 1.0)));
+  List<(double, double)>? rect;
+  if (options != null &&
+      thetaDeg <= options.wallMaxDriftTiltDeg &&
+      count >= 3 * wallOutlineMinCells) {
+    rect = _rectilinearWallOutline(
+      us: us,
+      vs: vs,
+      uMin: uMin,
+      uMax: uMax,
+      vMin: vMin,
+      vMax: vMax,
+      hullArea: _loopArea(loop, us, vs),
+    );
+  }
+  final List<Vector3> outline;
+  final double polygonArea;
+  if (rect != null) {
+    outline = <Vector3>[
+      for (final (u, v) in rect)
+        Vector3(
+          cx + u * t1.x + v * t2.x,
+          cy + u * t1.y + v * t2.y,
+          cz + u * t1.z + v * t2.z,
+        ),
+    ];
+    polygonArea = _polyAreaUV(rect);
+  } else {
+    outline = <Vector3>[
+      for (final k in loop)
+        Vector3(
+          cx + us[k] * t1.x + vs[k] * t2.x,
+          cy + us[k] * t1.y + vs[k] * t2.y,
+          cz + us[k] * t1.z + vs[k] * t2.z,
+        ),
+    ];
+    polygonArea = _loopArea(loop, us, vs);
+  }
 
   return _Region(
     seedIndex: seedIndex,
@@ -1796,7 +2055,7 @@ _Region? _buildRegion({
     vMin: vMin,
     vMax: vMax,
     rectArea: (uMax - uMin) * (vMax - vMin),
-    polygonArea: _loopArea(loop, us, vs),
+    polygonArea: polygonArea,
     nExtent: sMax - sMin,
     rms: math.sqrt(sumSq / count),
     offsetLo: offsetLo,
@@ -1910,6 +2169,454 @@ double _pointSegmentDistance(
   return math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
 }
 
+// ── rectilinear wall outline ─────────────────────────────────────────────────
+
+/// An orthogonal-step (rectilinear) outline for a wall's inlier footprint,
+/// or null when the step shape is NOT clearly supported and the convex
+/// hull must stay — a wrong outline is worse than a hull.
+///
+/// The algorithm bins the wall-plane points (u, v) into a grid of
+/// [wallOutlineCellMeters] cells, marks occupied cells, drops isolated
+/// cells (single-cell noise spurs), fills ENCLOSED holes (a doorway fully
+/// inside the footprint cannot be cut keyhole-style; the hull covers it
+/// the same way, so no worse — a doorway that opens through the boundary
+/// stays a notch), keeps the largest 4-connected component, traces the
+/// component's boundary as an axis-aligned polygon (crack following,
+/// interior on the left → counter-clockwise), and simplifies it by merging
+/// collinear runs and straightening jogs of up to one cell (endpoints snap
+/// onto the longer neighbouring edge's line, so every edge stays
+/// axis-aligned).
+///
+/// The trace REPLACES the hull only when all of these hold (the criterion):
+///   • the footprint is not fragmented — one component holds at least
+///     [wallOutlineMajorityFraction] of the occupied cells and at least
+///     [wallOutlineMinCells] of them (a patchwork has no single step
+///     shape);
+///   • the simplified polygon keeps at most [_maxOutlineVertices] vertices
+///     (a diagonal wall renders as an unresolvable staircase — hull);
+///   • the polygon cuts at least [wallOutlineMinNotchFraction] of the
+///     hull's area away — otherwise the footprint is convex enough that
+///     the hull IS the tight outline (a rectangle traces to the hull);
+///   • the polygon's area stays within 10% above the hull's (sanity — the
+///     trace may not claim materially more than the hull);
+///   • all but [wallOutlineMaxOutsideFraction] of the points lie inside
+///     the polygon or within 1.5 cells of it (the trace must not abandon
+///     the points it outlines).
+/// Any failure → null → the caller keeps the hull.
+
+List<(double, double)>? _rectilinearWallOutline({
+  required List<double> us,
+  required List<double> vs,
+  required double uMin,
+  required double uMax,
+  required double vMin,
+  required double vMax,
+  required double hullArea,
+}) {
+  final uExtent = uMax - uMin;
+  final vExtent = vMax - vMin;
+  if (!(uExtent > 0) || !(vExtent > 0)) return null;
+  var cols = (uExtent / wallOutlineCellMeters).round();
+  var rows = (vExtent / wallOutlineCellMeters).round();
+  if (cols < 1) cols = 1;
+  if (cols > 400) cols = 400;
+  if (rows < 1) rows = 1;
+  if (rows > 400) rows = 400;
+  if (cols * rows < wallOutlineMinCells) return null;
+  final cellU = uExtent / cols;
+  final cellV = vExtent / rows;
+
+  // Occupancy: the grid spans the points' bounds exactly, so the traced
+  // min/max sides land on the measured extents.
+  final occupied = List<bool>.filled(cols * rows, false);
+  for (var k = 0; k < us.length; k++) {
+    var i = ((us[k] - uMin) / cellU).floor();
+    var j = ((vs[k] - vMin) / cellV).floor();
+    if (i < 0) i = 0;
+    if (i >= cols) i = cols - 1;
+    if (j < 0) j = 0;
+    if (j >= rows) j = rows - 1;
+    occupied[j * cols + i] = true;
+  }
+  var total = 0;
+  for (final o in occupied) {
+    if (o) total++;
+  }
+  if (total < wallOutlineMinCells) {
+    return null;
+  }
+
+  // Drop isolated cells: a single occupied cell with no occupied
+  // 4-neighbour is a noise spur, not wall surface.
+  final cleaned = List<bool>.filled(cols * rows, false);
+  for (var j = 0; j < rows; j++) {
+    for (var i = 0; i < cols; i++) {
+      final k = j * cols + i;
+      if (!occupied[k]) continue;
+      final anyNeighbour = (i > 0 && occupied[k - 1]) ||
+          (i + 1 < cols && occupied[k + 1]) ||
+          (j > 0 && occupied[k - cols]) ||
+          (j + 1 < rows && occupied[k + cols]);
+      if (anyNeighbour) cleaned[k] = true;
+    }
+  }
+
+  // Fill ENCLOSED holes: flood-fill the empty cells from the grid border;
+  // unreachable empties are holes inside the footprint and are covered.
+  final outside = List<bool>.filled(cols * rows, false);
+  final stack = <int>[];
+  void seedEmpty(int i, int j) {
+    final k = j * cols + i;
+    if (!cleaned[k] && !outside[k]) {
+      outside[k] = true;
+      stack.add(k);
+    }
+  }
+
+  for (var i = 0; i < cols; i++) {
+    seedEmpty(i, 0);
+    seedEmpty(i, rows - 1);
+  }
+  for (var j = 0; j < rows; j++) {
+    seedEmpty(0, j);
+    seedEmpty(cols - 1, j);
+  }
+  while (stack.isNotEmpty) {
+    final k = stack.removeLast();
+    final i = k % cols;
+    final j = k ~/ cols;
+    if (i > 0) seedEmpty(i - 1, j);
+    if (i + 1 < cols) seedEmpty(i + 1, j);
+    if (j > 0) seedEmpty(i, j - 1);
+    if (j + 1 < rows) seedEmpty(i, j + 1);
+  }
+  final mask = List<bool>.filled(cols * rows, false);
+  var filled = 0;
+  for (var k = 0; k < mask.length; k++) {
+    if (cleaned[k] || !outside[k]) {
+      mask[k] = true;
+      filled++;
+    }
+  }
+  if (filled < wallOutlineMinCells) {
+    return null;
+  }
+
+  // Largest 4-connected component; a fragmented remainder means the
+  // footprint has no single supported step shape → hull.
+  final comp = List<int>.filled(cols * rows, -1);
+  var best = -1;
+  var bestSize = 0;
+  var compCount = 0;
+  for (var k0 = 0; k0 < mask.length; k0++) {
+    if (!mask[k0] || comp[k0] >= 0) continue;
+    final id = compCount++;
+    var size = 0;
+    final queue = <int>[k0];
+    comp[k0] = id;
+    while (queue.isNotEmpty) {
+      final k = queue.removeLast();
+      size++;
+      final i = k % cols;
+      final j = k ~/ cols;
+      void visit(int ni, int nj) {
+        if (ni < 0 || ni >= cols || nj < 0 || nj >= rows) return;
+        final nk = nj * cols + ni;
+        if (mask[nk] && comp[nk] < 0) {
+          comp[nk] = id;
+          queue.add(nk);
+        }
+      }
+
+      visit(i - 1, j);
+      visit(i + 1, j);
+      visit(i, j - 1);
+      visit(i, j + 1);
+    }
+    if (size > bestSize) {
+      bestSize = size;
+      best = id;
+    }
+  }
+  if (best < 0 || bestSize < wallOutlineMinCells) {
+    return null;
+  }
+  if (bestSize < wallOutlineMajorityFraction * filled) {
+    return null;
+  }
+  final inBest = List<bool>.filled(cols * rows, false);
+  for (var k = 0; k < mask.length; k++) {
+    if (mask[k] && comp[k] == best) inBest[k] = true;
+  }
+
+  // Directed boundary edges of the component: interior on the LEFT of
+  // travel, so the traced loop is counter-clockwise in (u, v).
+  final edges = <int, List<int>>{}; // corner key → leaving directions
+  // Direction code: (di + 1) * 3 + (dj + 1) — multiplier 3 because each
+  // axis spans three values; a multiplier of 2 made codes collide and the
+  // walk step diagonally off the grid.
+  void addEdge(int ci, int cj, int di, int dj) {
+    final key = ci * (rows + 1) + cj;
+    final dk = (di + 1) * 3 + (dj + 1);
+    final bucket = edges.putIfAbsent(key, () => <int>[]);
+    if (!bucket.contains(dk)) bucket.add(dk);
+  }
+
+  for (var j = 0; j < rows; j++) {
+    for (var i = 0; i < cols; i++) {
+      if (!inBest[j * cols + i]) continue;
+      final up = j + 1 >= rows || !inBest[(j + 1) * cols + i];
+      final down = j - 1 < 0 || !inBest[(j - 1) * cols + i];
+      final left = i - 1 < 0 || !inBest[j * cols + i - 1];
+      final right = i + 1 >= cols || !inBest[j * cols + i + 1];
+      if (up) addEdge(i + 1, j + 1, -1, 0); // top side: travel −u
+      if (down) addEdge(i, j, 1, 0); // bottom side: travel +u
+      if (right) addEdge(i + 1, j, 0, 1); // right side: travel +v
+      if (left) addEdge(i, j + 1, 0, -1); // left side: travel −v
+    }
+  }
+  if (edges.isEmpty) {
+    return null;
+  }
+
+  // Walk the boundary loop, preferring the RIGHT turn — with the interior
+  // on the left this hugs the boundary consistently (also across a pinch
+  // vertex, where the footprint diagonal-touches itself).
+  final startCorner = edges.keys.reduce((a, b) => a < b ? a : b);
+  final startDirs = edges[startCorner]!..sort();
+  var d = startDirs.first;
+  final startDir = d;
+  var ci = startCorner ~/ (rows + 1);
+  var cj = startCorner % (rows + 1);
+  final visited = <(int, int, int)>[]; // (cornerI, cornerJ, leavingDir)
+  var closed = false;
+  var guard = 4 * cols * rows + 8;
+  while (guard-- > 0) {
+    visited.add((ci, cj, d));
+    final key = ci * (rows + 1) + cj;
+    final bucket = edges[key]!;
+    bucket.remove(d);
+    if (bucket.isEmpty) edges.remove(key);
+    final di = d ~/ 3 - 1;
+    final dj = d % 3 - 1;
+    ci += di;
+    cj += dj;
+    final backAtStart = ci * (rows + 1) + cj == startCorner;
+    int? next;
+    for (final cand in [(dj, -di), (di, dj), (-dj, di)]) {
+      final nk = (cand.$1 + 1) * 3 + (cand.$2 + 1);
+      final b = edges[ci * (rows + 1) + cj];
+      if (b != null && b.contains(nk)) {
+        next = nk;
+        break;
+      }
+    }
+    if (next == null && backAtStart) {
+      // The starting edge was consumed on departure, so the map lookup
+      // above cannot see it — the loop closes when the walk is back at
+      // the start corner and the start direction is a legal continuation
+      // (right, straight or left turn) of the arrival direction.
+      for (final cand in [(dj, -di), (di, dj), (-dj, di)]) {
+        if ((cand.$1 + 1) * 3 + (cand.$2 + 1) == startDir) {
+          next = startDir;
+          break;
+        }
+      }
+    }
+    if (next == null) break;
+    if (backAtStart && next == startDir) {
+      closed = true;
+      break;
+    }
+    d = next;
+  }
+  if (!closed || guard <= 0) {
+    return null;
+  }
+
+  // Turning points only: a vertex stays where the direction changes.
+  final poly = <(double, double)>[];
+  final n = visited.length;
+  for (var i = 0; i < n; i++) {
+    final cur = visited[i];
+    final prevD = visited[(i + n - 1) % n].$3;
+    if (prevD == cur.$3) continue; // straight through
+    poly.add((uMin + cur.$1 * cellU, vMin + cur.$2 * cellV));
+  }
+  if (poly.length < 4) {
+    return null;
+  }
+
+  // Simplify: straighten jogs of up to one cell while keeping every edge
+  // axis-aligned.
+  final simplified = _simplifyRectilinear(poly, math.max(cellU, cellV));
+  if (simplified == null || simplified.length < 4) {
+    return null;
+  }
+  if (simplified.length > _maxOutlineVertices) {
+    return null;
+  }
+
+  // Validation: the trace must be clearly supported, never worse.
+  final area = _polyAreaUV(simplified);
+  if (area <= _minOutlineRectAreaM2) {
+    return null;
+  }
+  if (area > hullArea * 1.10) {
+    return null;
+  } // sanity: not beyond the hull
+  if (area > hullArea * (1.0 - wallOutlineMinNotchFraction)) {
+    {
+    return null;
+  } // no genuine notch: the hull is already the tight outline
+  }
+  var outsidePoints = 0;
+  final grace = 1.5 * math.max(cellU, cellV);
+  for (var k = 0; k < us.length; k++) {
+    if (_insideOrNearPolygon(simplified, us[k], vs[k], grace)) continue;
+    outsidePoints++;
+  }
+  if (outsidePoints > wallOutlineMaxOutsideFraction * us.length) {
+    return null;
+  }
+  return simplified;
+}
+
+/// Unit axis direction of the step [a]→[b]: (±1, 0) / (0, ±1), or null when
+/// the step is not axis-aligned (within 1e-6) or has zero length.
+(int, int)? _axisDir((double, double) a, (double, double) b) {
+  final du = a.$1 - b.$1;
+  final dv = a.$2 - b.$2;
+  const eps = 1e-6;
+  if (du.abs() <= eps && dv.abs() <= eps) return null; // zero length
+  if (du.abs() <= eps) return (0, dv > 0 ? 1 : -1);
+  if (dv.abs() <= eps) return (du > 0 ? 1 : -1, 0);
+  return null; // diagonal edge — not a rectilinear polygon
+}
+
+/// Whether the direction changes at [cur] between [prev]→[cur] and
+/// [cur]→[next] (both must be axis-aligned).
+bool _turns(
+  (double, double) prev,
+  (double, double) cur,
+  (double, double) next,
+) {
+  final dIn = _axisDir(cur, prev);
+  final dOut = _axisDir(next, cur);
+  if (dIn == null || dOut == null) return true;
+  return dIn != dOut;
+}
+
+/// Straighten a rectilinear polygon: merge collinear runs, then repeatedly
+/// remove a jog (a perpendicular edge of at most [snap] between two
+/// parallel edges) by snapping the endpoint of the SHORTER parallel edge
+/// onto the longer one's line — the polygon stays rectilinear and moves at
+/// most one cell off the boundary. Returns null when the loop does not
+/// stabilise, falls below 4 vertices, or an edge is not axis-aligned.
+List<(double, double)>? _simplifyRectilinear(
+  List<(double, double)> src,
+  double snap,
+) {
+  var pts = List<(double, double)>.of(src);
+  var changed = true;
+  var guard = 32 + pts.length * pts.length;
+  while (changed && guard-- > 0) {
+    changed = false;
+    // Merge collinear runs (keep ≥ 4 vertices).
+    final n0 = pts.length;
+    final merged = <(double, double)>[];
+    for (var i = 0; i < n0; i++) {
+      final prev = pts[(i + n0 - 1) % n0];
+      final cur = pts[i];
+      final next = pts[(i + 1) % n0];
+      if (!_turns(prev, cur, next) && n0 - merged.length > 4) {
+        changed = true;
+        continue;
+      }
+      merged.add(cur);
+    }
+    pts = merged;
+    if (pts.length < 4) return null;
+    // Remove one jog per pass: edges a→b, b→c, c→d with e1 = a→b ∥ e3 = c→d
+    // and the jog e2 = b→c perpendicular and shorter than [snap].
+    final m = pts.length;
+    for (var i = 0; i < m && !changed; i++) {
+      final a = pts[(i + m - 1) % m];
+      final b = pts[i];
+      final c = pts[(i + 1) % m];
+      final dP = pts[(i + 2) % m];
+      final e1 = _axisDir(a, b);
+      final e2 = _axisDir(b, c);
+      final e3 = _axisDir(c, dP);
+      if (e1 == null || e2 == null || e3 == null) return null;
+      if (!(e1.$1 == e3.$1 && e1.$2 == e3.$2)) continue; // ends not parallel
+      if (e1.$1 == e2.$1 && e1.$2 == e2.$2) continue; // jog not perpendicular
+      final jogLen =
+          e2.$1 != 0 ? (c.$1 - b.$1).abs() : (c.$2 - b.$2).abs();
+      if (jogLen > snap) continue;
+      if (m - 2 < 4) continue;
+      final len1 =
+          e1.$1 != 0 ? (b.$1 - a.$1).abs() : (b.$2 - a.$2).abs();
+      final len3 =
+          e3.$1 != 0 ? (dP.$1 - c.$1).abs() : (dP.$2 - c.$2).abs();
+      // Snap the shorter parallel edge's far endpoint onto the longer
+      // edge's line: keepFirstLine → dP moves onto a's line; else a moves
+      // onto dP's line. Both moves run along the jog axis, so every edge
+      // stays axis-aligned.
+      final keepFirstLine = len1 >= len3;
+      final out = <(double, double)>[];
+      for (var k = 0; k < m; k++) {
+        if (k == i || k == (i + 1) % m) continue; // drop b and c
+        var p = pts[k];
+        if (k == (i + 2) % m && keepFirstLine) p = (a.$1, dP.$2);
+        if (k == (i + m - 1) % m && !keepFirstLine) p = (dP.$1, a.$2);
+        out.add(p);
+      }
+      pts = out;
+      changed = true;
+    }
+  }
+  if (guard <= 0 || pts.length < 4) return null;
+  for (var i = 0; i < pts.length; i++) {
+    if (_axisDir(pts[i], pts[(i + 1) % pts.length]) == null) return null;
+  }
+  return pts;
+}
+
+/// Point-in-polygon (ray cast) with a grace distance: true when the point
+/// lies inside [poly] or within [grace] of any edge.
+bool _insideOrNearPolygon(
+  List<(double, double)> poly,
+  double px,
+  double py,
+  double grace,
+) {
+  var inside = false;
+  final n = poly.length;
+  for (var i = 0, j = n - 1; i < n; j = i++) {
+    final (xi, yi) = poly[i];
+    final (xj, yj) = poly[j];
+    if (((yi > py) != (yj > py)) &&
+        (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+    if (_pointSegmentDistance(px, py, xi, yi, xj, yj) <= grace) return true;
+  }
+  return inside;
+}
+
+/// Shoelace area of an explicit (u, v) polygon.
+double _polyAreaUV(List<(double, double)> poly) {
+  var sum = 0.0;
+  final n = poly.length;
+  for (var i = 0; i < n; i++) {
+    final a = poly[i];
+    final b = poly[(i + 1) % n];
+    sum += a.$1 * b.$2 - b.$1 * a.$2;
+  }
+  return (sum / 2).abs();
+}
+
 // ── merging coplanar neighbours ──────────────────────────────────────────────
 
 /// Merge coplanar neighbouring regions in place until none mergeable is
@@ -1948,74 +2655,49 @@ void _mergeCoplanarRegions(
   double band,
   PlaneFitOptions o,
   double midHeight,
+  double minY,
+  double maxY,
 ) {
   if (regions.length < 2) return;
   final cosMerge = math.cos(_mergeMaxAngleDeg * math.pi / 180.0);
   final cosCeiling = math.cos(o.ceilingMaxTiltDeg * math.pi / 180.0);
+  // The height-BAND ceiling candidates (drift-bent pieces the exact tilt
+  // rule passed by — see [_isBandCeilingCandidate]) merge at the band's
+  // wider tilt, so a ceiling of several differently tilted pieces is ONE
+  // object before it is judged firm or doubtful.
+  final cosBandCeiling =
+      math.cos(PlaneFitOptions.ceilingMaxBandTiltDeg * math.pi / 180.0);
+  final ceilingBandBottomY =
+      maxY - PlaneFitOptions.heightBandCeilingFraction * (maxY - minY);
   var mergedAny = true;
   while (mergedAny) {
     mergedAny = false;
     for (var i = 0; i < regions.length && !mergedAny; i++) {
       for (var j = i + 1; j < regions.length; j++) {
-        final thick =
-            _mergeRule(regions[i], regions[j], cosMerge, cosCeiling, band, o, midHeight);
+        final thick = _mergeRule(
+          regions[i],
+          regions[j],
+          cosMerge,
+          cosCeiling,
+          cosBandCeiling,
+          band,
+          o,
+          midHeight,
+          ceilingBandBottomY,
+        );
         if (thick == null) continue;
-        final a = regions[i];
-        final b = regions[j];
-        final _Region keep;
-        if (a.detectedIndex >= 0 != (b.detectedIndex >= 0)) {
-          keep = a.detectedIndex >= 0 ? a : b;
-        } else {
-          keep = a.verts.length >= b.verts.length ? a : b;
-        }
-        final union = List<int>.of(a.verts)..addAll(b.verts)..sort();
-        final fit = weightedPlaneFit(positions, union);
-        Vector3 normal;
-        double d;
-        if (fit.normal.length2 <= 0) {
-          // Degenerate union: keep the survivor's fitted plane.
-          normal = keep.normal;
-          d = keep.d;
-        } else {
-          // Keep the survivor's orientation (the road tag and downstream
-          // consumers read the sign).
-          normal = fit.normal.dot(keep.normal) < 0
-              ? -fit.normal
-              : fit.normal;
-          d = normal.dot(fit.centroid);
-        }
-        // Re-project BOTH members' extreme planes onto the merged normal:
-        // the thickness is the spread of the extreme member planes, not of
-        // the inliers (noise would inflate it).
-        var lo = 0.0, hi = 0.0;
-        void include(_Region m) {
-          final dot = m.normal.dot(normal);
-          if (dot.abs() < 1e-9) return; // unreachable: the angle gate held
-          final scale = 1.0 / dot;
-          var l = (m.d + (dot > 0 ? m.offsetLo : m.offsetHi)) * scale - d;
-          var h = (m.d + (dot > 0 ? m.offsetHi : m.offsetLo)) * scale - d;
-          if (l > h) {
-            final t = l;
-            l = h;
-            h = t;
-          }
-          if (l < lo) lo = l;
-          if (h > hi) hi = h;
-        }
-
-        include(a);
-        include(b);
-        final merged = _buildRegion(
-          seedIndex: keep.seedIndex,
-          detectedIndex: keep.detectedIndex,
-          verts: union,
-          positions: positions,
-          normal: normal,
-          d: d,
-          band: band,
-          offsetLo: lo,
-          offsetHi: hi,
-          thickMerge: thick || a.thickMerge || b.thickMerge,
+        final merged = _uniteRegions(
+          regions[i],
+          regions[j],
+          thick,
+          positions,
+          band,
+          o,
+          // The honesty cap on every union (D13): a coplanar union's
+          // spread is its sub-band gap, trivially under; a THICK union's
+          // spread is what the object would report as thickness — the
+          // chained 84 cm "wall" scandal must stay impossible here too.
+          maxSpreadMeters: maxMergedThicknessMeters,
         );
         if (merged == null) continue;
         regions[i] = merged;
@@ -2027,35 +2709,220 @@ void _mergeCoplanarRegions(
   }
 }
 
+/// Merge same-class DUPLICATES: two WALL regions whose planes disagree more
+/// than the coplanar gate allows but still describe ONE physical surface —
+/// the real Room_2 scan fitted one wall twice, 8° apart (drift rotated the
+/// second fit off the first). The pair merges when both are wall
+/// candidates, their axes agree within [duplicateMaxAngleDeg], the plane
+/// gap at the midpoint of their centroids stays below
+/// [duplicateMaxGapMeters], their outlines overlap or touch, and the
+/// UNION's re-projected plane spread stays under [maxMergedThicknessMeters]
+/// (measured on the refit plane inside [_uniteRegions] — the binding gate:
+/// the real corridor fixture's two ~12°-apart wall patches pass the
+/// centroid-midpoint gap yet sit 0.64 m apart at the union's centre, where
+/// merging them would triple the reported RMS). Walls only: twins of a
+/// HORIZONTAL surface at different heights are levels, not duplicates —
+/// the surface-level rule arbitrates those. The merged object keeps the
+/// union of the points and the survivor's identity; its outline is rebuilt
+/// from the union (the larger one wins). Deterministic: lowest-index pairs
+/// merge first.
+void _mergeDuplicateWalls(
+  List<_Region> regions,
+  Float32List positions,
+  double band,
+  PlaneFitOptions o,
+  double lowerQuarter,
+  double upperQuarter,
+) {
+  if (regions.length < 2) return;
+  final cosDup = math.cos(duplicateMaxAngleDeg * math.pi / 180.0);
+  var mergedAny = true;
+  while (mergedAny) {
+    mergedAny = false;
+    for (var i = 0; i < regions.length && !mergedAny; i++) {
+      if (!_isWallCandidateForMerge(regions[i], o, lowerQuarter, upperQuarter)) {
+        continue;
+      }
+      for (var j = i + 1; j < regions.length; j++) {
+        if (!_isWallCandidateForMerge(
+          regions[j],
+          o,
+          lowerQuarter,
+          upperQuarter,
+        )) {
+          continue;
+        }
+        final a = regions[i];
+        final b = regions[j];
+        if (a.normal.dot(b.normal).abs() < cosDup) continue;
+        final mx = (a.centroid.x + b.centroid.x) / 2;
+        final my = (a.centroid.y + b.centroid.y) / 2;
+        final mz = (a.centroid.z + b.centroid.z) / 2;
+        final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d)
+            .abs();
+        if (gap >= duplicateMaxGapMeters) continue;
+        final overlaps = _outlinesTouch(a, b, o.voxelSizeMeters) ||
+            _inPlaneOverlapFraction(a, b) >= thickWallMinOverlapFraction;
+        if (!overlaps) continue;
+        // Cheap pre-filter on the pair alone (the binding gate is the
+        // union's spread, measured on the refit plane below): a chain of
+        // merges must not stack up beyond the shared thickness cap.
+        final bOffset = a.normal.x * b.centroid.x +
+            a.normal.y * b.centroid.y +
+            a.normal.z * b.centroid.z -
+            a.d;
+        final spread =
+            math.max(a.offsetHi, bOffset) - math.min(a.offsetLo, bOffset);
+        if (spread > maxMergedThicknessMeters) continue;
+        // thick = false: the twins' plane spread is drift rotation, not a
+        // physical wall thickness — never reported as one.
+        final merged = _uniteRegions(
+          a,
+          b,
+          false,
+          positions,
+          band,
+          o,
+          maxSpreadMeters: maxMergedThicknessMeters,
+        );
+        if (merged == null) continue;
+        regions[i] = merged;
+        regions.removeAt(j);
+        mergedAny = true;
+        break;
+      }
+    }
+  }
+}
+
+/// The union of two mergeable regions: survivor keeps the identity (a
+/// detected plane's — its user road tag rides along — else the larger
+/// region's), the plane refits over the union ([weightedPlaneFit] — the
+/// MID-PLANE of a thick surface, whose RMS is measured against it), the
+/// outline rebuilds from the union points (the larger one wins), and the
+/// member planes' spread is re-projected onto the merged normal as
+/// [(_Region.offsetLo)]/[(offsetHi)] — reported as thickness only for a
+/// THICK merge ([thick]). When [maxSpreadMeters] is given, a union whose
+/// re-projected plane spread exceeds it returns null — the two members'
+/// planes are separated surfaces at the union's centre, not twins of one
+/// plane (their fitted planes cross near the shared patch only when the
+/// patches really are the same points seen twice).
+_Region? _uniteRegions(
+  _Region a,
+  _Region b,
+  bool thick,
+  Float32List positions,
+  double band,
+  PlaneFitOptions o, {
+  double? maxSpreadMeters,
+}) {
+  final _Region keep;
+  if (a.detectedIndex >= 0 != (b.detectedIndex >= 0)) {
+    keep = a.detectedIndex >= 0 ? a : b;
+  } else {
+    keep = a.verts.length >= b.verts.length ? a : b;
+  }
+  final union = List<int>.of(a.verts)..addAll(b.verts)..sort();
+  final fit = weightedPlaneFit(positions, union);
+  Vector3 normal;
+  double d;
+  if (fit.normal.length2 <= 0) {
+    // Degenerate union: keep the survivor's fitted plane.
+    normal = keep.normal;
+    d = keep.d;
+  } else {
+    // Keep the survivor's orientation (the road tag and downstream
+    // consumers read the sign).
+    normal = fit.normal.dot(keep.normal) < 0 ? -fit.normal : fit.normal;
+    d = normal.dot(fit.centroid);
+  }
+  // Re-project BOTH members' extreme planes onto the merged normal:
+  // the thickness is the spread of the extreme member planes, not of
+  // the inliers (noise would inflate it).
+  var lo = 0.0, hi = 0.0;
+  void include(_Region m) {
+    final dot = m.normal.dot(normal);
+    if (dot.abs() < 1e-9) return; // unreachable: the angle gate held
+    final scale = 1.0 / dot;
+    var l = (m.d + (dot > 0 ? m.offsetLo : m.offsetHi)) * scale - d;
+    var h = (m.d + (dot > 0 ? m.offsetHi : m.offsetLo)) * scale - d;
+    if (l > h) {
+      final t = l;
+      l = h;
+      h = t;
+    }
+    if (l < lo) lo = l;
+    if (h > hi) hi = h;
+  }
+
+  include(a);
+  include(b);
+  if (maxSpreadMeters != null && hi - lo > maxSpreadMeters) {
+    // The members' planes are separated surfaces at the union's centre —
+    // a union fit here would split its RMS across both (the corridor
+    // fixture pair: 0.64 m apart, RMS 3× the members'). Keep them apart.
+    return null;
+  }
+  return _buildRegion(
+    seedIndex: keep.seedIndex,
+    detectedIndex: keep.detectedIndex,
+    verts: union,
+    positions: positions,
+    normal: normal,
+    d: d,
+    band: band,
+    options: o,
+    offsetLo: lo,
+    offsetHi: hi,
+    thickMerge: thick || a.thickMerge || b.thickMerge,
+  );
+}
+
 /// The merge gate. Returns null when the pair must stay separate, false
 /// when the COPLANAR rule matched (gap below one [band] where the pieces
 /// actually are, outlines overlapping or touching within one voxel), true
 /// when the THICK rule matched (gap up to the pair's thick-surface gate —
 /// [maxThickWallGapMeters] for walls on the strict axis gate, and for two
-/// drift-tilted ceiling candidates [maxThickCeilingGapMeters] with the axes
-/// allowed [cosCeiling]-wide apart — in-plane outlines overlapping by
-/// [thickWallMinOverlapFraction] of the smaller bounding rectangle).
-/// Perpendicular neighbours never pass the angle gate.
+/// ceiling candidates [maxThickCeilingGapMeters]: near-horizontal pieces
+/// within the ceiling tolerance of each other ([cosCeiling]), or drift-BENT
+/// band pieces within [cosBandCeiling] — see
+/// [_isBandCeilingCandidate] — whose outlines overlap by
+/// [thickWallMinOverlapFraction] of the smaller bounding rectangle OR
+/// merely touch along a fold, with the fold gap (the closest approach of
+/// either piece to the other's plane) within the gate. Perpendicular
+/// neighbours never pass the angle gate.
 bool? _mergeRule(
   _Region a,
   _Region b,
   double cosMerge,
   double cosCeiling,
+  double cosBandCeiling,
   double band,
   PlaneFitOptions o,
   double midHeight,
+  double ceilingBandBottomY,
 ) {
-  // Drift-tilted ceiling pair: both pieces near-horizontal within the
-  // ceiling tolerance AND both in the upper half of the height range —
-  // pieces of one ceiling, tilted differently by drift.
-  final ceilingPair = _isCeilingCandidate(a, cosCeiling, midHeight) &&
-      _isCeilingCandidate(b, cosCeiling, midHeight);
+  // Ceiling pair, two tiers chosen by the pair's RELATIVE angle:
+  // (1) strict — both pieces near-horizontal within the ceiling tolerance
+  // of horizontal AND of each other, in the upper half of the height range
+  // — drift-tilted pieces of one flat ceiling; (2) band — both pieces in
+  // the top band within [PlaneFitOptions.ceilingMaxBandTiltDeg] of
+  // horizontal and of each other — drift-BENT pieces whose fold the strict
+  // 25° pair gate refuses (two ±20° panels are 40° apart yet one ceiling;
+  // the real recording's fragments bent 26–36° and each stayed its own
+  // doubtful object).
   final dot = a.normal.dot(b.normal);
-  // A WIDER angle gate is a SMALLER cosine floor: ceiling pieces may differ
-  // by up to the ceiling tolerance (25° default) where walls must stay
-  // within [_mergeMaxAngleDeg]. Never stricter than the base rule.
-  final cosGate = ceilingPair ? math.min(cosMerge, cosCeiling) : cosMerge;
-  if (dot.abs() < cosGate) return null;
+  final bothCeiling = _isCeilingCandidate(a, cosCeiling, midHeight) &&
+      _isCeilingCandidate(b, cosCeiling, midHeight);
+  final bothBand = _isBandCeilingCandidate(a, cosBandCeiling, ceilingBandBottomY) &&
+      _isBandCeilingCandidate(b, cosBandCeiling, ceilingBandBottomY);
+  final ceilingPair = (bothCeiling && dot.abs() >= cosCeiling) ||
+      (bothBand && dot.abs() >= cosBandCeiling);
+  // A WIDER angle gate is a SMALLER cosine floor: a ceiling pair has
+  // already passed its tier's relative-angle floor (25° strict, 45° band)
+  // above; walls must stay within [_mergeMaxAngleDeg]. Never stricter than
+  // the base rule.
+  if (!ceilingPair && dot.abs() < cosMerge) return null;
   // The gap between the two planes, measured at the midpoint of their
   // centroids. For parallel pieces this IS the raw offset difference; for
   // slightly tilted pieces of one surface it reads the local gap instead
@@ -2069,13 +2936,27 @@ bool? _mergeRule(
   if (gap < band) {
     return _outlinesTouch(a, b, o.voxelSizeMeters) ? false : null;
   }
+  // Ceiling pieces: drift BENDS the surface, so pieces fold along a shared
+  // edge and the midpoint-of-centroids gap grows with the FOLD DEPTH
+  // (piece size × sine of the relative tilt) — the wrong measure here. One
+  // ceiling is one object when the pieces MEET: the fold gap (closest
+  // approach of either piece to the other's plane) is within the thick
+  // ceiling gate, and the outlines overlap or touch. Parallel offset twins
+  // read their offset here as before.
+  if (ceilingPair) {
+    final foldGap = math.min(_foldGap(a, b), _foldGap(b, a));
+    if (foldGap >= maxThickCeilingGapMeters) return null;
+    return _outlinesTouch(a, b, o.voxelSizeMeters) ||
+            _inPlaneOverlapFraction(a, b) >= thickWallMinOverlapFraction
+        ? true
+        : null;
+  }
   // Thick surface: one physical wall's two faces (or a scan that saw both
-  // faces and each rebar plane) sit further apart than the distance band,
-  // and drift-tilted ceiling pieces differ in height by up to ~0.3 m.
+  // faces and each rebar plane) sit further apart than the distance band.
   // They merge only when the pieces cover the SAME patch — their in-plane
   // outlines overlap — so end-to-end panels (touching at an edge, overlap
   // ≈ 0) stay separate unless they are coplanar within the band.
-  if (gap >= (ceilingPair ? maxThickCeilingGapMeters : maxThickWallGapMeters)) {
+  if (gap >= maxThickWallGapMeters) {
     return null;
   }
   if (_inPlaneOverlapFraction(a, b) < thickWallMinOverlapFraction) {
@@ -2107,6 +2988,34 @@ const double maxMergedThicknessMeters = 0.50;
 bool _isCeilingCandidate(_Region r, double cosCeiling, double midHeight) {
   final axisDot = r.normal.y.abs();
   return axisDot >= cosCeiling && r.centroid.y >= midHeight;
+}
+
+/// The drift-BENT band tier of the ceiling merge: within
+/// [PlaneFitOptions.ceilingMaxBandTiltDeg] of horizontal with the centroid
+/// in the top band of the height range — the same geometry the height-band
+/// CLASSING accepts (the real recording's fragments bent 26–36°), so the
+/// merge recognises them before they are judged.
+bool _isBandCeilingCandidate(
+  _Region r,
+  double cosBandCeiling,
+  double ceilingBandBottomY,
+) {
+  return r.normal.y.abs() >= cosBandCeiling &&
+      r.centroid.y >= ceilingBandBottomY;
+}
+
+/// The closest approach of [b]'s outline to [a]'s plane. For a FOLDED
+/// ceiling pair this is ~0 at the shared edge no matter how deep the fold
+/// runs; for parallel offset twins it reads the offset.
+double _foldGap(_Region a, _Region b) {
+  var minAbs = double.infinity;
+  for (final p in b.outline) {
+    final sd =
+        (a.normal.x * p.x + a.normal.y * p.y + a.normal.z * p.z - a.d)
+            .abs();
+    if (sd < minAbs) minAbs = sd;
+  }
+  return minAbs;
 }
 
 /// The overlap of the two regions' outline bounding rectangles in [a]'s

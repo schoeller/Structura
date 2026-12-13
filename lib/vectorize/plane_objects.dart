@@ -505,6 +505,7 @@ class PlaneFitResult {
     required this.pointCount,
     required this.unclaimedPointCount,
     required this.voxelSizeMeters,
+    this.inconsistentSurfaces = 0,
   });
 
   /// Fitted objects, ordered by descending inlier count then id.
@@ -520,6 +521,14 @@ class PlaneFitResult {
   /// The effective voxel size the distance band was derived from (metres).
   final double voxelSizeMeters;
 
+  /// How many fitted objects the surface-level consistency rule (see
+  /// `plane_fit.dart`) demoted from ground/ceiling to `unclassifiedPlane`
+  /// because a same-class surface sat more than one step height from the
+  /// class's best-measured level — one room has one floor and one ceiling,
+  /// and drift phantom duplicates at other heights are not extra surfaces.
+  /// A report may state the count; the demoted objects stay in [objects].
+  final int inconsistentSurfaces;
+
   /// `schemaVersion` 1: objects may gain classes/kinds/fields in later
   /// versions; parsers tolerate unknowns and never throw.
   Map<String, dynamic> toJson() => {
@@ -527,6 +536,8 @@ class PlaneFitResult {
         'pointCount': pointCount,
         'unclaimedPointCount': unclaimedPointCount,
         'voxelSizeMeters': _finite(voxelSizeMeters),
+        if (inconsistentSurfaces > 0)
+          'inconsistentSurfaces': inconsistentSurfaces,
         'objects': [
           for (final o in objects) o.toJson(),
         ],
@@ -555,6 +566,7 @@ class PlaneFitResult {
       pointCount: _int(json['pointCount']),
       unclaimedPointCount: _int(json['unclaimedPointCount']),
       voxelSizeMeters: _num(json['voxelSizeMeters']),
+      inconsistentSurfaces: _int(json['inconsistentSurfaces']),
     );
   }
 }
