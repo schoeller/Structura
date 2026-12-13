@@ -648,3 +648,23 @@ private iPhone scans; see the eval tables in the session record):
   collided, every walk died unclosed and the feature silently fell back
   to the hull everywhere; found by instrumenting the gates, fixed to a
   multiplier of 3.
+
+### R26 — Decimation searches the measured count; the cell floor never
+binds the search
+**Decided from evidence (v0.15.9 room-scan bug).** The v0.15.9 `decimate`
+cell-size floor `maxDim/1000` (forced by a 10-bit-per-axis cluster key) turned
+the whole cell search into a SINGLE sample whenever triangle-referenced far
+geometry (≥30-triangle clusters survive the LiDAR island cull) inflated the
+bounding box: the area-based first guess clamped up to the floor, that one
+sample landed far under budget, and no phase could refine it — a 1.05M-triangle
+13.8 × 13.3 × 4.0 m room collapsed to 10,493 triangles / 4,995 points (0.9% of
+its points). Reproduced on desktop with a patch-soup shell of the same shape
+(1.84 tris/vertex, ~3.3k components) plus four 32-triangle far-junk clusters:
+0.14% of points kept; without the junk, the same code landed at 199,956 /
+200,000. The rule now: the cluster key packs 21 bits per axis (grids up to
+~2M cells per axis are exact), the floor is maxDim/2e6 and can no longer bind,
+and the cell size is found by geometric bracket expansion plus a
+geometric-mean bisection on the MEASURED triangle count — no assumed C/c² law,
+no Newton polish. The returned mesh is always the most detailed UNDER-budget
+result; dense shells (240k / 600k / 1.1M triangles) land within ~1% of the
+budget deterministically.

@@ -212,11 +212,21 @@ class MeshOptimizer {
   /// The grid cell is chosen from the mesh's SURFACE, not its bounding box:
   /// scan meshes are thin room shells, so a cell sized as maxDim / cbrt(verts)
   /// treats the room as a filled volume and lands on huge cells that erase the
-  /// surface (a 9 m corridor lost 98% of its points that way). Instead the
-  /// first cell ≈ sqrt(surfaceArea / targetVerts) — roughly one vertex per
-  /// surface cell — and a few deterministic refine passes (halve/double to
-  /// bracket, bisect, then a Newton-style polish) walk the cell size until
-  /// the triangle outcome is under the target but not far below it.
+  /// surface (a 9 m corridor lost 98% of its points that way). The first cell ≈
+  /// sqrt(surfaceArea / targetVerts) — roughly one vertex per surface cell.
+  ///
+  /// From there the cell size is found by SEARCHING THE MEASURED outcome, never
+  /// an assumed count law: a geometric halve/double walk brackets the largest
+  /// cell whose result is under the budget, then a geometric-mean bisection on
+  /// the measured triangle counts walks the bracket in until the result is
+  /// within 1% of the budget. Every outcome is recorded, and the mesh returned
+  /// is always the most detailed UNDER-BUDGET one — a far-from-target first
+  /// guess can never ship. (v0.15.9 could ship one: its cell-size floor of
+  /// maxDim/1000 turned the search into a single sample whenever stray far
+  /// geometry inflated the bounding box — a 1.05M-triangle room collapsed to
+  /// 10k triangles; see DECISIONS R25. The floor now sits at maxDim/2e6, made
+  /// legal by the 21-bit-per-axis cluster key, and the search refines from
+  /// every starting point.)
   ///
   /// This is not quadric-error-metric (QEM) — it trades a little shape accuracy
   /// for speed and never fails on non-manifold scan meshes. A QEM pass can be
@@ -233,24 +243,26 @@ class MeshOptimizer {
     // First guess from the surface: ~one kept vertex per surface cell.
     final targetVerts = math.max(8, (m.vertexCount * targetRatio).round());
     final area = _surfaceArea(m);
-    // Degenerate-area fallback (all triangles zero-area): the old volume rule.
     var cell = area > 0
         ? math.sqrt(area / targetVerts)
         : maxDim / math.max(2, _cbrt(targetVerts.toDouble()).ceil());
-    // Keep grid indices inside the 10-bit-per-axis cell key below.
-    final minCell = maxDim / 1000;
+    // The floor only has to keep grid indices inside the 21-bit-per-axis cell
+    // key in [_cluster] (2e6 < 2^21); it sits far below any useful cell, so it
+    // can no longer clamp the search the way the old maxDim/1000 floor did.
+    final minCell = maxDim / 2e6;
     final maxCell = maxDim / 2;
     cell = cell.clamp(minCell, maxCell);
 
     MeshData run(double c) => _cluster(m, min, c);
 
-    MeshData? best; // most detailed under-budget result seen so far
-    double? under; // largest tested cell whose result met the target
-    double? over; // smallest tested cell whose result missed the target
-
     // Bookkeeping for one clustering outcome: classify it against the target
     // and keep the most detailed under-budget result as [best] — the one
-    // closest to the budget from below.
+    // closest to the budget from below. [best] is the guaranteed safe answer:
+    // whatever the search does, it can only return a result at or under the
+    // target.
+    MeshData? best; // most detailed under-budget result seen so far
+    double? over; // smallest tested cell whose result missed the target
+    double? under; // largest tested cell whose result met the target
     void record(double c, MeshData r) {
       if (r.triangleCount > targetTris) {
         over = c;
@@ -262,77 +274,52 @@ class MeshOptimizer {
     }
 
     // "Not far below the target": within 1%. Each clustering sweep costs a
-    // full pass over the mesh, so every phase exits as soon as it lands there.
+    // full pass over the mesh, so the search exits as soon as it lands there.
     bool inBand(MeshData r) =>
         r.triangleCount <= targetTris && r.triangleCount >= targetTris * 0.99;
 
     var result = run(cell);
     record(cell, result);
-    double? prevCell; // guards against ping-ponging between two tested sizes
+    if (inBand(result)) return result;
 
     // ── phase 1: bracket the target by halving/doubling the cell ─────────
-    for (var pass = 0; pass < 12; pass++) {
-      if (inBand(result)) return result;
+    // Every step moves toward the missing bracket side only, so it cannot
+    // ping-pong; the cap bounds a walk from any first guess down to the key
+    // floor (a ~2e6× span ≈ 21 halvings) with headroom.
+    for (var pass = 0; pass < 24 && (over == null || under == null); pass++) {
       final double next;
       if (result.triangleCount > targetTris) {
         next = math.min(cell * 2, maxCell); // too fine → coarsen
-        if (next == cell) break; // clamped at maxCell
       } else {
         next = math.max(cell / 2, minCell); // under target → recover detail
-        if (next == cell) break; // clamped at minCell
       }
-      if (next == prevCell) break; // bracket is complete
-      prevCell = cell;
+      if (next == cell) break; // clamped at a bound — that side is final
       cell = next;
       result = run(cell);
       record(cell, result);
-    }
-
-    // ── phase 2: bisect the bracket ──────────────────────────────────────
-    for (var pass = 0; pass < 4; pass++) {
-      final lo = over, hi = under; // over < hi; copies promote past the check
-      if (lo == null || hi == null) break;
-      final mid = math.sqrt(lo * hi);
-      if (mid <= lo || mid >= hi) break;
-      result = run(mid);
-      record(mid, result);
       if (inBand(result)) return result;
     }
 
-    // ── phase 3: Newton polish. Near the target T ≈ C / cell², so scaling
-    // the cell by sqrt(T / target) jumps straight onto the target and closes
-    // the last percent that coarse bisection leaves on the table. On a jagged
-    // T(cell) it settles into a small orbit around the boundary — every orbit
-    // sample is recorded, so [best] climbs toward the target.
-    if (under != null) {
-      for (var pass = 0; pass < 6; pass++) {
-        final b = best;
-        if (b != null && inBand(b)) return b;
-        if (result.triangleCount <= 0) break;
-        final next = (cell * math.sqrt(result.triangleCount / targetTris))
-            .clamp(minCell, maxCell)
-            .toDouble();
-        if (next == cell) break;
-        cell = next;
-        result = run(cell);
-        record(cell, result);
-      }
-    }
-
-    // ── phase 4: the orbit above leaves a tight bracket — bisect it to
-    // sample whatever legal cell sizes remain between over and under.
-    for (var pass = 0; pass < 3; pass++) {
+    // ── phase 2: bisect the bracket on the MEASURED counts ───────────────
+    // The geometric mean keeps the search scale-free; each pass squares the
+    // bracket ratio's root (2× → ~0.3% in 8 passes). Exits early once the
+    // remaining bracket could hide at most ~1% of detail — everything in it
+    // is already inside the exit band's neighbourhood.
+    for (var pass = 0; pass < 12; pass++) {
       final b = best;
       if (b != null && inBand(b)) return b;
-      final lo = over, hi = under;
-      if (lo == null || hi == null) break;
+      final lo = over, hi = under; // over < hi; copies promote past the check
+      if (lo == null || hi == null) break; // no bracket → [best] is the answer
+      if (hi <= lo * 1.01) break;
       final mid = math.sqrt(lo * hi);
       if (mid <= lo || mid >= hi) break;
       result = run(mid);
       record(mid, result);
     }
-    // Nothing ever landed under the target (pathologically small ratio): the
-    // best effort is whatever the search ended on.
+
+    // [best] is under budget by construction. [result] is reached only when
+    // no bracket exists (e.g. a degenerate mesh where even the finest legal
+    // cell misses the target) — the search's last best effort.
     return best ?? result;
   }
 
@@ -349,7 +336,10 @@ class MeshOptimizer {
       final ix = ((x - min.x) * inv).floor();
       final iy = ((y - min.y) * inv).floor();
       final iz = ((z - min.z) * inv).floor();
-      return (ix & 0x3FF) | ((iy & 0x3FF) << 10) | ((iz & 0x3FF) << 20);
+      // 21 bits per axis packed into a non-negative 63-bit int: exact for
+      // grids up to ~2M cells per axis ([decimate]'s cell floor is
+      // maxDim/2e6, so the masks can never actually bind).
+      return (ix & 0x1FFFFF) | ((iy & 0x1FFFFF) << 21) | ((iz & 0x1FFFFF) << 42);
     }
 
     // first pass: accumulate cell centroids
