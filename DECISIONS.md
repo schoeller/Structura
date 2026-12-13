@@ -723,3 +723,21 @@ open-source readers installed from PyPI into the project venv) — both parse
 the output correctly; no commercial reader (LAStools, CloudCompare, PDAL,
 Cyclone) exists on this machine, and CloudCompare/Open3D acceptance above
 rests on their published sources.
+
+### R29 — Accuracy assurance is measurement only: control/check spans, seam from poses
+Plan item I03. A scan's scale accuracy is stated ONLY against independent
+tape measurements, never against its own mesh. Measured spans carry a role:
+CONTROL spans fit one scale factor (least squares through the origin); CHECK
+spans are withheld and only test the fit, reported as tape − fitted scan
+(signed, in metres and percent) with the RMS of the differences. Fewer than
+two withheld check spans → the report says the accuracy is NOT checked, it
+never shows a number. Calibrating in the viewer records its span as control
+(plus the existing calibration, unchanged); a separate "Check span…" action
+records a withheld span with no geometry change. The loop seam for iPhone
+poses is likewise measurement only: the gap between the closure position and
+the loop's first stored pose, method stated ("first vs last stored camera
+pose (iPhone poses)"). DATA SEAM, not built: no build stores per-frame poses
+with an iPhone scan (the STR1 recording is writer-only, no iOS/Dart reader);
+the Dart measurement, model field (`Scan.loopPoses`), persistence and report
+line are built for the day the iPhone plugin writes a `poses` array into the
+finish result. Nothing merges the loop, nothing corrects geometry.

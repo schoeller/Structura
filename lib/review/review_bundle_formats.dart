@@ -30,8 +30,10 @@ const Map<String, String> reviewBundleFileDocs = {
       "the scan's triangle mesh as a binary little-endian PLY — "
           'metres, right-handed, Y-up',
   'measurements.json':
-      'reference measurements the user recorded: measured vs known length, '
-          'error, date',
+      'reference measurements the user recorded: the scale calibration '
+          '(measured vs known length, error, date) and the accuracy-check '
+          'spans with their role — control (used for the scale fit) or '
+          'check (withheld, only tests it)',
   'primitives.json':
       'the versioned sidecar of fitted vector objects (planes) from the '
           'vectorize pass — class, fit residual, inliers and outline per '
@@ -138,7 +140,10 @@ String reviewBundleReadme({
   b.writeln('  recorded — spans whose real length they know. Compare each');
   b.writeln('  reference length against the same span in mesh.ply to quantify');
   b.writeln('  scale error; the recorded factor (reference / measured) is the');
-  b.writeln('  correction Structura already applied to the geometry.');
+  b.writeln('  correction Structura already applied to the geometry. Spans');
+  b.writeln('  with role "check" were WITHHELD from the scale fit and only');
+  b.writeln('  test it (their difference and percent are stated; "checked"');
+  b.writeln('  in the scaleFit entry needs at least two of them).');
   b.writeln('- Axis conventions, quoted from the model documentation');
   b.writeln('  (lib/model/scan.dart):');
   b.writeln();

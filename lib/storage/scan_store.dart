@@ -166,6 +166,12 @@ class ScanStore {
       // known, so old scans' scan.json stays byte-identical on re-save.
       if (scan.pointCloudOrigin != null)
         'pointCloudOrigin': scan.pointCloudOrigin!.wireName,
+      // Accuracy-check spans (control/check) and stored loop poses —
+      // written only when present, so old scans stay byte-identical.
+      if (scan.spans.isNotEmpty)
+        'spans': [for (final s in scan.spans) s.toJson()],
+      if (scan.loopPoses != null && scan.loopPoses!.isNotEmpty)
+        'poses': [for (final p in scan.loopPoses!) p.toJson()],
       ..._parsedJsonField('diagnostics', scan.diagnosticsJson),
       if (scan.recordingPath != null) 'recordingPath': scan.recordingPath,
       ..._parsedJsonField('processMetrics', scan.processMetricsJson),
@@ -498,6 +504,32 @@ class ScanStore {
         () => PointCloudOrigin.tryFromName(j['pointCloudOrigin'] as String?),
         null,
       ),
+      // Accuracy-check spans (control/check) — absent on scans saved before
+      // the field existed; a missing/unknown role reads as control.
+      spans: _field(
+        'spans',
+        scanId,
+        () => [
+          for (final e in (j['spans'] as List? ?? const []))
+            if (e is Map)
+              MeasuredSpan.fromJson(Map<String, dynamic>.from(e)),
+        ],
+        const <MeasuredSpan>[],
+      ),
+      // Stored loop poses (iPhone data seam — nothing writes these yet);
+      // absent → null, corrupt → null, never throws.
+      loopPoses: j['poses'] == null
+          ? null
+          : _field(
+              'poses',
+              scanId,
+              () => [
+                for (final e in (j['poses'] as List))
+                  if (e is Map)
+                    LoopSeamPose.fromJson(Map<String, dynamic>.from(e)),
+              ],
+              null,
+            ),
       // diagnostics evidence survives the round-trip
       diagnosticsJson: j['diagnostics'] == null
           ? null

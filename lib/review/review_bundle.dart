@@ -426,6 +426,12 @@ Map<String, dynamic> _scanMetadata(
     'planes': [for (final p in scan.planes) p.toJson()],
     if (scan.loop != null) 'loop': scan.loop!.toJson(),
     if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
+    // Same keys ScanStore.save writes: the accuracy-check spans and the
+    // stored loop poses (poses: null until a build writes them).
+    if (scan.spans.isNotEmpty)
+      'spans': [for (final s in scan.spans) s.toJson()],
+    if (scan.loopPoses != null && scan.loopPoses!.isNotEmpty)
+      'poses': [for (final p in scan.loopPoses!) p.toJson()],
     // Same key ScanStore.save writes: where the saved cloud comes from.
     if (scan.pointCloudOrigin != null)
       'pointCloudOrigin': scan.pointCloudOrigin!.wireName,
@@ -449,6 +455,7 @@ Map<String, dynamic> _reportJson(
   final session = r.session;
   final frames = r.frames;
   final depth = r.depth;
+  final fit = r.scaleFit;
   return {
     'quality': scan.quality.name,
     'technologyLabel': r.technologyLabel,
@@ -498,6 +505,41 @@ Map<String, dynamic> _reportJson(
     'approximateDimensions': r.approximateDimensions,
     'geoAccuracyMeters': locationIncluded ? r.geoAccuracyMeters : null,
     'recommendations': r.recommendations,
+    // The span accuracy check (plan I03): every span with its role, tape
+    // and scan lengths, the withheld spans' signed differences in metres
+    // and percent, the fit, and the verdict ("not checked" when fewer than
+    // two check spans were withheld) — no accuracy claim beyond these.
+    'accuracy': {
+      'spans': [
+        for (final s in scan.spans)
+          {
+            'role': s.role.wireName,
+            'tapeMeters': s.tapeMeters,
+            'scanMeters': s.scanMeters,
+            'createdAt': s.createdAt.toIso8601String(),
+            if (s.label != null) 'label': s.label,
+          },
+      ],
+      'scaleFit': fit == null
+          ? null
+          : {
+              'factor': fit.factor,
+              'controlSpans': fit.controlCount,
+              'withheldCheckSpans': fit.checks.length,
+              if (fit.checked) 'rmsMeters': fit.rmsMeters,
+            },
+      'verdict': r.accuracyVerdict,
+      // Loop seam from stored poses (null until a build stores poses).
+      'loopSeam': r.loopSeam == null
+          ? null
+          : {
+              'method': LoopSeamMeasurement.methodName,
+              'gapMeters': r.loopSeam!.gapMeters,
+              'pathMeters': r.loopSeam!.pathMeters,
+              'poseCount': r.loopSeam!.poseCount,
+              'summary': r.loopSeamSummary,
+            },
+    },
     // The opt-in colour estimate (ON only): the bundle states plainly that
     // mesh.ply's vertex colours were neutralised by estimate, with the
     // applied chroma offsets. Absent for "as seen" scans.
@@ -511,20 +553,47 @@ Map<String, dynamic> _reportJson(
   };
 }
 
-/// The user's scale calibrations as plain facts: measured vs reference
-/// length, signed error, correction factor, date.
+/// The user's scale calibrations and accuracy spans as plain facts: the
+/// calibration (measured vs reference length, signed error, correction
+/// factor, date), then one entry per span (role, tape vs scan length, and
+/// for withheld check spans the signed difference under the fit) and the
+/// fit summary when any span exists.
 List<Map<String, dynamic>> _referenceMeasurements(Scan scan) {
   final cal = scan.calibration;
-  if (cal == null) return const [];
-  return [
-    {
-      'kind': 'scaleCalibration',
-      'referenceMeters': cal.referenceMeters,
-      'measuredMeters': cal.measuredMeters,
-      'errorMeters': cal.measuredMeters - cal.referenceMeters,
-      'errorPercent': (cal.factor - 1) * 100,
-      'factor': cal.factor,
-      'createdAt': cal.createdAt.toIso8601String(),
-    },
+  final out = <Map<String, dynamic>>[
+    if (cal != null)
+      {
+        'kind': 'scaleCalibration',
+        'referenceMeters': cal.referenceMeters,
+        'measuredMeters': cal.measuredMeters,
+        'errorMeters': cal.measuredMeters - cal.referenceMeters,
+        'errorPercent': (cal.factor - 1) * 100,
+        'factor': cal.factor,
+        'createdAt': cal.createdAt.toIso8601String(),
+      },
   ];
+  if (scan.spans.isEmpty) return out;
+  final fit = ScaleFit.fromSpans(scan.spans);
+  for (final c in fit.all) {
+    final s = c.span;
+    out.add({
+      'kind': 'span',
+      'role': s.role.wireName,
+      'tapeMeters': s.tapeMeters,
+      'scanMeters': s.scanMeters,
+      'differenceMeters': c.differenceMeters,
+      'relativePercent': c.relativePercent,
+      'createdAt': s.createdAt.toIso8601String(),
+      if (s.label != null) 'label': s.label,
+    });
+  }
+  out.add({
+    'kind': 'scaleFit',
+    'factor': fit.factor,
+    'controlSpans': fit.controlCount,
+    'withheldCheckSpans': fit.checks.length,
+    'checked': fit.checked,
+    if (fit.checked) 'rmsMeters': fit.rmsMeters,
+  });
+  return out;
 }

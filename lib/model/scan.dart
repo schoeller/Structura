@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:vector_math/vector_math_64.dart';
@@ -427,6 +428,269 @@ class ScanCalibration {
   }
 }
 
+/// Role of a user-measured span in the accuracy check (review plan I03): a
+/// CONTROL span takes part in the scale fit, a CHECK span is withheld from
+/// the fit and only tests it — the honest way to state a scan's scale
+/// accuracy against independent tape measurements. Absent roles in old or
+/// half-written JSON read as control (all spans usable, nothing withheld).
+enum SpanRole {
+  control,
+  check;
+
+  /// The name written to scan.json / review bundles (stable, lowercase).
+  String get wireName => name;
+
+  /// Tolerant parse of a persisted [wireName]: null/unknown → null, so the
+  /// caller can default to control. Never throws.
+  static SpanRole? tryFromName(String? name) {
+    for (final v in SpanRole.values) {
+      if (v.name == name) return v;
+    }
+    return null;
+  }
+}
+
+/// One user-measured span: its true (tape) length, the length the scan
+/// measured for the same two points, and the span's role in the accuracy
+/// check. A measurement record only — recording a span never changes the
+/// geometry; the separate scale CALIBRATION ([ScanCalibration]) remains the
+/// one action that rescales the scan.
+class MeasuredSpan {
+  const MeasuredSpan({
+    required this.tapeMeters,
+    required this.scanMeters,
+    this.role = SpanRole.control,
+    required this.createdAt,
+    this.label,
+  });
+
+  factory MeasuredSpan.fromJson(Map<String, dynamic> j) => MeasuredSpan(
+        tapeMeters: (j['tapeMeters'] as num?)?.toDouble() ?? 0,
+        scanMeters: (j['scanMeters'] as num?)?.toDouble() ?? 0,
+        role: SpanRole.tryFromName(j['role'] as String?) ?? SpanRole.control,
+        createdAt: DateTime.tryParse(j['createdAt'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0),
+        label: j['label'] as String?,
+      );
+
+  /// The true length the user measured with a tape (metres) — the
+  /// independent reference, NOT derived from the scan.
+  final double tapeMeters;
+
+  /// What the scan measured between the same two points (metres).
+  final double scanMeters;
+
+  /// Control (fits the scale) or check (withheld, tests the fit).
+  final SpanRole role;
+  final DateTime createdAt;
+
+  /// Optional user label ("door leaf", "kitchen wall"), for the report.
+  final String? label;
+
+  Map<String, dynamic> toJson() => {
+        'tapeMeters': tapeMeters,
+        'scanMeters': scanMeters,
+        'role': role.wireName,
+        'createdAt': createdAt.toIso8601String(),
+        if (label != null) 'label': label,
+      };
+}
+
+/// One withheld (check) span's outcome under the scale fit: what the fitted
+/// scale predicts the scan would measure, the signed difference
+/// (tape − fitted scan — positive when the scan under-measures) and the
+/// difference relative to the tape length in percent.
+class SpanCheck {
+  const SpanCheck({
+    required this.span,
+    required this.expectedMeters,
+    required this.differenceMeters,
+    required this.relativePercent,
+  });
+
+  final MeasuredSpan span;
+  final double expectedMeters;
+  final double differenceMeters;
+  final double relativePercent;
+}
+
+/// The scale fit behind the accuracy check (review plan I03): the CONTROL
+/// spans fit one scale factor (least squares through the origin — true =
+/// factor × scan), and every withheld CHECK span is then compared against
+/// that fit. Pure arithmetic over the recorded [MeasuredSpan]s; it never
+/// touches geometry.
+class ScaleFit {
+  factory ScaleFit.fromSpans(List<MeasuredSpan> spans) {
+    final control = spans
+        .where((s) => s.role == SpanRole.control && s.scanMeters > 0)
+        .toList();
+    var num = 0.0, den = 0.0;
+    for (final s in control) {
+      num += s.tapeMeters * s.scanMeters;
+      den += s.scanMeters * s.scanMeters;
+    }
+    // No usable control spans → identity fit (the scan's own scale).
+    final factor = den > 0 ? num / den : 1.0;
+    SpanCheck outcome(MeasuredSpan s) {
+      final expected = factor * s.scanMeters;
+      final diff = s.tapeMeters - expected;
+      return SpanCheck(
+        span: s,
+        expectedMeters: expected,
+        differenceMeters: diff,
+        relativePercent: s.tapeMeters > 0 ? diff / s.tapeMeters * 100 : 0,
+      );
+    }
+
+    // Every span gets an outcome row (a control span's difference is the
+    // fit's own residual); the CHECK subset is what the verdict is built
+    // from.
+    final all = [for (final s in spans) outcome(s)];
+    final checks = [
+      for (final c in all)
+        if (c.span.role == SpanRole.check) c,
+    ];
+    var sumSq = 0.0;
+    for (final c in checks) {
+      sumSq += c.differenceMeters * c.differenceMeters;
+    }
+    return ScaleFit._(
+      factor: factor,
+      controlCount: control.length,
+      all: all,
+      checks: checks,
+      rmsMeters: checks.isEmpty ? null : math.sqrt(sumSq / checks.length),
+    );
+  }
+
+  const ScaleFit._({
+    required this.factor,
+    required this.controlCount,
+    required this.all,
+    required this.checks,
+    required this.rmsMeters,
+  });
+
+  /// The fitted scale: multiply a scan length by this to predict the true
+  /// length (identity 1.0 when no control span was recorded).
+  final double factor;
+
+  /// How many control spans the fit used.
+  final int controlCount;
+
+  /// An outcome for EVERY recorded span, in recorded order (control spans'
+  /// differences are the fit's own residuals).
+  final List<SpanCheck> all;
+
+  /// The withheld spans' outcomes, in recorded order — the verdict's source.
+  final List<SpanCheck> checks;
+
+  /// Root mean square of the check differences (metres); null when no check
+  /// span exists.
+  final double? rmsMeters;
+
+  /// The plan's bar for stating a number: at least two spans WITHHELD from
+  /// the fit. Below that the report says the accuracy is not checked.
+  bool get checked => checks.length >= 2;
+}
+
+/// One stored camera pose for the loop-seam measurement (review plan I03):
+/// a position in the scan's world frame. The iPhone side does NOT write
+/// these today (see [LoopSeamMeasurement.methodName] and the field doc on
+/// [Scan.loopPoses]) — the class exists so the Dart measurement and its
+/// report line are built and tested up to that data seam.
+class LoopSeamPose {
+  const LoopSeamPose({
+    required this.x,
+    required this.y,
+    required this.z,
+    this.trackingNormal = true,
+    this.tSeconds,
+  });
+
+  factory LoopSeamPose.fromJson(Map<String, dynamic> j) => LoopSeamPose(
+        x: (j['x'] as num?)?.toDouble() ?? 0,
+        y: (j['y'] as num?)?.toDouble() ?? 0,
+        z: (j['z'] as num?)?.toDouble() ?? 0,
+        trackingNormal: j['normal'] as bool? ?? true,
+        tSeconds: (j['t'] as num?)?.toDouble(),
+      );
+
+  final double x, y, z;
+
+  /// False for poses taken while tracking was NOT normal (e.g. limited) —
+  /// those are excluded from the measurement, exactly like the Android
+  /// tracker only measures during normal tracking.
+  final bool trackingNormal;
+
+  /// Pose timestamp in seconds since scan start, when known (ordering aid
+  /// only; the measurement uses list order).
+  final double? tSeconds;
+
+  Map<String, dynamic> toJson() => {
+        'x': x,
+        'y': y,
+        'z': z,
+        'normal': trackingNormal,
+        if (tSeconds != null) 't': tSeconds,
+      };
+}
+
+/// The loop-seam measurement FROM STORED POSES (review plan I03): the gap
+/// between the walk's last stored position and the loop's first stored pose
+/// — the first pose predicts where closure should land — plus the walked
+/// path over the stored poses, in the style of Android's native
+/// `LoopClosureTracker` but computed AFTER the fact from data on disk.
+/// A measurement only: nothing merges the loop or corrects geometry.
+class LoopSeamMeasurement {
+  const LoopSeamMeasurement._({
+    required this.gapMeters,
+    required this.pathMeters,
+    required this.poseCount,
+  });
+
+  /// The method name the report must state with the number.
+  static const String methodName =
+      'first vs last stored camera pose (iPhone poses)';
+
+  /// Build from stored poses, or null when fewer than two normal-tracking
+  /// poses are stored (a seam cannot be measured from less). Non-normal
+  /// poses are skipped.
+  static LoopSeamMeasurement? fromPoses(List<LoopSeamPose> poses) {
+    final normal = poses.where((p) => p.trackingNormal).toList();
+    if (normal.length < 2) return null;
+    final first = normal.first, last = normal.last;
+    final dx = last.x - first.x, dy = last.y - first.y, dz = last.z - first.z;
+    var path = 0.0;
+    for (var i = 1; i < normal.length; i++) {
+      final a = normal[i - 1], b = normal[i];
+      final ex = b.x - a.x, ey = b.y - a.y, ez = b.z - a.z;
+      path += math.sqrt(ex * ex + ey * ey + ez * ez);
+    }
+    return LoopSeamMeasurement._(
+      gapMeters: math.sqrt(dx * dx + dy * dy + dz * dz),
+      pathMeters: path,
+      poseCount: normal.length,
+    );
+  }
+
+  /// Distance between the position at closure and the loop's first pose.
+  final double gapMeters;
+
+  /// Walking distance accumulated over the stored poses (context, like
+  /// Android's pathMeters — the gap grows with it).
+  final double pathMeters;
+
+  /// How many normal-tracking poses the measurement used.
+  final int poseCount;
+
+  /// One-line honest summary for the report (method included).
+  String get summary =>
+      'Ends were ${(gapMeters * 100).toStringAsFixed(0)} cm apart after '
+      '${pathMeters.toStringAsFixed(1)} m — method: $methodName '
+      '($poseCount poses).';
+}
+
 /// A completed capture: the mesh (primary), the point cloud, quality, and meta.
 class Scan {
   Scan({
@@ -447,6 +711,8 @@ class Scan {
     this.processMetricsJson,
     this.primitives,
     this.pointCloudOrigin,
+    this.spans = const [],
+    this.loopPoses,
   });
 
   final String id;
@@ -518,6 +784,28 @@ class Scan {
   /// processing) — absent means "unknown", never a guess; see
   /// [PointCloudOrigin] for the values.
   PointCloudOrigin? pointCloudOrigin;
+
+  /// User-measured spans with a role in the accuracy check (see
+  /// [MeasuredSpan]): control spans fit the scan's scale, check spans are
+  /// withheld and only test the fit ([ScaleFit]). Empty for scans captured
+  /// before the feature and when nothing was measured — the report then
+  /// states the accuracy is not checked. Recording a span never changes
+  /// geometry.
+  List<MeasuredSpan> spans;
+
+  /// Stored camera poses for the loop-seam measurement
+  /// ([LoopSeamMeasurement.fromPoses]). DATA SEAM, not built end-to-end:
+  /// NO build writes this today. The iPhone plugin keeps no pose history
+  /// with the saved scan (only ≤24 in-memory colour-keyframe poses and a
+  /// transient last frame; the ≤10 fps pose stream of the STR1 recording is
+  /// writer-only, and no Dart/iOS STR1 reader exists). For this field to
+  /// carry data, the iPhone side would have to retain the per-frame camera
+  /// positions during a capture and add them — e.g. a `poses` array of
+  /// `{x, y, z, normal, t}` — to the finish/checkpoint result map, which
+  /// Dart would persist here like any other result key. That writer is NOT
+  /// built; the field stays null and the seam is only measurable once it
+  /// exists (Android keeps its own native seam measurement in [loop]).
+  final List<LoopSeamPose>? loopPoses;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.
