@@ -2415,6 +2415,10 @@ class _CaptureScreenState extends State<CaptureScreen>
                             : null,
                       ),
                     ),
+                    // The plane deliverables' summary line (R20): how many
+                    // planes are written and how many were left out as
+                    // doubtful.
+                    subtitle: _planeExportSummaryText(scan, f),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: (cloudOnly && ExportService.formatNeedsMesh(f))
                         ? null
@@ -2437,6 +2441,17 @@ class _CaptureScreenState extends State<CaptureScreen>
   Future<bool?> _askExportIncludeLocation(ExportFormat f) =>
       askExportIncludeLocation(context, f);
 
+  Future<bool?> _askExportIncludeDoubtfulPlanes(ExportFormat f) =>
+      askExportIncludeDoubtfulPlanes(context, f);
+
+  /// The summary line under the DXF/IFC rows (R20), null for other formats.
+  Widget? _planeExportSummaryText(Scan scan, ExportFormat f) {
+    final summary = ExportService.planeExportSummary(scan, f);
+    return summary == null
+        ? null
+        : Text(summary, style: const TextStyle(fontSize: 11));
+  }
+
   Future<void> _exportUnsavedAs(ExportFormat format) async {
     final scan = _unsavedScan;
     if (scan == null) return;
@@ -2449,11 +2464,22 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (choice == null || !mounted) return;
       includeLocation = choice;
     }
+    // Doubtful planes are opt-in too (R20): the CAD/BIM plane deliverables
+    // write only firm planes by default — asked in the same place and style
+    // as the location ask. A dismissal exports nothing.
+    var includeDoubtful = false;
+    if (formatCarriesPlaneStanding(format) &&
+        ExportService.hasDoubtfulPlanes(scan)) {
+      final choice = await _askExportIncludeDoubtfulPlanes(format);
+      if (choice == null || !mounted) return;
+      includeDoubtful = choice;
+    }
     try {
       await _export.shareToTools(
         scan,
         format,
         includeLocation: includeLocation,
+        includeDoubtful: includeDoubtful,
       );
     } catch (e) {
       if (!mounted) return;

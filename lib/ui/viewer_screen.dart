@@ -976,6 +976,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
     final reason = ExportService.disabledReason(_scan, f);
     final disabled = reason != null;
     final greyed = theme.colorScheme.onSurface.withValues(alpha: 0.38);
+    // The plane deliverables' summary line (R20): how many planes are written
+    // and how many were left out as doubtful — e.g. "DXF: 6 firm planes; 9
+    // doubtful planes not exported".
+    final summary = ExportService.planeExportSummary(_scan, f);
     return ListTile(
       enabled: !disabled,
       leading: Icon(
@@ -986,8 +990,11 @@ class _ViewerScreenState extends State<ViewerScreen> {
         f.label,
         style: TextStyle(color: disabled ? greyed : null),
       ),
-      subtitle:
-          disabled ? Text(reason, style: const TextStyle(fontSize: 11)) : null,
+      subtitle: disabled
+          ? Text(reason, style: const TextStyle(fontSize: 11))
+          : summary == null
+              ? null
+              : Text(summary, style: const TextStyle(fontSize: 11)),
       trailing: const Icon(Icons.chevron_right),
       onTap: disabled
           ? null
@@ -1055,9 +1062,24 @@ class _ViewerScreenState extends State<ViewerScreen> {
       if (choice == null || !mounted) return; // dismissed: nothing exported
       includeLocation = choice;
     }
+    // Doubtful planes are opt-in too (R20): the CAD/BIM plane deliverables
+    // write only firm planes by default — a scan that HAS doubtful fitted
+    // planes is asked in the same place and style; a dismissal exports
+    // nothing.
+    var includeDoubtful = false;
+    if (formatCarriesPlaneStanding(f) && ExportService.hasDoubtfulPlanes(_scan)) {
+      final choice = await _askExportIncludeDoubtfulPlanes(f);
+      if (choice == null || !mounted) return; // dismissed: nothing exported
+      includeDoubtful = choice;
+    }
     setState(() => _busy = true);
     try {
-      await _export.shareToTools(_scan, f, includeLocation: includeLocation);
+      await _export.shareToTools(
+        _scan,
+        f,
+        includeLocation: includeLocation,
+        includeDoubtful: includeDoubtful,
+      );
     } catch (e) {
       _toast('Export failed: $e');
     } finally {
@@ -1067,6 +1089,9 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   Future<bool?> _askExportIncludeLocation(ExportFormat f) =>
       askExportIncludeLocation(context, f);
+
+  Future<bool?> _askExportIncludeDoubtfulPlanes(ExportFormat f) =>
+      askExportIncludeDoubtfulPlanes(context, f);
 
   Future<void> _saveToPhotos() async {
     setState(() => _busy = true);

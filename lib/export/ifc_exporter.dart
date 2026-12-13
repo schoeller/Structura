@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../model/scan.dart';
 import '../vectorize/plane_objects.dart';
+import '../vectorize/persistence.dart';
 
 /// IFC 4x3 (schema `IFC4X3_ADD2`) writer for the scan's structural planes —
 /// an ISO 10303-21 STEP physical file that CAD/BIM tools (Revit, FreeCAD,
@@ -66,7 +67,20 @@ import '../vectorize/plane_objects.dart';
 /// review bundle (default FALSE): when it is off — or the scan carries no
 /// geotag — no IfcSite is written and the building hangs straight off the
 /// project, so the file's spatial structure holds no position on Earth.
-Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
+///
+/// Standing (R20): the fitted vector objects are written only when they stand
+/// firm — objects with no standing (provisional live fits) are written as
+/// before. Doubtful objects are left out unless [includeDoubtful] is set, and
+/// then each carries an `IfcPropertySet` named 'Structura plane standing'
+/// (IfcRelDefinesByProperties, the standard Pset route BIM tools read) with
+/// two `IfcPropertySingleValue`s: `Standing` = IFCLABEL('doubtful') and
+/// `DoubtReason` = the dominating thin-support reason, so the doubt travels
+/// in the file instead of silently disappearing or passing as firm.
+Uint8List encodeIfcPlanes(
+  Scan scan, {
+  bool includeLocation = false,
+  bool includeDoubtful = false,
+}) {
   final w = _StepWriter();
 
   // Context: one model 3D representation context, metre/radian SI units.
@@ -165,10 +179,14 @@ Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
   // its own 0.02 m brep, mapped by class (see the library doc). Contained in
   // the SAME storey as the plane proxies — RelatedElements is SET OF
   // IfcProduct in IFC4X3_ADD2, so the facility-typed IfcRoad fits too.
+  // Standing (R20): doubtful objects are skipped unless [includeDoubtful],
+  // and then carry the standing/reason property set.
   final objects = scan.primitives ?? const <PrimitiveObject>[];
   for (var i = 0; i < objects.length; i++) {
     final o = objects[i];
     if (o.outline.length < 3) continue; // cannot close a solid — skip
+    final doubtful = planeStanding(o) == PlaneStanding.doubtful;
+    if (doubtful && !includeDoubtful) continue; // left out by default
     final boundary = [
       for (final p in o.outline) <double>[p.x, p.y, p.z],
     ];
@@ -214,6 +232,7 @@ Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
             '$productShape,$tag,$predefined',
     };
     proxies.add(w.add(keyword, args));
+    if (doubtful) _writeDoubtfulStanding(w, scan, i, proxies.last, o);
   }
   // IfcRelContainedInSpatialStructure needs ≥1 related element, so a scan with
   // no planes simply omits the relationship.
@@ -259,6 +278,39 @@ Uint8List encodeIfcPlanes(Scan scan, {bool includeLocation = false}) {
 
 /// Slab thickness of the extruded plane solids, in metres.
 const double _slab = 0.05;
+
+/// The standing property set for a doubtful vector object written on request
+/// (R20): the standard IFC property route — IfcRelDefinesByProperties →
+/// IfcPropertySet 'Structura plane standing' with two IfcPropertySingleValue
+/// properties, `Standing` (always 'doubtful' — the element's support is thin)
+/// and `DoubtReason` (the one dominating reason, e.g. 'only 162 points').
+/// Deterministic ids from the object's index, exactly like the elements.
+void _writeDoubtfulStanding(
+  _StepWriter w,
+  Scan scan,
+  int objectIndex,
+  String element,
+  PrimitiveObject o,
+) {
+  final standing = w.add(
+    'IFCPROPERTYSINGLEVALUE',
+    "'Standing',\$,IFCLABEL('doubtful'),\$",
+  );
+  final reason = w.add(
+    'IFCPROPERTYSINGLEVALUE',
+    "'DoubtReason',\$,IFCLABEL('${_s(planeStandingDoubtReason(o))}'),\$",
+  );
+  final pset = w.add(
+    'IFCPROPERTYSET',
+    "'${_guid(scan.id, 'pset-standing$objectIndex')}',\$,"
+        "'Structura plane standing',\$,($standing,$reason)",
+  );
+  w.add(
+    'IFCRELDEFINESBYPROPERTIES',
+    "'${_guid(scan.id, 'rel-standing$objectIndex')}',\$,'Standing',\$,"
+        '($element),$pset',
+  );
+}
 
 /// Slab thickness of the fitted vector objects' solids, in metres — thin on
 /// purpose: the object is a SURFACE with an outline, and the solid exists so
