@@ -626,6 +626,33 @@ private iPhone scans; see the eval tables in the session record):
   phantom at y=−2.04, and literal-keeping would demote the real
   6,494-point floor at y=−1.49. A step ≤ 0.5 m beside the floor stays
   its own ground (furniture grade).
+- **A small patch on the floor is not a level** (added 2026-12-13,
+  v0.15.11). The step above cannot see a same-level duplicate: the real
+  Corridor_2c scan (v0.15.10, iPhone 15 Pro) kept a 200-point patch as a second
+  "ground" — 1.7% of the 11,863-point floor, 1.9° off it, its centroid 0.09 m
+  from the floor's plane, its rectangle over the floor's. A same-class surface
+  that (1) has at most `surfacePatchMaxInlierShare` (5%) of the keeper's
+  inliers, (2) lies under one `surfaceLevelStepMeters` from the keeper's plane
+  at its centroid, (3) is within `surfacePatchMaxAngleDeg` (25°) of the
+  keeper's normal and (4) has at least `surfacePatchInsideFraction` (90%) of
+  its points inside the keeper's outline rectangle (one voxel of edge
+  tolerance) is now demoted to `unclassifiedPlane` and counted like the
+  phantom levels. The four numbers are choices, not measurements suited to
+  more than this scan. A level beside or at the edge of the floor (a step, a
+  platform) keeps its class — it fails (4).
+  Evidence and limits. Synthetic scene (`test/plane_fit_surface_rules_test.dart`):
+  a 169-point patch 10° off the floor inside its footprint was a second ground
+  and is now demoted; the same patch beside the floor, or 40° off, or a step
+  above it, is unchanged. Limits: (a) a patch within 5° of the floor and over
+  its footprint is united with the floor by the thick-surface merge first
+  (up to 0.35 m; the floor then reports that thickness), so this rule never
+  sees it — on synthetic scenes; why the real 1.9° patch stayed apart on the
+  phone is not known. (b) The fix on the saved Corridor_2c mesh, fitted as
+  the app does (seeds from the scan's detected planes), changes nothing: that
+  fit returns 25 objects where the phone returned 26, and has the patch merged
+  into the floor. Condition (4) on the phone's patch is an estimate (94% of
+  the points in its band inside the floor's rectangle): the saved file does
+  not list which points are its inliers. Not yet seen working on a phone.
 - **Bent ceilings merge through a second tier.** The strict tier (both
   pieces within the 25° ceiling tolerance of each other, upper half)
   is now qualified by the PAIR's relative angle; pieces beyond it but
