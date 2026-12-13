@@ -1826,21 +1826,46 @@ class _CaptureScreenState extends State<CaptureScreen>
     final CaptureFinish raw;
     final Scan scan;
     try {
-      // 1. Native fuses + returns the RAW scan (and its exact wire blobs) —
-      //    as a checkpoint: everything behind the HUD keeps running.
+      // 1. Native fuses + returns the RAW scan (and its exact wire blobs).
+      //    Ordinarily this is a live checkpoint; an iOS open recorder takes
+      //    the channel's finish fallback so no open partial is ever saved.
       raw = await _channel.checkpoint();
-      //    A continued scan must REPLACE its previous checkpoint's library
-      //    entry, not sit next to it: re-attach the first checkpoint's id
-      //    (ScanStore.save derives the scan directory from it) before
-      //    processing copies the scan. The capture preset rides along — the
-      //    same `_mode` that was sent to native `start` — so per-preset
-      //    processing (ScanProcessor) and the report reflect the real choice.
+      // A checkpoint without native support — and every iOS checkpoint with an
+      // open recorder — comes back from the channel's FINISH fallback. Remember
+      // that the session is already closed so Done cannot finish it a second
+      // time. On iOS a requested recording is saved only when its healthy
+      // `frames.str1` exists: the native writer uses that name only after its
+      // flush/sync/rename. If an older plugin omits recordingPath, use the
+      // unique directory this session started; a missing final file is an
+      // honest finish failure, NEVER permission to save an open `.partial`.
+      if (raw.sessionClosed) _nativeSessionClosed = true;
       final previous = _checkpointScan;
       final rawScan = _withPreset(
         raw.scan,
         _mode.asScanPreset,
         id: previous?.id,
       );
+      if (raw.sessionClosed &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.iOS &&
+          _record &&
+          _recordDir != null) {
+        final sessionPath = p.join(_recordDir!, 'frames.str1');
+        var recordingPath = rawScan.recordingPath;
+        if (recordingPath == null || !await File(recordingPath).exists()) {
+          recordingPath = sessionPath;
+        }
+        if (!await File(recordingPath).exists()) {
+          throw StateError(
+            'Frame recording did not close into frames.str1; '
+            'the scan was not linked to a partial recording.',
+          );
+        }
+        rawScan.recordingPath = recordingPath;
+      }
+      // A continued scan must REPLACE its previous checkpoint's library entry,
+      // not sit next to it: `previous?.id` above reuses the first checkpoint's
+      // id. The preset likewise follows the mode sent to native `start`.
       // 2. Process it — raw depth fusion is dense and noisy; ScanProcessor
       //    welds, de-speckles, decimates, and rebuilds normals on a background
       //    isolate before review sees it. Automatic de-drift merging stays
@@ -2111,44 +2136,57 @@ class _CaptureScreenState extends State<CaptureScreen>
           // guard below sees the live flag and cancels the possibly-still-
           // open native session.
         });
-        try {
-          final finish = await _channel.finish();
-          // Finalization succeeded — the session is closed for good (by
-          // this finish, so dispose does not cancel it again).
-          if (mounted) {
-            setState(() {
-              _checkpointLive = false;
-              _nativeSessionClosed = true;
-            });
-          }
-          // This finish is what turns the session's open `.partial` into a
-          // replayable `frames.str1` and returns its path — a checkpoint
-          // result never carries one. The checkpoint scan was saved BEFORE
-          // this finish (the happens-before order must stay), so link the
-          // closed recording to it now: the exact linkage `ScanStore.save`
-          // writes for a scan that already knew its recording, so deleting
-          // the scan later deletes the recording with it. A failed finish
-          // (the catch below) or one without a recording path (recording
-          // off, simulate) changes nothing. Best effort: an unlinked
-          // recording is the pre-fix behaviour, never a lost scan or a
-          // broken exit.
-          final recordingPath = finish.scan.recordingPath;
-          if (checkpointScanId != null && recordingPath != null) {
-            try {
-              await ScanStore.attachRecording(checkpointScanId, recordingPath);
-            } catch (_) {
-              // The saved scan stands; the linkage is evidence only.
+        // A direct finish (including the checkpoint fallback) already closed
+        // the native session and supplied the final diagnostics used by the
+        // first save. Only a genuinely live checkpoint needs closing here.
+        if (!_nativeSessionClosed) {
+          try {
+            final finish = await _channel.finish();
+            // Finalization succeeded — the session is closed for good (by
+            // this finish, so dispose does not cancel it again).
+            if (mounted) {
+              setState(() {
+                _checkpointLive = false;
+                _nativeSessionClosed = true;
+              });
             }
+            // Link the file closed by THIS finish and replace the checkpoint's
+            // live diagnostics with this result's closed-recorder counters.
+            // Older iOS plugins may omit the path even after a healthy rename;
+            // in that case the unique session directory is the fallback. The
+            // store verifies that the final file exists before writing a link.
+            var recordingPath = finish.scan.recordingPath;
+            if (recordingPath == null &&
+                !kIsWeb &&
+                defaultTargetPlatform == TargetPlatform.iOS &&
+                _record &&
+                _recordDir != null) {
+              final sessionPath = p.join(_recordDir!, 'frames.str1');
+              if (await File(sessionPath).exists()) {
+                recordingPath = sessionPath;
+              }
+            }
+            if (checkpointScanId != null && recordingPath != null) {
+              try {
+                await ScanStore.attachRecording(
+                  checkpointScanId,
+                  recordingPath,
+                  diagnosticsJson: finish.scan.diagnosticsJson,
+                );
+              } catch (_) {
+                // The saved scan stands; the linkage is evidence only.
+              }
+            }
+          } catch (e) {
+            // The user chose Done: the scan is saved, so a failed
+            // finalization must still pop — reported, not swallowed.
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Could not close the capture session: $e'),
+              ),
+            );
           }
-        } catch (e) {
-          // The user chose Done: the scan is saved, so a failed
-          // finalization must still pop — reported, not swallowed.
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Could not close the capture session: $e'),
-            ),
-          );
         }
         if (mounted) Navigator.of(context).pop(result);
 

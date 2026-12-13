@@ -583,3 +583,13 @@ measurements.
 **Decided by the owner.** `ROADMAP.md`'s Next list follows the catalogue
 order I01 → I11; USDZ/AR, photo/TrueDepth, web sharing and trained splats
 follow after them.
+
+### R24 — An iPhone recording is closed before its first scan save
+An iOS checkpoint with an open recorder uses the existing native-not-implemented
+→ `finish` fallback. The saved scan therefore receives the closed recorder's
+counters and final `frames.str1`, linked through the plugin path or the unique
+`recordDir` supplied at start. Only that final filename is accepted; a missing
+file rejects the save rather than linking `.partial`. Recording-off iOS
+checkpoints and all Android checkpoint/Continue behaviour stay unchanged. A
+checkpoint finalized later by Done also replaces its saved diagnostics with the
+closing finish's diagnostics. No numeric threshold was added.

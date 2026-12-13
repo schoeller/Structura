@@ -660,8 +660,9 @@ class ScanStore {
   /// half-written metadata [list] would silently skip.
   static Future<void> attachRecording(
     String scanId,
-    String recordingPath,
-  ) async {
+    String recordingPath, {
+    String? diagnosticsJson,
+  }) async {
     if (recordingPath.isEmpty) return;
     if (!await File(recordingPath).exists()) return;
     final base = await root();
@@ -688,6 +689,10 @@ class ScanStore {
     await File(p.join(dir.path, 'recording.json'))
         .writeAsString(json.encode(note), flush: true);
     j['recordingPath'] = recordingPath;
+    // The closing finish, not the earlier open-recorder checkpoint, is the
+    // diagnostics authority. Replace the whole native report atomically with
+    // the link so framesWritten/bytesWritten include the final frames+footer.
+    j.addAll(_parsedJsonField('diagnostics', diagnosticsJson));
     await writeAtomically(metaFile, json.encode(j));
   }
 

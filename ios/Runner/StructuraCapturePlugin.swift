@@ -324,6 +324,15 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       tearDownSession()
       deliverResult(from: snapshot, result)
     case "checkpoint":
+      // A recording-enabled save must never persist live counters or an
+      // unlinked partial. Take Dart's existing checkpoint fallback: this answer
+      // becomes MissingPluginException there, and its immediate finish call
+      // closes the recorder BEFORE building the result. Recording-off sessions
+      // retain the continuable checkpoint below; Android is untouched.
+      if frameRecorder != nil {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       // Same RESULT keys as finish — but the ARSession, the accumulated
       // geometry/anchors and the keep-screen-on flag all stay alive so
       // scanning continues; a later finish (or cancel) closes everything.

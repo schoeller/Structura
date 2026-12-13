@@ -674,6 +674,9 @@ void main() {
     List<Map<Object?, Object?>>? startArgs,
     String? finishRecordingPath,
     List<bool>? resumeAnswers,
+    bool checkpointNotImplemented = false,
+    String? checkpointDiagnostics,
+    String? finishDiagnostics,
   }) {
     CaptureChannel.instance.simulate = false;
     final calls = <String, int>{
@@ -692,17 +695,25 @@ void main() {
           startArgs?.add(call.arguments! as Map<Object?, Object?>);
         case 'checkpoint':
         case 'finish':
+          if (call.method == 'checkpoint' && checkpointNotImplemented) {
+            throw MissingPluginException();
+          }
           final raw = SyntheticScan.room();
           return <Object?, Object?>{
             'id': calls['checkpoint'] == 1 ? 'cp-first' : 'cp-second',
             'quality': raw.quality.name,
             'mesh': MeshCodec.encodeMesh(raw.mesh),
+            if (call.method == 'checkpoint' && checkpointDiagnostics != null)
+              'diagnostics': checkpointDiagnostics,
+            if (call.method == 'finish' && finishDiagnostics != null)
+              'diagnostics': finishDiagnostics,
             // Only the CLOSING finish produces the closed recording's path.
             if (call.method == 'finish' && finishRecordingPath != null)
               'recordingPath': finishRecordingPath,
           };
         case 'resume':
           resumeArgs?.add(call.arguments! as Map<Object?, Object?>);
+          if (checkpointNotImplemented) return false;
           if (resumeAnswers != null && resumeAnswers.isNotEmpty) {
             return resumeAnswers.removeAt(0);
           }
@@ -824,7 +835,17 @@ void main() {
     File(recordingPath)
       ..createSync(recursive: true)
       ..writeAsBytesSync([1, 2, 3]);
-    final calls = mockRealCheckpointChannel(finishRecordingPath: recordingPath);
+    const openDiagnostics =
+        '{"recording":{"framesWritten":10,"bytesWritten":100,'
+        '"complete":true}}';
+    const closedDiagnostics =
+        '{"recording":{"framesWritten":20,"bytesWritten":204,'
+        '"appendFailures":0,"closeFailures":0,"complete":true}}';
+    final calls = mockRealCheckpointChannel(
+      finishRecordingPath: recordingPath,
+      checkpointDiagnostics: openDiagnostics,
+      finishDiagnostics: closedDiagnostics,
+    );
     await pumpRecording(
       tester,
       preset: const CapturePreset(mode: CaptureMode.room, record: true),
@@ -843,11 +864,16 @@ void main() {
     await tester.runAsync(() async {
       final saved = await ScanStore.load('cp-first');
       expect(saved.recordingPath, isNull);
+      expect(saved.diagnosticsJson, openDiagnostics);
       expect(
         File(p.join(tmp.path, 'cp-first', 'recording.json')).existsSync(),
         isFalse,
       );
     });
+    // Android's existing checkpoint/Continue behaviour is unchanged.
+    expect(calls['checkpoint'], 1);
+    expect(calls['finish'], 0);
+    expect(find.text('Continue scanning'), findsOneWidget);
 
     // Done → the closing finish, then the recording is attached to the
     // already-saved scan — the exact linkage save() writes.
@@ -874,6 +900,7 @@ void main() {
     await tester.runAsync(() async {
       final loaded = await ScanStore.load('cp-first');
       expect(loaded.recordingPath, recordingPath);
+      expect(loaded.diagnosticsJson, closedDiagnostics);
       expect(
         File(p.join(tmp.path, 'cp-first', 'recording.json')).existsSync(),
         isTrue,
@@ -888,6 +915,114 @@ void main() {
         isFalse,
       );
       expect(Directory(p.join(tmp.path, 'cp-first')).existsSync(), isFalse);
+    });
+  });
+
+  testWidgets(
+      'iOS recording save uses the finish fallback, links the session file '
+      'with closed counters, and Done does not finish twice', (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+      addTearDown(() => docs.deleteSync(recursive: true));
+      final startArgs = <Map<Object?, Object?>>[];
+      const closedDiagnostics =
+          '{"recording":{"framesWritten":20,"bytesWritten":204,'
+          '"appendFailures":0,"closeFailures":0,"complete":true}}';
+      final calls = mockRealCheckpointChannel(
+        startArgs: startArgs,
+        checkpointNotImplemented: true,
+        finishDiagnostics: closedDiagnostics,
+        // Deliberately no finishRecordingPath: Dart must use the recordDir it
+        // gave this session when an older iOS plugin omits the result key.
+      );
+      await pumpRecording(
+        tester,
+        preset: const CapturePreset(mode: CaptureMode.room, record: true),
+        documentsDirectoryProvider: () async => docs,
+      );
+      final recordDir = startArgs.single['recordDir']! as String;
+      final recordingPath = p.join(recordDir, 'frames.str1');
+      File(recordingPath)
+        ..createSync(recursive: true)
+        ..writeAsBytesSync([1, 2, 3]);
+
+      await tester.tap(find.text('Finish'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await pumpUntil(
+        tester,
+        () => find.byType(ReviewScreen).evaluate().isNotEmpty,
+      );
+
+      expect(calls['checkpoint'], 1);
+      expect(calls['finish'], 1); // the fallback closed it BEFORE the save
+      expect(find.text('Continue scanning'), findsNothing);
+      await tester.runAsync(() async {
+        final saved = await ScanStore.load('cp-first');
+        expect(saved.recordingPath, recordingPath);
+        expect(saved.diagnosticsJson, closedDiagnostics);
+        expect(File(recordingPath).existsSync(), isTrue);
+        // Cleanup after the save cannot remove the recording the scan needs.
+        await ScanStore.deleteOrphanRecording(recordingPath);
+        expect(File(recordingPath).existsSync(), isTrue);
+      });
+
+      // MaterialApp uses an iOS slide for the review route; let it finish so
+      // Done is on-screen (the Android tests' immediate tap needs no such wait).
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ReviewScreen),
+          matching: find.text('Done'),
+        ),
+      );
+      for (var i = 0; i < 40 && find.text('open').evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.text('open'), findsOneWidget);
+      expect(calls['finish'], 1); // no second finish on the closed session
+      expect(calls['cancel'], 0);
+    });
+  });
+
+  testWidgets('iOS never saves a requested recording as an open partial',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      final docs = Directory.systemTemp.createTempSync('structura-rec-docs');
+      addTearDown(() => docs.deleteSync(recursive: true));
+      final startArgs = <Map<Object?, Object?>>[];
+      mockRealCheckpointChannel(
+        startArgs: startArgs,
+        checkpointNotImplemented: true,
+      );
+      await pumpRecording(
+        tester,
+        preset: const CapturePreset(mode: CaptureMode.room, record: true),
+        documentsDirectoryProvider: () async => docs,
+      );
+      final recordDir = startArgs.single['recordDir']! as String;
+      Directory(recordDir).createSync(recursive: true);
+      File(p.join(recordDir, 'frames.str1.partial'))
+          .writeAsBytesSync([1, 2, 3]);
+
+      await tester.tap(find.text('Finish'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await pumpUntil(
+        tester,
+        () => find.textContaining('Frame recording did not close')
+            .evaluate()
+            .isNotEmpty,
+      );
+
+      expect(find.byType(ReviewScreen), findsNothing);
+      await tester.runAsync(() async {
+        expect(await ScanStore.list(), isEmpty);
+        expect(File(p.join(recordDir, 'frames.str1')).existsSync(), isFalse);
+      });
     });
   });
 

@@ -278,7 +278,9 @@ class CaptureChannel {
   /// failure codes — BUT the native capture session stays alive: the ARCore
   /// session is not closed, the recording stays open and the fused grid keeps
   /// accepting frames. A later [finish] finalizes the whole (continued) scan;
-  /// [cancel] discards it. Only one checkpoint may be live: a checkpoint (or
+  /// [cancel] discards it. An iOS checkpoint with an open recorder instead
+  /// takes the existing not-implemented fallback to [finish], closing it BEFORE
+  /// the first scan save. Only one checkpoint may be live: a checkpoint (or
   /// finish) racing an unsettled extraction throws
   /// [CaptureFailureCode.finishInProgress].
   Future<CaptureFinish> checkpoint({
@@ -302,9 +304,10 @@ class CaptureChannel {
         ),
       ))! as Map<Object?, Object?>;
     } on MissingPluginException {
-      // A platform without checkpoint support (iOS): ending the session is
-      // the honest fallback — the scan is kept, "Continue scanning" is not
-      // offered because resume() reports no live session there.
+      // No checkpoint support — or an iOS checkpoint whose open recorder must
+      // be closed before its first save: ending the session is the honest
+      // fallback. The scan is kept and Continue is not offered because
+      // resume() reports no live session there.
       if (method == 'checkpoint') return _finalize('finish', timeout);
       rethrow;
     } on PlatformException catch (e) {
@@ -348,6 +351,7 @@ class CaptureChannel {
       scan: scan,
       rawMeshBlob: meshBlob,
       rawCloudBlob: cloudBlob,
+      sessionClosed: method == 'finish',
     );
   }
 
@@ -684,6 +688,7 @@ class CaptureFinish {
     required this.scan,
     this.rawMeshBlob,
     this.rawCloudBlob,
+    this.sessionClosed = false,
   });
 
   final Scan scan;
@@ -693,6 +698,10 @@ class CaptureFinish {
 
   /// Raw STC1 bytes (surface-only cloud) as returned by the native packer.
   final Uint8List? rawCloudBlob;
+
+  /// Whether this result came from `finish`, including a checkpoint's fallback
+  /// to it. The review's Done action must not finish that native session twice.
+  final bool sessionClosed;
 }
 
 class ReplayOutcome {
