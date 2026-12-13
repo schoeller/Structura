@@ -162,6 +162,10 @@ class ScanStore {
       'planes': scan.planes.map((p) => p.toJson()).toList(),
       if (scan.loop != null) 'loop': scan.loop!.toJson(),
       if (scan.calibration != null) 'calibration': scan.calibration!.toJson(),
+      // The saved cloud's origin (see PointCloudOrigin) — written only when
+      // known, so old scans' scan.json stays byte-identical on re-save.
+      if (scan.pointCloudOrigin != null)
+        'pointCloudOrigin': scan.pointCloudOrigin!.wireName,
       ..._parsedJsonField('diagnostics', scan.diagnosticsJson),
       if (scan.recordingPath != null) 'recordingPath': scan.recordingPath,
       ..._parsedJsonField('processMetrics', scan.processMetricsJson),
@@ -486,6 +490,14 @@ class ScanStore {
             ),
       planes:
           _field('planes', scanId, () => _loadPlanes(j, scanId), const []),
+      // Origin of the saved cloud — absent (null) on scans saved before the
+      // field existed; an unknown future value degrades to null, never throws.
+      pointCloudOrigin: _field(
+        'pointCloudOrigin',
+        scanId,
+        () => PointCloudOrigin.tryFromName(j['pointCloudOrigin'] as String?),
+        null,
+      ),
       // diagnostics evidence survives the round-trip
       diagnosticsJson: j['diagnostics'] == null
           ? null

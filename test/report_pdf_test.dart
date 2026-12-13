@@ -333,6 +333,48 @@ void main() {
     expect(words, isNot(contains('Room')));
   });
 
+  test('the point-cloud origin prints one honest sentence when stated',
+      () async {
+    // A processed scan: the saved cloud IS the processed mesh's vertices,
+    // and the sentence says so (with the cloud's own point count and the
+    // absent confidence), next to the Points row.
+    final scan = makeScan()
+      ..pointCloudOrigin = PointCloudOrigin.processedMesh
+      ..pointCloud = PointCloud(
+        positions: Float32List.fromList(const [
+          0, 0, 0, //
+          1, 0, 0, //
+          0, 1, 0, //
+          1, 1, 0, //
+          0, 0, 1, //
+          1, 0, 1, //
+          0, 1, 1, //
+          1, 1, 1,
+        ]),
+      );
+    final report = CaptureReport.fromScan(scan);
+    expect(
+      report.pointCloudSummary,
+      'Derived from the processed mesh (8 points), no confidence values.',
+    );
+    final words = pdfWords(await buildUncompressed(scan));
+    for (final w in ['Point', 'cloud', 'Derived', 'mesh', 'confidence']) {
+      expect(words, contains(w), reason: 'missing origin word "$w"');
+    }
+  });
+
+  test('an unknown point-cloud origin prints "-" (old scans), never a guess',
+      () async {
+    // makeScan carries no pointCloudOrigin and no cloud: the row stays with
+    // the honest dash, and no origin wording appears anywhere.
+    final words = pdfWords(await buildUncompressed(makeScan()));
+    expect(words, contains('Point'));
+    expect(words, isNot(contains('Derived')));
+    expect(words, isNot(contains('LiDAR-only')));
+    // The typed summary is null too.
+    expect(CaptureReport.fromScan(makeScan()).pointCloudSummary, isNull);
+  });
+
   test('captureReportPdfFileName sanitizes the scan name', () {
     expect(
       captureReportPdfFileName('Review test scan'),

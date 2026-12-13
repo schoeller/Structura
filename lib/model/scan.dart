@@ -25,6 +25,69 @@ extension CaptureQualityLabel on CaptureQuality {
       };
 }
 
+/// Where a scan's SAVED point cloud ([Scan.pointCloud] — `cloud.stc1`, the
+/// cloud every point-cloud export reads) actually comes from.
+///
+/// The honest provenance the capability docs used to conflate: on iOS the
+/// native STC1 handed over at finish is ONE camera frame's `sceneDepth`
+/// (with per-point confidence) — see
+/// `ios/Runner/StructuraCapturePlugin.swift` (`fuseCloudToBlob`, fed from
+/// `lastFrame` only) — while Android's native STC1 is the whole fused
+/// TSDF surface (no per-point confidence). EITHER WAY, post-capture
+/// processing ([ScanProcessor.process] / the viewer's Optimize, merge,
+/// straighten and undo paths) REPLACES the saved cloud with the processed
+/// mesh's vertices (`cloudFromMesh`), which carry no confidence at all.
+/// The saved cloud is therefore described by the value stored here, never
+/// by the capture quality label.
+enum PointCloudOrigin {
+  /// The native iOS STC1: points unprojected from the LAST camera frame's
+  /// `sceneDepth` only — one field of view, per-point confidence kept.
+  lastFrameDepth,
+
+  /// The native Android STC1: the fused TSDF surface cloud of the whole
+  /// scan (its vertices ARE the extracted mesh's vertices); no per-point
+  /// confidence.
+  fusedDepth,
+
+  /// The processed mesh's vertices ([cloudFromMesh] and the viewer's
+  /// Optimize / merge / straighten / undo paths) — no per-point confidence.
+  processedMesh;
+
+  /// The name written to scan.json / review bundles / export headers.
+  /// Kebab-case, stable across releases — a persisted value, not [name].
+  String get wireName => switch (this) {
+        PointCloudOrigin.lastFrameDepth => 'last-frame-depth',
+        PointCloudOrigin.fusedDepth => 'fused-depth',
+        PointCloudOrigin.processedMesh => 'processed-mesh',
+      };
+
+  /// Tolerant parse of a persisted [wireName]: unknown, null or empty →
+  /// null, never throws — old scan.json files carry no origin at all and
+  /// future builds may add values this one doesn't know.
+  static PointCloudOrigin? tryFromName(String? name) {
+    for (final v in PointCloudOrigin.values) {
+      if (v.wireName == name) return v;
+    }
+    return null;
+  }
+
+  /// The honest one-liner for reports/exports (the [count] of points goes
+  /// in separately): what the cloud IS, and whether it carries confidence.
+  String sentence({required int count, bool confidence = false}) {
+    final tail = confidence
+        ? 'per-point confidence kept'
+        : 'no confidence values';
+    return switch (this) {
+      PointCloudOrigin.lastFrameDepth =>
+        'last camera frame depth ($count points), $tail',
+      PointCloudOrigin.fusedDepth =>
+        'fused depth of the whole scan ($count points), $tail',
+      PointCloudOrigin.processedMesh =>
+        'derived from the processed mesh ($count points), $tail',
+    };
+  }
+}
+
 /// The capture preset a scan was made with (Room / Object / Outdoor).
 ///
 /// Deliberately declared HERE and not in `capture_channel.dart`: that file
@@ -383,6 +446,7 @@ class Scan {
     this.recordingPath,
     this.processMetricsJson,
     this.primitives,
+    this.pointCloudOrigin,
   });
 
   final String id;
@@ -447,6 +511,13 @@ class Scan {
   /// null, never throw. The sidecar's header facts (fittedMesh, voxel size,
   /// point counts) are re-derived at save time from this scan's own state.
   List<PrimitiveObject>? primitives;
+
+  /// Where the SAVED point cloud ([pointCloud] — `cloud.stc1` and every
+  /// point-cloud export) actually comes from. Null for scans captured
+  /// before this was recorded (old saved files, simulated scans before
+  /// processing) — absent means "unknown", never a guess; see
+  /// [PointCloudOrigin] for the values.
+  PointCloudOrigin? pointCloudOrigin;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.

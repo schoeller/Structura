@@ -90,6 +90,32 @@ void main() {
         encodeIfcPlanes(_scan(planes: [_wall, _legacyFloor])),
       );
     });
+
+    test('FILE_DESCRIPTION states the saved cloud origin when known', () {
+      // The IFC carries PLANES, not the point cloud — the provenance
+      // sentence keeps a reader from assuming the cloud travelled with it.
+      final originScan = _scan(planes: [_wall])
+        ..pointCloud = PointCloud(
+          positions: Float32List.fromList([0, 0, 0, 1, 0, 0]),
+        )
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh;
+      final withOrigin = _text(encodeIfcPlanes(originScan));
+      expect(
+        withOrigin,
+        contains('Structura structural planes as 0.05 m solids. '
+            'Saved point cloud (not in this file): '
+            'derived from the processed mesh (2 points), no confidence values'),
+      );
+
+      // Unknown origin (old scans): the historical line, byte-identical.
+      final without = _text(encodeIfcPlanes(_scan(planes: [_wall])));
+      expect(
+        without,
+        contains("FILE_DESCRIPTION(('Structura structural planes as "
+            "0.05 m solids'),'2;1');"),
+      );
+      expect(without.contains('Saved point cloud'), isFalse);
+    });
   });
 
   group('IFC spatial structure', () {

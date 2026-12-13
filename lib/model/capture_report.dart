@@ -26,6 +26,8 @@ class CaptureReport {
     this.frames,
     this.depth,
     this.pointCount,
+    this.pointCloudOrigin,
+    this.pointCloudCount,
     this.triangleCount,
     this.planeCount,
     this.keyframeCount,
@@ -73,6 +75,16 @@ class CaptureReport {
 
   /// Mesh vertices (points) — null when the mesh is empty.
   final int? pointCount;
+
+  /// Where the scan's SAVED point cloud comes from (see [PointCloudOrigin]).
+  /// Null when unknown — old saved files and pre-processing scans carry no
+  /// statement; the UI then shows "—", never a guess.
+  final PointCloudOrigin? pointCloudOrigin;
+
+  /// The saved cloud's own point count (the exported cloud's size), when a
+  /// cloud exists; null when the scan carries none. For a processed scan
+  /// this equals [pointCount] (the cloud IS the mesh's vertices).
+  final int? pointCloudCount;
 
   /// Mesh triangles (`indices.length ~/ 3`) — null when the mesh is empty.
   final int? triangleCount;
@@ -231,6 +243,24 @@ class CaptureReport {
   /// without diagnostics to derive it from); the UI shows "—" instead.
   String? get presetCaption => preset?.capturedAsLabel;
 
+  /// The honest one-sentence provenance of the saved point cloud — the VALUE
+  /// under the "Point cloud" label, e.g. "Derived from the processed mesh
+  /// (67,884 points), no confidence values." (label + value read as one
+  /// sentence in the PDF). Null when the origin is unknown (old saved files,
+  /// no cloud) — nothing is printed rather than a guess. Wording shared by
+  /// the PDF report and the tests.
+  String? get pointCloudSummary {
+    final origin = pointCloudOrigin;
+    if (origin == null) return null;
+    final count = pointCloudCount ?? 0;
+    // Confidence is present only when the cloud itself carries it — which
+    // the saved clouds of every current pipeline path do not (only the
+    // archived iOS raw cloud does).
+    final confidence = origin == PointCloudOrigin.lastFrameDepth;
+    final t = origin.sentence(count: count, confidence: confidence);
+    return '${t[0].toUpperCase()}${t.substring(1)}.';
+  }
+
   /// The measured voxel-grid fill as a percentage ("82%"), or null when the
   /// diagnostics carried no voxel count + cap pair.
   String? get voxelFillSummary =>
@@ -331,6 +361,9 @@ class CaptureReport {
       frames: base.frames,
       depth: base.depth,
       pointCount: m.isEmpty ? null : m.vertexCount,
+      pointCloudOrigin: scan.pointCloudOrigin,
+      pointCloudCount:
+          cloud != null && !cloud.isEmpty ? cloud.count : null,
       triangleCount: m.isEmpty ? null : m.triangleCount,
       planeCount: scan.planes.length,
       keyframeCount: base.keyframeCount,

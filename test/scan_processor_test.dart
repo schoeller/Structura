@@ -159,6 +159,38 @@ void main() {
       expect(out.mesh.isEmpty, isTrue);
     });
 
+    test('the saved cloud states its origin: the processed mesh, both paths',
+        () async {
+      // Path 1 — a scan straight from native finish (iOS packs the last
+      // frame's sceneDepth, so the channel labels it lastFrameDepth):
+      // processing replaces the cloud with the mesh's vertices and the
+      // origin statement must follow the data.
+      final native = _rawScan(CaptureQuality.lidar)
+        ..pointCloud = PointCloud(
+          positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+          confidence: Float32List.fromList([1, 1, 1]),
+        )
+        ..pointCloudOrigin = PointCloudOrigin.lastFrameDepth;
+      final processed = await ScanProcessor.process(native);
+      expect(
+        processed.pointCloudOrigin,
+        PointCloudOrigin.processedMesh,
+        reason: 'the saved cloud is cloudFromMesh(resultMesh) — no confidence',
+      );
+      expect(
+        processed.pointCloud!.confidence,
+        isEmpty,
+        reason: 'mesh vertices carry no per-point confidence',
+      );
+
+      // Path 2 — a scan with no origin at all (old saved file re-processed
+      // in the viewer): it leaves with the processed-mesh statement too.
+      final unlabeled = _rawScan(CaptureQuality.unknown);
+      expect(unlabeled.pointCloudOrigin, isNull);
+      final reprocessed = await ScanProcessor.process(unlabeled);
+      expect(reprocessed.pointCloudOrigin, PointCloudOrigin.processedMesh);
+    });
+
     test('reclean respects a triangle budget on a dense mesh', () async {
       // A denser grid so decimation actually engages under the budget.
       final n = 40; // 40x40 grid of quads

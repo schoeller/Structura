@@ -120,6 +120,11 @@ const int _gpsEpochSeconds = 315964800; // 1980-01-06T00:00:00Z (E57 DateTime)
 /// [maxPointsPerE57Vector3D]); it exists so tests can exercise multi-chunk
 /// files without building million-point clouds.
 ///
+/// When the scan states its saved cloud's origin ([Scan.pointCloudOrigin]),
+/// every vectorChild carries the standard Table 13 `description` String with
+/// that provenance (and the absence of per-point confidence, when absent) —
+/// an unknown origin omits the element, keeping old exports byte-identical.
+///
 /// [includeLocation] gates the geotag, exactly like the PDF report and the
 /// review bundle (default FALSE): `coordinateMetadata` is written only when
 /// it is true AND the scan carries a geotag — the opt-out file is
@@ -386,6 +391,17 @@ Uint8List _buildSection(
 // XML section
 // ---------------------------------------------------------------------------
 
+/// The Data3D `description` sentence for [scan]'s saved cloud (Table 13's
+/// optional String element), or null when the scan states no origin — the
+/// element is then omitted and the XML stays byte-identical to before.
+String? _e57Description(Scan scan, int pointCount) {
+  final origin = scan.pointCloudOrigin;
+  if (origin == null) return null;
+  final confidence = origin == PointCloudOrigin.lastFrameDepth;
+  return 'Point cloud ${origin.sentence(count: pointCount, confidence: confidence)}; '
+      'points in the scan-local world frame (gravity-aligned, Y up, metres).';
+}
+
 String _buildXml(
   Scan scan,
   List<_SectionPlan> sections,
@@ -450,6 +466,17 @@ String _buildXml(
         "      <name type=\"String\">${_cdata('$name #${s + 1} of ${sections.length}')}"
         "</name>\n",
       );
+      // Table 13's optional `description` String: where the saved cloud
+      // comes from, when the scan states it (old scans omit the element —
+      // byte-identical export). One honest sentence, e.g. "Point cloud
+      // derived from the processed mesh (67,884 points); no per-point
+      // confidence values."
+      final description = _e57Description(scan, section.pointCount);
+      if (description != null) {
+        sb.write(
+          '      <description type="String">${_cdata(description)}</description>\n',
+        );
+      }
       // Standard Data3D sensor elements only (Table 13): there is no
       // `sensorSoftware` element in E2807-11, so the producing app is named
       // via sensorVendor and sensorSoftwareVersion.

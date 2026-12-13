@@ -87,6 +87,9 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
     name: scan.name,
     gravityAligned: scan.gravityAligned,
     pointCloud: cloudFromMesh(r.mesh),
+    // Same honesty as ScanProcessor.process: the cloud that ships with a
+    // straightened scan is the (straightened) mesh's vertices.
+    pointCloudOrigin: PointCloudOrigin.processedMesh,
     planes: useFitted ? scan.planes : r.adjustedPlanes,
     loop: scan.loop,
     geo: scan.geo,

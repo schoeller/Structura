@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,51 @@ import 'package:structura/model/scan.dart';
 /// real geometry — vertices — not just a header. Regression guard for the
 /// "CAD says the OBJ file is empty" report.
 void main() {
+  test('encodePlyCloud states the cloud origin in a comment when known', () {
+    final cloud = PointCloud(
+      positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    );
+    String header(Uint8List ply) {
+      // latin1 keeps every byte 1:1 and never throws on the binary body.
+      final text = latin1.decode(ply);
+      return text.substring(0, text.indexOf('end_header') + 'end_header'.length);
+    }
+
+    // Known origin: a provenance comment line that answers "is this a
+    // LiDAR cloud?" honestly.
+    final mesh = MeshExporters.encodePlyCloud(
+      cloud,
+      origin: PointCloudOrigin.processedMesh,
+    );
+    final meshHeader = header(mesh);
+    expect(
+      meshHeader,
+      contains('comment cloud origin: processed-mesh; confidence: none'),
+    );
+
+    // The native iOS product carries confidence — say so.
+    final lidar = MeshExporters.encodePlyCloud(
+      PointCloud(
+        positions: cloud.positions,
+        confidence: Float32List.fromList([1, 0.5, 0]),
+      ),
+      origin: PointCloudOrigin.lastFrameDepth,
+    );
+    expect(
+      header(lidar),
+      contains('comment cloud origin: last-frame-depth; confidence: present'),
+    );
+
+    // Unknown origin (old scans): the header is byte-identical to the
+    // historical one — no invented statement.
+    final plain = MeshExporters.encodePlyCloud(cloud);
+    expect(header(plain), isNot(contains('origin')));
+    expect(
+      header(plain).split('\n').take(3),
+      ['ply', 'format binary_little_endian 1.0', 'comment Structura point cloud'],
+    );
+  });
+
   test('encodeObjCloud writes v records (and colours) for every point', () {
     final cloud = PointCloud(
       positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),

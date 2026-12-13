@@ -324,13 +324,20 @@ class CaptureChannel {
     final loop = loopRaw == null
         ? null
         : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
+    final quality = _qualityFromString(r['quality'] as String?);
     final scan = Scan(
       id: r['id'] as String? ??
           DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
-      quality: _qualityFromString(r['quality'] as String?),
+      quality: quality,
       mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
       pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
+      // The NATIVE cloud's provenance, before processing replaces it: iOS
+      // packs the LAST camera frame's sceneDepth (quality is always 'lidar'
+      // there); Android packs the whole fused TSDF surface cloud.
+      pointCloudOrigin: quality == CaptureQuality.lidar
+          ? PointCloudOrigin.lastFrameDepth
+          : PointCloudOrigin.fusedDepth,
       gravityAligned: r['gravityAligned'] as bool? ?? false,
       planes: planes,
       loop: loop,
@@ -393,6 +400,9 @@ class CaptureChannel {
         pointCloud: (r['pointCloud'] as Uint8List?) != null
             ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
             : null,
+        // Replay runs the shared production fusion (Android only) — the
+        // cloud is the fused TSDF surface, like a live finish there.
+        pointCloudOrigin: PointCloudOrigin.fusedDepth,
         gravityAligned: true,
         diagnosticsJson: reportRaw,
       ),

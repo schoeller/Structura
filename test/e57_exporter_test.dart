@@ -440,6 +440,43 @@ void main() {
       expect(f.xml.contains('<![CDATA[Structura LiDAR]]>'), isTrue);
     });
 
+    test('the scan position states the saved cloud origin when known', () {
+      // A processed scan: Table 13's description carries the honest
+      // provenance — mesh vertices, no per-point confidence.
+      final processedScan = _scan(cloud: _cloud())
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh;
+      final processed = _E57File(encodeE57PointCloud(processedScan));
+      expect(
+        processed.xml.contains(
+          '<![CDATA[Point cloud derived from the processed mesh '
+          '(5 points), no confidence values; points in the scan-local '
+          'world frame (gravity-aligned, Y up, metres).]]>',
+        ),
+        isTrue,
+        reason: 'one description per vectorChild, with the point count',
+      );
+      expect(
+        '<description type="String">'
+            .allMatches(processed.xml)
+            .length,
+        1,
+      );
+      // A fused (Android TSDF) origin reads differently — whole scan.
+      final fusedScan =
+          _scan(cloud: _cloud())..pointCloudOrigin = PointCloudOrigin.fusedDepth;
+      final fused = _E57File(encodeE57PointCloud(fusedScan));
+      expect(
+        fused.xml.contains('Point cloud fused depth of the whole scan'),
+        isTrue,
+      );
+    });
+
+    test('unknown origin omits <description> (old exports stay identical)',
+        () {
+      final f2 = _E57File(encodeE57PointCloud(_scan(cloud: _cloud())));
+      expect(f2.xml.contains('<description'), isFalse);
+    });
+
     test('points fileOffset is physical and inside the file (Table 9)', () {
       expect(f.pointsFileOffset, greaterThanOrEqualTo(48));
       expect(f.pointsFileOffset, lessThan(bytes.length));
