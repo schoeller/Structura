@@ -178,6 +178,10 @@ Future<Uint8List> buildReviewBundle(
       ],
       omitted: omitted,
       locationIncluded: locationIncluded,
+      // The opt-in colour estimate (ON only): the README is the bundle's
+      // self-description for the reviewing engineer/agent, so it must say
+      // that the mesh colours are an estimate, not measured appearance.
+      colourNote: CaptureReport.fromScan(scan).colourSummary,
     ),
   );
 
@@ -494,6 +498,16 @@ Map<String, dynamic> _reportJson(
     'approximateDimensions': r.approximateDimensions,
     'geoAccuracyMeters': locationIncluded ? r.geoAccuracyMeters : null,
     'recommendations': r.recommendations,
+    // The opt-in colour estimate (ON only): the bundle states plainly that
+    // mesh.ply's vertex colours were neutralised by estimate, with the
+    // applied chroma offsets. Absent for "as seen" scans.
+    if (r.colourSummary != null)
+      'colour': {
+        'neutralisedByEstimate': true,
+        'appliedCbOffset': r.colourCbOffset,
+        'appliedCrOffset': r.colourCrOffset,
+        'note': r.colourSummary,
+      },
   };
 }
 

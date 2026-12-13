@@ -886,6 +886,38 @@ class ScanStore {
     await f.writeAsString(json.encode(j), flush: true);
   }
 
+  /// Whether NEW scans get their saved vertex colours neutralised (the
+  /// measured warm cast cancelled — an ESTIMATE, see
+  /// lib/mesh/colour_neutralise.dart). Default FALSE — the owner decision is
+  /// "as seen": colours stay as the camera saw them, so a missing or corrupt
+  /// settings file must never turn the estimate on. Stored PER APP (this
+  /// settings file, not per scan): the scans that WERE captured with it on
+  /// record the fact — and the applied offset — in their own
+  /// `processMetrics` (see [save]), which is also what old scans read back
+  /// as "off" when the key is absent.
+  static Future<bool> colourNeutraliseEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return false;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['colourNeutralise'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setColourNeutraliseEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['colourNeutralise'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
   // ── helpers ──────────────────────────────────────────────────────────────
 
   /// The temp-file suffix [writeAtomically] writes beside its target.

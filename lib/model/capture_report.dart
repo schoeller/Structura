@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:vector_math/vector_math_64.dart' show Vector3;
 
+import '../mesh/colour_neutralise.dart' show ColourNeutralisation;
 import '../mesh/regularize.dart'
     show RoomMeasurements, WallSpan, measureRoom, scanPlanesFromObjects;
 import '../mesh/straighten.dart' show straightenedKey;
@@ -45,6 +46,9 @@ class CaptureReport {
     this.depthAvailability,
     this.liveFitActive = false,
     this.liveFitEnoughSeconds,
+    this.colourNeutralised = false,
+    this.colourCbOffset,
+    this.colourCrOffset,
     this.recommendations = const <String>[],
   });
 
@@ -165,6 +169,34 @@ class CaptureReport {
   /// complete ("enough"), when it ever did. Null while absent — including
   /// "live fitting was on but never judged the scan complete".
   final int? liveFitEnoughSeconds;
+
+  /// True when the scan's saved vertex colours were neutralised by the
+  /// opt-in ESTIMATE (the measured warm cast cancelled; see
+  /// lib/mesh/colour_neutralise.dart) — read from the scan's process
+  /// metrics. False for "as seen" scans and every scan captured before the
+  /// feature: absent means the colours are exactly as the camera saw them.
+  final bool colourNeutralised;
+
+  /// The measured chroma cast (YCbCr units from neutral, centred 128) that
+  /// the neutralisation removed — recorded next to the flag so the report
+  /// states the applied estimate. Null when the flag is absent (or the
+  /// offsets never rode the metrics).
+  final double? colourCbOffset;
+  final double? colourCrOffset;
+
+  /// The one-line colour note for the Report tab and the PDF: what was done
+  /// and the assumption it rests on. Null for "as seen" scans — the surfaces
+  /// then show no colour row at all, exactly as before the feature.
+  String? get colourSummary {
+    if (!colourNeutralised) return null;
+    final applied = colourCbOffset != null && colourCrOffset != null
+        ? ColourNeutralisation(
+            castCb: colourCbOffset!,
+            castCr: colourCrOffset!,
+          )
+        : ColourNeutralisation.measured;
+    return applied.note;
+  }
 
   /// Actionable advice derived from the measured facts — never invented
   /// scores. Exactly one of: at least one triggered recommendation, or the
@@ -383,6 +415,9 @@ class CaptureReport {
       depthAvailability: depthUsable,
       liveFitActive: metrics['liveVectorize'] == true,
       liveFitEnoughSeconds: _int(metrics['liveFitEnoughSeconds']),
+      colourNeutralised: metrics['colourNeutralised'] == true,
+      colourCbOffset: _double(metrics['colourCbOffset']),
+      colourCrOffset: _double(metrics['colourCrOffset']),
       recommendations: recommendationsFor(
         session: base.session,
         frames: base.frames,

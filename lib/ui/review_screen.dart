@@ -660,6 +660,10 @@ class _ReviewScreenState extends State<ReviewScreen>
               // final re-fit. Same wording the PDF prints.
               if (r.liveProvisionalSummary != null)
                 _Row('Live objects', r.liveProvisionalSummary!),
+              // The opt-in colour estimate (ON only): the row exists ONLY for
+              // scans whose colours were neutralised — an "as seen" scan
+              // shows no colour row at all, exactly as before the feature.
+              if (r.colourSummary != null) _Row('Colour', r.colourSummary!),
             ],
           ),
           _Section(
