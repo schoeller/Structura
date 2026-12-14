@@ -559,6 +559,14 @@ const double _pipeModeWindowMeters = 0.025;
 /// onto a competing surface. Unvalidated until device-tested.
 const double _pipeCentreClampMeters = 0.12;
 
+/// Centre-refinement passes for the cylinder fit. Unvalidated until
+/// device-tested.
+const int _pipeCentrePasses = 4;
+
+/// Centre shift (metres) below which the refinement stops early.
+/// Unvalidated until device-tested.
+const double _pipeCentreShiftEpsilon = 1e-4;
+
 /// An accepted cylinder's inliers must OCCUPY the axis's angular circle —
 /// the fraction of [_pipeAngularCoverageBins] equal bins around the axis
 /// holding at least one inlier reaches this. Measured on deep-wide: a
@@ -1997,14 +2005,6 @@ double _angularBinShare(List<double> angles) {
   }
   return occupied / _pipeAngularCoverageBins;
 }
-
-/// Centre-refinement passes for the cylinder fit. Unvalidated until
-/// device-tested.
-const int _pipeCentrePasses = 4;
-
-/// Centre shift (metres) below which the refinement stops early.
-/// Unvalidated until device-tested.
-const double _pipeCentreShiftEpsilon = 1e-4;
 
 /// The eigenvalues of a symmetric 3 × 3 in descending order — cyclic
 /// Jacobi, deterministic sweep order, the same solver
