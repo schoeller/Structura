@@ -225,9 +225,13 @@ void main() {
       );
       final wallVerts = b.vertexCount - groundVerts;
 
-      final bare = b.mesh();
+      final bare = b.mesh(indices: Uint32List(0));
       expect(bare.hasNormals, isFalse);
+      expect(bare.triangleCount, 0);
       final rBare = fitPlanes(bare, const [], scanId: 'normals-bare');
+
+      final rIndexed =
+          fitPlanes(b.mesh(), const [], scanId: 'normals-indexed');
 
       // Exact channel normals: (0, ±1, 0) on the ground, (±1, 0, 0) on
       // the wall. Sign is irrelevant to the fit's normal gate.
@@ -245,29 +249,33 @@ void main() {
                 0,
                 (s, o) => s + o.inlierCount,
               );
-      expect(
-        countClass(rBare, VectorClass.ground),
-        greaterThan((groundVerts * 0.9).round()),
-      );
-      expect(
-        countClass(rBare, VectorClass.wall),
-        greaterThan((wallVerts * 0.9).round()),
-      );
-      // Estimation quality: the bare run claims at least 95% of what the
-      // channel-normals run claims, per class.
-      expect(
-        countClass(rBare, VectorClass.ground),
-        greaterThanOrEqualTo(
-          (countClass(rNrm, VectorClass.ground) * 0.95).round(),
-        ),
-      );
-      expect(
-        countClass(rBare, VectorClass.wall),
-        greaterThanOrEqualTo(
-          (countClass(rNrm, VectorClass.wall) * 0.95).round(),
-        ),
-      );
-      expectHonestAccounting(rBare);
+      for (final (label, r) in [('positions-only', rBare), ('indexed', rIndexed)]) {
+        expect(
+          countClass(r, VectorClass.ground),
+          greaterThan((groundVerts * 0.9).round()),
+          reason: '$label run must claim the ground',
+        );
+        expect(
+          countClass(r, VectorClass.wall),
+          greaterThan((wallVerts * 0.9).round()),
+          reason: '$label run must claim the wall',
+        );
+        // Estimation quality: at least 95% of what the channel-normals
+        // run claims, per class.
+        expect(
+          countClass(r, VectorClass.ground),
+          greaterThanOrEqualTo(
+            (countClass(rNrm, VectorClass.ground) * 0.95).round(),
+          ),
+        );
+        expect(
+          countClass(r, VectorClass.wall),
+          greaterThanOrEqualTo(
+            (countClass(rNrm, VectorClass.wall) * 0.95).round(),
+          ),
+        );
+        expectHonestAccounting(r);
+      }
     });
   });
 
