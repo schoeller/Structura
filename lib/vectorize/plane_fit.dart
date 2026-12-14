@@ -567,6 +567,21 @@ const int _pipeCentrePasses = 4;
 /// Unvalidated until device-tested.
 const double _pipeCentreShiftEpsilon = 1e-4;
 
+/// Radially-agreeing points a fit needs before its radius mode reads the
+/// AGREEING subset alone (beside the existing 0.25 share gate): a thin
+/// pipe's seed block carries too few agreeing points for the old
+/// [_pipeMinInliers] floor, so its mode ran over the whole block and the
+/// radially denser floor strip won — measured on two-pipes pipe10 (true
+/// R 0.040): seed blocks of 34-162 members with 34-65 agreeing points
+/// read R 0.050-0.058, and the grown fits drifted to the floor rings
+/// (R 0.110-0.139) that the radius window refuses. 24 sits under the
+/// smallest measured agreeing population (34) with room for block noise,
+/// and over the noise floor of a 10-point markable block. A flat strip's
+/// big shells never reach the 0.25 share on their few contact-agreeing
+/// points (measured: 60 of 2020 members), so they keep the whole-member
+/// mode. Unvalidated until device-tested.
+const int _pipeAgreeCoreMinPoints = 24;
+
 /// An accepted cylinder's inliers must OCCUPY the axis's angular circle —
 /// the fraction of [_pipeAngularCoverageBins] equal bins around the axis
 /// holding at least one inlier reaches this. Measured on deep-wide: a
@@ -603,6 +618,32 @@ const double _pipeMinClusterInlierFraction = 0.60;
 /// radial normals carry ~35° noise (median |dot| 0.81), so 0.80 would
 /// drop half the pipe. Unvalidated until device-tested.
 const double _pipeNormalDotMin = 0.75;
+
+/// Minimum SIGNED dot of a point's channel normal with the accepted
+/// cylinder's radial direction (outward-facing) for the point to enter
+/// the pipe MASK. The fit's internal gates stay orientation-blind (an
+/// absolute-value shell is what lets a seed block on a pipe-plus-floor
+/// mixture reach a valid fit at all — a signed shell amputates the arc
+/// a block-centred candidate misjudges and the pipe dies in its seed;
+/// measured on two-pipes, nrm: capture filtering inside the fit cost
+/// pipe 7109 → 409 accepted points). The filter acts where the verdict
+/// is consumed: the fit is judged on whether a cylinder explains its
+/// shell, the mask on whether each point IS pipe surface. The
+/// absolute-value agreement gate cannot separate a pipe's underside from
+/// the floor strip it rests on — both face along the radial line with
+/// opposite signs — and the floor beside a pipe (radial horizontal,
+/// normal vertical) passes every annulus tolerance inside the shell.
+/// Measured on the accepted masks (frozen-radius fits, fb97a9d marking,
+/// channel normals): every accepted truth pipe point sits at signed dot
+/// ≥ 0.68 (two-pipes pipe10 p05 0.71, pipe11 0.68, deep-wide pipe10
+/// 0.72), every accepted floor/wall point at ≤ 0.07 (p95 0.05-0.07) —
+/// 1953 floor and 156 wall points of the two-pipes mask, 1259 floor and
+/// 55 wall points of the deep-wide mask, were strip points the annulus
+/// tolerance swept in. 0.35 halves the gap to each side. Points without
+/// a usable normal are never captured by this filter — a surface's own
+/// geometry must carry its verdict there. Unvalidated until
+/// device-tested.
+const double _pipeCaptureNormalDotMin = 0.35;
 
 /// Share of inliers whose normal agrees with the radial direction — the
 /// second cylinder gate (a bent sheet's normals stay parallel to each
@@ -1840,12 +1881,14 @@ Uint8List? _detectPipeMask({
               o,
               axis: fit.axis,
               // Anchor at the previous centre and radius: the shell was
-              // collected around them, and an unconstrained refit
-              // re-initialises at the member centroid — for a mixed
-              // component that centroid sits between pipe and floor and
-              // the fit drifts onto a larger annulus (measured on
-              // two-pipes), or the radius walks outward pass by pass
-              // (measured on deep-wide: 0.17 → 0.20 → 0.24 → 0.27).
+              // collected around them, and growth refines the CENTRE only
+              // (radius frozen at the hint — see the radius comment in
+              // [_fitCylinder]): a re-picked annulus walks the radius
+              // outward pass by pass into the floor rings of a mixed
+              // component (measured on two-pipes: 0.052 → 0.077 → 0.094,
+              // the pipe plus its floor seat; measured on deep-wide,
+              // pre-freeze c8: 0.17 → 0.20 → 0.24 → 0.27), while the
+              // frozen fit can only extend along the run.
               seedCentre: fit.centre,
               radiusHint: fit.radius,
             );
@@ -1867,6 +1910,22 @@ Uint8List? _detectPipeMask({
       }
       if (best == null) break;
       for (final u in best.inliers) {
+        // Outward-facing capture: the accepted fit's centre passed the
+        // agreement gates, so its radial directions are trustworthy; a
+        // point whose channel normal faces INTO the axis (the strip the
+        // pipe rests on) or ⊥ away from the radial line (the strip
+        // beside it) is not pipe surface, however well it sits inside
+        // the annulus tolerance (see [_pipeCaptureNormalDotMin]). The
+        // point simply stays unmasked: its own surface claims it.
+        final dot = _radialNormalDot(
+          positions,
+          normals,
+          normalLen,
+          u,
+          best.centre,
+          best.axis,
+        );
+        if (dot != null && dot < _pipeCaptureNormalDotMin) continue;
         mask[u] = 1;
       }
       accepted++;
@@ -1988,6 +2047,37 @@ double _radialDistance(
   final ry = dy - along * axis.y;
   final rz = dz - along * axis.z;
   return math.sqrt(rx * rx + ry * ry + rz * rz);
+}
+
+/// Signed dot of the point's channel normal with the radial direction
+/// (point − centre, ⊥ axis, outward = positive): +1 on a cylinder's
+/// outward surface, −1 on a flat strip INSIDE the radius, ~0 on a strip
+/// beside it. Null when the point carries no usable normal — the caller
+/// decides what an unjudged point does (see
+/// [_pipeCaptureNormalDotMin]).
+double? _radialNormalDot(
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  int m,
+  Vector3 centre,
+  Vector3 axis,
+) {
+  final len = normalLen[m];
+  if (!(len > _normalLengthEpsilon)) return null;
+  final dx = positions[m * 3] - centre.x;
+  final dy = positions[m * 3 + 1] - centre.y;
+  final dz = positions[m * 3 + 2] - centre.z;
+  final along = dx * axis.x + dy * axis.y + dz * axis.z;
+  final rx = dx - along * axis.x;
+  final ry = dy - along * axis.y;
+  final rz = dz - along * axis.z;
+  final rd = math.sqrt(rx * rx + ry * ry + rz * rz);
+  if (rd <= 0) return null;
+  return (normals[m * 3] * rx +
+          normals[m * 3 + 1] * ry +
+          normals[m * 3 + 2] * rz) /
+      (len * rd);
 }
 
 /// The fraction of [_pipeAngularCoverageBins] equal angular bins the
@@ -2252,62 +2342,68 @@ _CylinderFit _fitCylinder(
         if (dot.abs() >= _pipeNormalDotMin) agreeIdx.add(i);
       }
     }
-    // Mode over the RADIALLY-AGREEING subset when it is substantial: the
-    // floor strip under a pipe agrees radially (its normal is vertical,
-    // the radial direction straight down) and is radially denser than the
-    // pipe annulus, hijacking an unconstrained mode to the floor (it
-    // refits to R ≥ 0.10 and dies on the radius window, so the pipe is
-    // never accepted). The agreeing subset concentrates on the annuli —
-    // the pipe's arc out-densifies the floor band.
-    List<double> modeBase;
-    final agreeShareOfMembers = agreeIdx.length / members.length;
-    if (agreeIdx.length >= _pipeMinInliers && agreeShareOfMembers >= 0.25) {
-      modeBase = [for (final i in agreeIdx) rds[i]];
-    } else {
-      modeBase = rds;
-    }
-    modeBase.sort();
-    final sorted = Float64List.fromList(modeBase);
-    // Densest annulus, not the median: the sliding window of width
-    // 2·[_pipeModeWindowMeters] holding the most members sets the radius.
-    // On a mixture (two parallel pipes of different radii + the floor
-    // strip under them — measured on two-pipes) the median lands BETWEEN
-    // the annuli (R 0.10-0.13, refused by the radius window) while the
-    // mode snaps to the denser pipe's annulus. [radiusHint] (growth
-    // passes) restricts the search to ± one window of the previous
-    // radius: an unconstrained growth refit walks the radius outward
-    // pass by pass (measured deep-wide c8: 0.17 → 0.20 → 0.24 → 0.27 —
-    // the 0.12-wide shell always contains a denser outer sliver), while
-    // the hinted search can only refine the previous annulus.
-    var lo = 0;
-    var modeCount = 0;
-    var modeRadius = sorted[sorted.length ~/ 2];
-    var start = 0;
+    // Radius: on the SEED pass (no [radiusHint]) the densest annulus of
+    // the radially-agreeing subset, not the median. The floor strip under
+    // a pipe agrees radially where it touches (its normal is vertical, the
+    // radial direction straight down) and floor rings are radially denser
+    // than a thin pipe annulus — on a mixture (two parallel pipes of
+    // different radii + the floor strip under them — measured on
+    // two-pipes) the median lands BETWEEN the annuli (R 0.10-0.13, refused
+    // by the radius window) while the mode can snap to a floor ring
+    // (measured: a thin pipe's seed blocks read R 0.054 against a true
+    // R 0.040 — the floor ring out-densifies it when the whole block
+    // votes). The agreeing subset concentrates on the annuli — the pipe's
+    // arc out-densifies the floor band there.
+    //
+    // On the GROWTH passes ([radiusHint] given) the radius is FROZEN at
+    // the hint: growth must extend the fit ALONG the run, not re-pick an
+    // annulus. A hinted search that re-picks walks the radius outward one
+    // mode window per pass — measured on two-pipes, nrm, at the stride
+    // marking (fb97a9d): a valid pure-pipe seed fit (R 0.052) grew
+    // 0.052 → 0.077 → 0.094, each step wrapping the denser floor ring of
+    // the merged component into a fit that still passed every gate, and
+    // ended masking 488 floor/wall points while the second pipe's
+    // candidates walked past the radius cap (R 0.110/0.139, refused) and
+    // the pipe was lost entirely. A frozen radius cannot walk: the shell
+    // grows along the annulus, the centre keeps refining under the
+    // [_pipeCentreClampMeters] clamp, and the grown fit's inliers are the
+    // seed's annulus plus its axial extension.
+    double med;
     if (radiusHint != null) {
-      final minR = radiusHint - _pipeModeWindowMeters;
-      while (start < sorted.length && sorted[start] < minR) {
-        start++;
+      med = radiusHint;
+    } else {
+      List<double> modeBase;
+      final agreeShareOfMembers = agreeIdx.length / members.length;
+      if (agreeIdx.length >= _pipeAgreeCoreMinPoints &&
+          agreeShareOfMembers >= 0.25) {
+        modeBase = [for (final i in agreeIdx) rds[i]];
+      } else {
+        modeBase = rds;
       }
+      modeBase.sort();
+      final sorted = Float64List.fromList(modeBase);
+      // Densest annulus window of width 2·[_pipeModeWindowMeters] around
+      // each candidate (the window mid lands mid-annulus).
+      var lo = 0;
+      var modeCount = 0;
+      var modeRadius = sorted[sorted.length ~/ 2];
+      for (var i = 0; i < sorted.length; i++) {
+        if (i > 0 && sorted[i] == sorted[i - 1]) continue;
+        final hi = sorted[i] + 2 * _pipeModeWindowMeters;
+        var j = lo;
+        if (j < i) j = i;
+        while (j < sorted.length && sorted[j] <= hi) {
+          j++;
+        }
+        lo = j;
+        final cnt = j - i;
+        if (cnt > modeCount) {
+          modeCount = cnt;
+          modeRadius = sorted[i] + _pipeModeWindowMeters;
+        }
+      }
+      med = modeRadius;
     }
-    for (var i = start; i < sorted.length; i++) {
-      if (radiusHint != null && sorted[i] - radiusHint > _pipeModeWindowMeters) {
-        break;
-      }
-      if (i > 0 && sorted[i] == sorted[i - 1]) continue;
-      final hi = sorted[i] + 2 * _pipeModeWindowMeters;
-      var j = lo;
-      if (j < i) j = i;
-      while (j < sorted.length && sorted[j] <= hi) {
-        j++;
-      }
-      lo = j;
-      final cnt = j - i;
-      if (cnt > modeCount) {
-        modeCount = cnt;
-        modeRadius = sorted[i] + _pipeModeWindowMeters;
-      }
-    }
-    final med = modeRadius;
     var sx = 0.0, sy = 0.0, sz = 0.0;
     var nIn = 0;
     for (var i = 0; i < members.length; i++) {
