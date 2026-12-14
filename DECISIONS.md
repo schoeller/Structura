@@ -814,14 +814,21 @@ Coverage colour stays an explicit alternative (R19 unchanged).
    0.04–0.13, a true half-pipe 0.50) → accept ≥ `_pipeMinInliers` 150,
    mask OR-ed into `exclude`, `PlaneFitResult.pipePointCount` reported.
    Deep-wide pipe 2765/3732 truth points; two-pipes both pipes found
-   (5282); pipe-free 0. Radius mode-window hijack fixed by seeking the
+   (5282); pipe-free 0. (Round-1 figures — the fix round below
+   re-measures: deep-wide 4772, two-pipes 3272 with an acceptance
+   regression it records as an open item.) Radius mode-window hijack
+   fixed by seeking the
    densest window over the RADIALLY-AGREEING subset only (the floor band
    under a pipe agrees radially and out-densifies the annulus).
-2. **Normals on every path.** No code change needed on the live path — it
-   already recomputes normals (scan_processor.dart:111–116) and
-   `fitPlanes` estimates them when the mesh carries none (live_fit.dart:174
-   builds positions-only). Delivered as a committed regression test
-   (positions-only fits the same planes as channel normals).
+2. **Normals on every path.** No code change needed on the live path —
+   `fitPlanes` estimates normals whenever the mesh carries none, and the
+   live fitter builds positions-only meshes (`live_fit.dart:174`,
+   `indices: Uint32List(0)`). An earlier draft of this entry cited
+   `scan_processor.dart:111–116` for the live path; that range is the
+   processed-mesh constructor, not the live path (review M5). Delivered as
+   a committed regression test (positions-only fits the same planes as
+   channel normals; the fix round below rebuilds it triangle-free so it
+   runs the exact live path).
 3. **Wide floors fully claimed.** `_seedsFromSamples` seeds each offset
    cluster with the CLUSTER's own mean normal (was: the histogram-bin
    mean poisoned the flat floor's offsets). Deep-wide trench floor
@@ -861,8 +868,141 @@ on HEAD by stash before the fix):**
 
 **New constants (all "unvalidated until device-tested"):**
 `_outlierFenceMedianFloorFraction` 1.0, `_assignTieBandFraction` 0.01,
-`_assignTieAxisMargin` 0.002. Existing pipe/SOR constants unchanged from
-their tuning iterations.
+`_assignTieAxisMargin` 0.002, `_outlierIsolatedMaskMaxFraction` 0.2 (fix
+round). The fix round re-scoped `_pipeMarkBudget` from 40000 points to
+60000 OCCUPIED CELLS and relocated `_pipeCentrePasses` 4 /
+`_pipeCentreShiftEpsilon` 1e-4 into the constants block (values
+unchanged); every other pipe/SOR constant keeps its tuning-iteration
+value.
+
+**Fix round (review 2026-12-14, branch `fix/trenchtwin-plane-fit`,
+commits 8158eef…e69911f).** Review items S1–S4 and M1/M4/M5/M6 applied;
+S5 and M7 recorded as open items below. Every behaviour change measured
+before → after on the same ten scenes in both input modes.
+
+- **S1 fence from real distances.** Mean/σ/median over distances below
+  the sentinel only; sentinels never enter the population. Isolation is
+  grid-relative (the 27-cell block reaches 2 cells), so a surface spaced
+  just past the reach reads isolated wholesale — sentinels are masked
+  only while isolation stays ≤ `_outlierIsolatedMaskMaxFraction` 0.2 of
+  the cloud (the synthetic scenes' scatter sits near 0.2%; the live
+  fitter's sparse snapshot floors sit near 77% and must survive), a
+  cloud with no measurable distance at all makes the fence abstain, and
+  the mesh-connected exemption stands. New capability: tight noise
+  clusters (points with neighbours, unreachable by any isolation
+  verdict) — pinned by a test that fails on the pre-fix fence and by the
+  suite's live sparse-room test, which the first cut of this fix broke
+  (it masked the 0.18 m-spaced snapshot floors wholesale) and the
+  isolation-share gate restores.
+- **S2 regression test triangle-free.** The positions-only normals test
+  now fits a mesh with `indices: Uint32List(0)` — the live fitter's
+  actual input — instead of an indexed mesh without channel normals,
+  which never ran the estimator the live path takes.
+- **S3 exclusion before histogram seeding.** `_seedsFromHistogram` takes
+  the exclusion mask and `_triangleNormalSamples` skips triangles that
+  touch an excluded vertex (removed outliers, detected pipes); a mesh
+  without exclusions behaves bit-for-bit as before. Measured: deep-wide's
+  two long walls' normals 0.020/0.005 → 0.000/0.000 off vertical.
+- **S4 marking budget in occupied cells.** Marks are per cell, so the
+  budget strides occupied cells (60000), evaluating each selected cell
+  once with its full 27-cell block — the per-point stride skipped a cell
+  once its population fell under the stride, silently starving above
+  80000 usable points (stride 2) and re-reading dense cells' blocks many
+  times over. A 165000-point pipe scene is pinned by test (fails under
+  the old budget semantics by construction).
+- **M1** `_polishTieBoundary` candidates now also respect the band, not
+  only nearest + tie; **M4** centre-refinement constants relocated,
+  stale "λ2 ≥ 10·λ3" comments restated to the `_pipeCurvedRatio` 6.0
+  gate; **M5** live-path citation fixed (see item 2 above).
+
+Ten-scene before → after at `voxelSizeMeters = 0.03` (harness
+`zz_synth_test.dart`; `outl` = removedOutlierCount, `pipe` =
+pipePointCount; ms = fit wall-clock, subject to machine load — counts
+reproduced identically across three after-runs):
+
+nrm input (per-vertex normals + indices):
+
+| scene | unclaimed | objects | inconsistent | ms | outl | pipe |
+| --- | --- | --- | --- | --- | --- | --- |
+| basic | 726 → 394 | 7 → 6 | 0 → 0 | 2517 → 2443 | 397 → 438 | 2107 → 2768 |
+| two-pipes | 992 → 1571 | 8 → 13 | 0 → 3 | 1758 → 1826 | 401 → 446 | 5282 → 3272 |
+| pipe-free | 40 → 0 | 6 → 6 | 0 → 0 | 1512 → 1489 | 391 → 435 | 0 → 0 |
+| tilted | 504 → 302 | 6 → 7 | 0 → 0 | 1173 → 1059 | 328 → 360 | 1988 → 2251 |
+| low-density | 92 → 85 | 6 → 6 | 0 → 0 | 367 → 284 | 113 → 131 | 816 → 818 |
+| noisy | 323 → 289 | 7 → 7 | 0 → 0 | 1529 → 1544 | 367 → 409 | 2851 → 2625 |
+| cluttered | 1322 → 438 | 6 → 6 | 0 → 0 | 1358 → 1271 | 2830 → 3682 | 2164 → 2366 |
+| rotated | 353 → 309 | 9 → 8 | 1 → 0 | 910 → 869 | 257 → 279 | 1383 → 1538 |
+| very-low-density | 85 → 82 | 6 → 6 | 0 → 0 | 310 → 254 | 92 → 100 | 705 → 705 |
+| deep-wide | 1282 → 138 | 8 → 9 | 0 → 0 | 4194 → 3623 | 608 → 671 | 2765 → 4772 |
+
+positions-only input (the live path's input shape; pipe detection is
+gated off by estimated-normal quality — pipe 0 expected and unchanged):
+
+| scene | unclaimed | objects | inconsistent | ms | outl | pipe |
+| --- | --- | --- | --- | --- | --- | --- |
+| basic | 2572 → 2538 | 6 → 6 | 0 → 0 | 2149 → 2068 | 397 → 438 | 0 → 0 |
+| two-pipes | 3829 → 3799 | 7 → 7 | 0 → 0 | 1709 → 1551 | 401 → 446 | 0 → 0 |
+| pipe-free | 182 → 144 | 6 → 6 | 0 → 0 | 1558 → 1384 | 391 → 435 | 0 → 0 |
+| tilted | 2121 → 2098 | 6 → 6 | 0 → 0 | 1005 → 972 | 328 → 360 | 0 → 0 |
+| low-density | 769 → 762 | 8 → 8 | 0 → 0 | 390 → 289 | 113 → 131 | 0 → 0 |
+| noisy | 24821 → 24793 | 8 → 8 | 1 → 1 | 1709 → 1400 | 367 → 409 | 0 → 0 |
+| cluttered | 2943 → 2168 | 6 → 6 | 0 → 0 | 1093 → 981 | 2830 → 3682 | 0 → 0 |
+| rotated | 1717 → 1700 | 6 → 6 | 0 → 0 | 860 → 652 | 257 → 279 | 0 → 0 |
+| very-low-density | 820 → 817 | 6 → 6 | 0 → 0 | 277 → 211 | 92 → 100 | 0 → 0 |
+| deep-wide | 3682 → 3631 | 6 → 6 | 0 → 0 | 3086 → 3077 | 608 → 671 | 0 → 0 |
+
+Deep-wide floor coverage against truth (nrm): trench floor 35809 → 35132
+of 36439 truth points (−1.9%; the pipe's exclusion band grew with the
+marking fix and shades the floor at the pipe seat), tilt error 2.000° and
+depth error 0.03 mm both sides; upper ground 185894 → 185886. The two
+round-1 phantom horizontals (206+188 pt) became two fragments of 90+50 pt.
+
+**Accepted with reason — two-pipes regressed** (unclaimed 992 → 1571,
+accepted pipe 5282 → 3272, `inconsistentSurfaces` 0 → 3): full-cell
+marking removed the accidental fragmentation the per-point stride
+produced (measured: 1487 marked cells in 15 fragments before, 1859 cells
+in ONE 1840-cell component after — the stride never evaluated exactly the
+bridge cells that merge both pipes with the floor-junction strip). The
+detector's acceptance gates then see mixed geometry across the merge and
+reject candidates that fragmented marking used to fit separately; the
+~2000 un-excluded pipe-surface points (mostly the locally-horizontal pipe
+crests) seed three near-horizontal phantom-floor fragments that the
+demotion pass counts. Marking itself grew (16584 → 18443 marked points);
+the loss is in the acceptance stage. Every other scene improved or held —
+deep-wide unclaimed −89% with pipe +73% — so the round ships and records
+the component-merge behaviour as the open item below.
+
+**Orchestrator fit-time facts (all input modes, nothing tuned for
+speed):** real scan Corridor_2C (76827 points): final fit 89–99 ms before
+→ 352–368 ms after the batch, live-style fit 21–25 ms → 276–280 ms;
+synthetic positions-only scenes 0.09–0.64 s → 0.4–4.5 s. Roughly 8–10 µs
+more per point.
+
+**Verification figures:** committed suite 1007 tests green (4 added by
+the fix round); `flutter analyze` 0 errors, 58 issues on the committed
+tree (2 more from the untracked harness); stash-proof: the noise-cluster
+test fails on the pre-fix fence, all pass fixed; the live sparse-room
+regression was caught BY the suite against the first cut of S1.
+
+**Open items (review S5/M7 + fix-round leftover):**
+- **S5 sidecar seam.** `unclaimedPointCountFor`
+  (`lib/vectorize/persistence.dart:181`; callers
+  `lib/review/review_bundle.dart:147`, `lib/storage/scan_store.dart:220`)
+  still returns `pointCount − Σinliers`, so the sidecar's unclaimed
+  includes outlier and pipe points while `PlaneFitResult` excludes them.
+  Resolve before a UI reads either number: persist and subtract, or
+  rename.
+- **M7 thin cylindrical furniture.** Legs, rails, cables in 0.02–0.10 m
+  are excluded like pipes and produce no object — by design and on by
+  default. Confirm wanted on the final pass on device.
+- **S4 leftover — merged-component acceptance.** The detector's
+  acceptance gates reject candidates spanning a merged multi-pipe
+  component (two-pipes: 18443 marked → 3272 accepted). A curvature- or
+  radius-continuity split of merged components (or per-seed candidate
+  arbitration inside one component) would recover the fragmented-marking
+  acceptance without re-introducing the starvation.
+- Device validation of the isolation-share gate (0.2) and the cell
+  budget (60000 cells) on real scans.
 
 **Known seams (documented, not hidden):** the synthetic-scene fence is
 mesh-blind (positions-only harness input), so its numbers include fence
