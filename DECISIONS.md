@@ -653,6 +653,18 @@ private iPhone scans; see the eval tables in the session record):
   into the floor. Condition (4) on the phone's patch is an estimate (94% of
   the points in its band inside the floor's rectangle): the saved file does
   not list which points are its inliers. Not yet seen working on a phone.
+- **The room's mid-height is read from the trimmed bounds** (added 2026-12-14).
+  Exactly horizontal surfaces are split into ground and ceiling by the
+  midpoint of the mesh's vertical bounds; that midpoint now comes from the
+  bounds with 1% of the points trimmed at each end (`midHeightTrimFraction`).
+  Reason: the Corridor_2C scan (v0.15.11) holds a stair volume reaching 4.34 m,
+  which moved the raw midpoint to 1.47 m, above the real ceiling at 1.14-1.25
+  m. Both ceiling surfaces (5,827 and 4,962 points) were taken for floors and
+  demoted, and a 523-point patch above them was the only ceiling. With the
+  trimmed midpoint (0.97 m) both are ceilings; every other object keeps its
+  class and point count. The 1% share is a choice, checked on this scan and on
+  one other recorded scan; a tall structure holding more of the points can
+  still defeat it. Not run on a phone.
 - **Bent ceilings merge through a second tier.** The strict tier (both
   pieces within the 25° ceiling tolerance of each other, upper half)
   is now qualified by the PAIR's relative angle; pieces beyond it but
