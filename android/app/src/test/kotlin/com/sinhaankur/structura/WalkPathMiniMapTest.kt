@@ -32,11 +32,13 @@ class WalkPathMiniMapTest {
         p.note(0.16f, 0.06f)
         val path = p.snapshot()
         assertEquals(3, p.pointCount)
+        // The positions arrive as Float (the pose's translation): 0.08f is
+        // 0.0799999982… as a double, so these allow Float rounding.
         assertEquals(0.0, path[0], 1e-9)
         assertEquals(0.0, path[1], 1e-9)
-        assertEquals(0.08, path[2], 1e-9)
-        assertEquals(0.16, path[4], 1e-9)
-        assertEquals(0.06, path[5], 1e-9)
+        assertEquals(0.08, path[2], 1e-6)
+        assertEquals(0.16, path[4], 1e-6)
+        assertEquals(0.06, path[5], 1e-6)
     }
 
     @Test
@@ -65,7 +67,10 @@ class WalkPathMiniMapTest {
         // The newest point always survives decimation: the path still ends
         // where the walk ended.
         val snap = p.snapshot()
-        assertEquals(150.0, snap[snap.size - 2], 1e-6)
+        // The walk itself was accumulated in Float (2500 × 0.06f ends at
+        // 149.99715, not 150.0): the path ends at EXACTLY the last position
+        // noted.
+        assertEquals(x.toDouble(), snap[snap.size - 2], 0.0)
         // The oldest point survives too: the walk's start is still drawn.
         assertEquals(0.06, snap[0], 1e-6)
     }
