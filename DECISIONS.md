@@ -876,7 +876,7 @@ unchanged); every other pipe/SOR constant keeps its tuning-iteration
 value.
 
 **Fix round (review 2026-12-14, branch `fix/trenchtwin-plane-fit`,
-commits 8158eef…e69911f).** Review items S1–S4 and M1/M4/M5/M6 applied;
+commits 16a6cb4…abc59eb).** Review items S1–S4 and M1/M4/M5/M6 applied;
 S5 and M7 recorded as open items below. Every behaviour change measured
 before → after on the same ten scenes in both input modes.
 
@@ -978,8 +978,8 @@ measured in one sitting with one harness (never committed; voxel 0.03 m;
 the corridor scan's two fits are the same calls as in the earlier timing
 runs), interleaved over five rounds so that the machine's load falls on
 all three heads alike: `main` ad24d95 (the same `plane_fit.dart` as
-b610643), the head before the speed pass 7305f9d, and the head after it
-ccd05f3. Medians of five runs in ms; the five runs of a case spread by
+b610643), the head before the speed pass bf942e9, and the head after it
+61a0173. Medians of five runs in ms; the five runs of a case spread by
 8% at the median, a quarter of them by more than 12%. Min..max and the
 raw rounds:
 `/tmp/opencode/structura-checks/speed-verify-orch/timing-table.txt`.
@@ -1023,7 +1023,7 @@ medians of five in ms:
 | two-pipes (225974) | 490 | 1455 | 850 | 1.7× | 320 | 1390 | 751 | 2.3× |
 | very-low-density (51624) | 120 | 239 | 230 | 1.9× | 78 | 219 | 226 | 2.9× |
 
-The speed pass (a12e6db, 455fc38, 2437d85, ccd05f3: 23 code hunks in
+The speed pass (70c1af2, 1fabae1, e9dbc08, 61a0173: 23 code hunks in
 `plane_fit.dart`; 30 more hunks are `dart format` only) replaces the map
 of cell lists in `_PointGrid` with flat typed arrays and a dense slot
 table, lets the statistical fence's neighbour walk visit the own cell
@@ -1031,7 +1031,7 @@ first and skip cells that cannot hold a k-th nearest neighbour, shares
 one grid between the fence and the pipe stage, and backs
 `_NormalSamples` with `Float64List`s.
 
-Against 7305f9d it takes 12% off the corridor scan (both fits), 20–30%
+Against bf942e9 it takes 12% off the corridor scan (both fits), 20–30%
 off the three other real scans and 29–49% off eight synthetic scenes in
 both input modes, and leaves low-density and very-low-density within the
 noise (0.96–1.03×). On the phone's path (the second table) it takes
@@ -1041,9 +1041,9 @@ Not one fitted result changed. 29 cases — the ten synthetic scenes in
 both input modes, the corridor scan's final fit with saved seeds and its
 live-style fit, three more real scans live-style, and the four real
 scans once more as meshes without triangles (the live fitter's input;
-compared at a92767a on 2026-12-15, while the pull request was drafted)
-— give a bit-identical `PlaneFitResult.toJson()` at 7305f9d and at the
-head after the pass (ccd05f3 for the first 25, a92767a for the four);
+compared at 41d8916 on 2026-12-15, while the pull request was drafted)
+— give a bit-identical `PlaneFitResult.toJson()` at bf942e9 and at the
+head after the pass (61a0173 for the first 25, 41d8916 for the four);
 the twenty
 synthetic inventories and the corridor scan's final inventory also equal
 the stored reference inventories of the pipe-fix round
@@ -1067,12 +1067,22 @@ worker's report (`SPEED-REPORT.md` §5 and §9): the pipe stage's own
 arithmetic (cell marking, corner filter and cylinder fits — named there
 as the next candidate), a different neighbour structure for the fence or
 sampling ahead of it (both out of scope for a pass that must not change
-a result), and product gates on the live path (a product decision).
+a result), and product gates on the live path (a product decision). Two
+further §9 decisions, carried after review round 3 named them: commit E,
+typed seed arrays for `05.assign` and `07.polish` — 63 ms and 15 ms by
+the report's profile, so tens of milliseconds against a real identity
+risk around the region member lists — skipped on risk/benefit; and the
+pre-existing 1-ulp binning inconsistency, the query walks binning by
+`(px / cell).floor()` and the build by `(x * (1 / cell)).floor()`, left
+exactly as it was because "fixing" it would change neighbour sets, and
+so results.
 
-**Verification figures:** committed suite 1008 tests green (4 added by
-the fix round, 1 by the merged-component round); `flutter analyze` 0
-errors, 58 issues on the committed tree (2 more from the untracked
-harness); stash-proof: the noise-cluster test fails on the pre-fix
+**Verification figures:** committed suite 1008 tests green on the
+branch's first base (4 added by the fix round, 1 by the
+merged-component round); after the rebase onto `main` ad24d95, 1024 at
+a16a6f5 — `main`'s 15 capture tests and one by review round 3 added;
+`flutter analyze` 0 errors, 58 issues on the committed tree;
+stash-proof: the noise-cluster test fails on the pre-fix
 fence, all pass fixed; the live sparse-room regression was caught BY
 the suite against the first cut of S1; the merged-component test fails
 on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
@@ -1089,7 +1099,7 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   are excluded like pipes and produce no object — by design and on by
   default. Confirm wanted on the final pass on device.
 - **S4 leftover — merged-component acceptance, RESOLVED (round
-  2026-12-14, commits 5544fc1…b6e6455).** The loss was in the
+  2026-12-14, commits 433062a…89bdcd5).** The loss was in the
   acceptance stage, not marking: round-1 seed fits walked their radius
   outward pass by pass (0.052 → 0.077 → 0.094 measured on two-pipes),
   each pass re-reading a floor band that out-densifies the pipe arc,
@@ -1147,8 +1157,8 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   probed yet: why the accepted fits skip those flanks — unmarked,
   non-members, rejected candidates or outside the shell tolerance.
 - Trench wall holding pipe points (two-pipes: 327 pipe11 points inside
-  the wall object; its rms is 41.78 mm here, 44.93 mm at d679951, and
-  was 3.01 mm at fb97a9d only because those points then sat in junk
+  the wall object; its rms is 41.78 mm here, 44.93 mm at c3bd02f, and
+  was 3.01 mm at 1de6106 only because those points then sat in junk
   fragments; the plane stays within 4.6 mm of truth).
   `_mergeDuplicateWalls` measures its gap, `duplicateMaxGapMeters` 0.30,
   at the midpoint of the centroids, so a wall-class region fitted to a
@@ -1164,7 +1174,7 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   sits just above a half-pipe's nominal 0.50, and the committed
   half-pipe test passes on centre offset or bin rounding — the margin is
   unquantified; a ~140°-arc test would pin it.
-- Objects that match nothing in the truth, channel normals, at 7305f9d
+- Objects that match nothing in the truth, channel normals, at bf942e9
   (each scene's fit compared with its truth, one rule for both heads):
   ten on four scenes — deep-wide 90, 50 and 53 points, rotated 90 and
   83, tilted 61, two-pipes 167, 161, 79 and 100 — against 40 on nine
@@ -1182,14 +1192,14 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   of this entry compares live objects on real scans with `main`). On
   the phone's path — the live fitter's meshes carry no triangles, so
   the normals are estimated (`live_fit.dart:177`); no seeds,
-  provisional, live pass — `main` ad24d95 against a92767a gives:
+  provisional, live pass — `main` ad24d95 against 41d8916 gives:
   Corridor_2C 12 → 14 objects, unclaimed 12676 → 22714, wall inliers
   43571 → 33299; 7_Corridor_v01510 18 → 16, unclaimed 19054 → 14663,
   wall inliers 46932 → 56921, its sheet-pile object (2976 points)
   gone; 2_Base 7 → 7, unclaimed 21707 → 22484; 3_Ceiling 8 → 9,
   unclaimed 5766 → 5903. The fence removes 6, 15, 26 and 7 points; no
   pipe is set aside. The speed pass leaves this path bit-identical
-  (7305f9d against a92767a, all four scans), so the change is the
+  (bf942e9 against 41d8916, all four scans), so the change is the
   pipe-fix and review-fix rounds'. The planes of the largest live
   objects move between the heads: `main`'s corridor ceiling (9724
   inliers, 94 mm rms) has no counterpart within 5° and 50 mm of the
@@ -1206,7 +1216,7 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   preview against v0.15.11. (`compare-real.txt`, `compare-notri.txt`.)
 - **F2 two diagonal objects on the positions-only synthetic scenes**
   (found on 2026-12-15 while the pull request was drafted; present at
-  7305f9d and at a92767a, not on `main`, in no report or review).
+  bf942e9 and at 41d8916, not on `main`, in no report or review).
   `noisy` gains a `wall` object of 3119 inliers — confidence 0.368,
   rms 34.8 mm, 11° off the long wall, a fifth of its outline covered —
   and `two-pipes` an unclassified plane of 2216 inliers — confidence
@@ -1223,6 +1233,47 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   floor 1609 mm → 2.3 mm and its ground tilt error 0.59° → 0.03°;
   unclaimed 140951 → 42450. Mechanism not probed. (`unmatched-pos.txt`,
   `cmp-pos-head.summary.txt`.)
+- **Review round 3 (2026-12-15; `trench-review-3.md`, on the speed pass
+  and the review-2 commit): no blocking defect, merge after its items.**
+  Dispositions, as applied:
+  - *Should-fix, "18 of them also phantom horizontals" → 17: declined.*
+    The review's own source, `unmatched.txt` lines 14–23, tags 18
+    unclassified planes `phantom-horizontal` — basic 373, 327; deep-wide
+    4144, 520, 501; noisy 323, 303, 279, 253; rotated 215, 191, 181,
+    163; tilted 265; two-pipes 502, 484, 334, 309 — and its list leaves
+    out two-pipes 484; 18 and 16 plain make the 34. Recounted by
+    script on 2026-12-15; the figure above stands.
+  - *Minor 1, the dense slot-table guard multiplied before it compared:*
+    fixed in a16a6f5 with the review's expression,
+    `dimX <= cap ~/ dimY ~/ dimZ`, and a test that clamps the occupied
+    box to the full packed-key range — `RangeError (length) …
+    -9223372036854775808` at the allocation on the old code, passes
+    now. No fitted result can change: the two guards differ only where
+    the old one threw.
+  - *Minor 2, two profiler-share comments wider than the profiles:*
+    scoped in the same commit, comment-only.
+  - *Minor 3, two §9 decisions missing from "Not attempted":* carried
+    above.
+  - *A6, the commit messages:* the review called them history, nothing
+    to change. They were still unpushed, so the two overclaims were
+    corrected in the messages before the push of the rebased branch
+    (the typed-array commit no longer names "assignments"; the kNN
+    commit's message names the coordinate range its nudge argument
+    holds for). Trees and author dates unchanged.
+  - *What the review could not judge* — the int64 wrap and the profile
+    shares, both argued from semantics — the wrap is now executed
+    (minor 1) and the shares re-read from the stored logs (minor 2);
+    the device items are the limits in this entry and in the release
+    notes.
+  Identity after these changes: 29 of 29 cases bit-identical to the
+  stored dumps of the reviewed head, 41d8916, taken before the rebase
+  (25 final-fit cases in both input modes and on the real scan, 4
+  live-path). Hashes in this entry name the rebased
+  commits: the branch was rebased onto `main` ad24d95 on 2026-12-15,
+  every rebased commit's tree being the old tree plus `main`'s 21
+  changed files (none under `lib/vectorize/` or `lib/model/`; checked
+  commit by commit), so the evidence taken at the old hashes holds for
+  these.
 
 **Known seams (documented, not hidden):** the synthetic-scene fence is
 mesh-blind (positions-only harness input), so its numbers include fence
