@@ -1395,7 +1395,9 @@ PlaneFitResult fitPlanes(
 /// box (a grid whose box cannot fit the cap stays on the key map). The
 /// previous per-lookup `Map<int, List<int>>` boxed a fresh heap key for
 /// every one of the 27 neighbour probes per point — profiled at 45–70%
-/// of the whole fit. Enumerations are unchanged: slots iterate in the
+/// of the whole fit on the three larger synthetic scenes, in both input
+/// modes; 36–37% on very-low-density, 21–39% on the real corridor
+/// scan's final fit. Enumerations are unchanged: slots iterate in the
 /// map's old insertion order and points in the old append order.
 class _PointGrid {
   _PointGrid(this.positions, int count, double cellSize)
@@ -1477,9 +1479,14 @@ class _PointGrid {
       final dimX = maxX - minX + 1;
       final dimY = maxY - minY + 1;
       final dimZ = maxZ - minZ + 1;
-      final product = dimX * dimY * dimZ;
       final cap = math.max(count * 8, 1 << 16);
-      if (product <= cap) {
+      // Compared without the product: a box at the packed-key cap on all
+      // three axes (2^21 cells each) wraps the int64 product to a negative
+      // value that would pass `product <= cap`, and the allocation below
+      // would throw instead of the grid staying on the key map. Every
+      // dimension is at least 1.
+      if (dimX <= cap ~/ dimY ~/ dimZ) {
+        final product = dimX * dimY * dimZ;
         final dense = Int32List(product);
         dense.fillRange(0, product, -1);
         for (var s = 0; s < occupied; s++) {
@@ -2986,13 +2993,15 @@ _NormalSamples _unclaimedNormalSamples(
 /// Flat, growable (position, unit normal) sample list.
 class _NormalSamples {
   /// Flat unboxed backing instead of growable [List<double]: each [add]
-  /// boxed six doubles into heap boxes — profiled at 10–24% of the whole
-  /// fit across the seeding stages. A Float64List holds the identical
-  /// 64-bit values unboxed, and capacity doubling preserves the append
-  /// order, so every indexed read sees the same sequence of the same
-  /// values. [positions] and [normals] expose the live backing for the
-  /// consumers' indexed walks; no consumer holds a reference across an
-  /// [add] (both arrays are only read once building is done).
+  /// boxed six doubles into heap boxes — profiled at 12–22% of the whole
+  /// fit across the sample-based seeding stages on four synthetic scenes
+  /// with channel normals, and under 2% on the same scenes positions-only.
+  /// A Float64List holds the identical 64-bit values unboxed, and
+  /// capacity doubling preserves the append order, so every indexed read
+  /// sees the same sequence of the same values. [positions] and [normals]
+  /// expose the live backing for the consumers' indexed walks; no consumer
+  /// holds a reference across an [add] (both arrays are only read once
+  /// building is done).
   Float64List _positions = Float64List(_normalSamplesInitialCapacity);
   Float64List _normals = Float64List(_normalSamplesInitialCapacity);
   int _n = 0;
