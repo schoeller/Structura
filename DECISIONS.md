@@ -984,7 +984,9 @@ ccd05f3. Medians of five runs in ms; the five runs of a case spread by
 raw rounds:
 `/tmp/opencode/structura-checks/speed-verify-orch/timing-table.txt`.
 "Live-style" is the fit without seeds, provisional, live pass — the
-shape of a live fit before any plane is known.
+shape of a live fit before any plane is known — run on the saved
+triangulated meshes, whose normals come from the winding. The phone's
+live fit takes another path for its normals: second table.
 
 | real scan | fit | main | before pass | after pass | after / main |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -993,6 +995,20 @@ shape of a live fit before any plane is known.
 | 7_Corridor_v01510, 103016 points | live-style | 298 | 654 | 459 | 1.5× |
 | 2_Base, 38711 points | live-style | 134 | 265 | 207 | 1.5× |
 | 3_Ceiling, 16768 points | live-style | 55 | 127 | 101 | 1.8× |
+
+The phone's live fit does not take the path of the "live-style" rows:
+its meshes carry no triangles (`live_fit.dart:177`), so the fit
+estimates normals instead of reading the winding. The four scans were
+timed once more that way on 2026-12-15 (the same harness with an empty
+index buffer, five rounds interleaved, load 5–8; `timing-notri-*.txt`),
+medians of five in ms:
+
+| real scan | fit | main | before pass | after pass | after / main |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Corridor_2C, 76827 points | live, no triangles | 174 | 432 | 411 | 2.4× |
+| 7_Corridor_v01510, 103016 points | live, no triangles | 214 | 486 | 447 | 2.1× |
+| 2_Base, 38711 points | live, no triangles | 89 | 185 | 160 | 1.8× |
+| 3_Ceiling, 16768 points | live, no triangles | 105 | 154 | 139 | 1.3× |
 
 | synthetic scene (points) | normals: main | before | after | after / main | positions only: main | before | after | after / main |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1018,12 +1034,17 @@ one grid between the fence and the pipe stage, and backs
 Against 7305f9d it takes 12% off the corridor scan (both fits), 20–30%
 off the three other real scans and 29–49% off eight synthetic scenes in
 both input modes, and leaves low-density and very-low-density within the
-noise (0.96–1.03×).
+noise (0.96–1.03×). On the phone's path (the second table) it takes
+5–14 % off all four scans.
 
-Not one fitted result changed. 25 cases — the ten synthetic scenes in
+Not one fitted result changed. 29 cases — the ten synthetic scenes in
 both input modes, the corridor scan's final fit with saved seeds and its
-live-style fit, three more real scans live-style — give a bit-identical
-`PlaneFitResult.toJson()` at 7305f9d and at ccd05f3; the twenty
+live-style fit, three more real scans live-style, and the four real
+scans once more as meshes without triangles (the live fitter's input;
+compared at a92767a on 2026-12-15, while the pull request was drafted)
+— give a bit-identical `PlaneFitResult.toJson()` at 7305f9d and at the
+head after the pass (ccd05f3 for the first 25, a92767a for the four);
+the twenty
 synthetic inventories and the corridor scan's final inventory also equal
 the stored reference inventories of the pipe-fix round
 (`pipefix-after-{nrm,pos}/run1`, times masked).
@@ -1040,7 +1061,8 @@ scan's live-style fit (3.6×), deep-wide (2.5× with normals, 3.3×
 positions-only), low-density (2.8×) and every positions-only scene
 (2.3–3.3×). The live fitter refits about once a second during a scan
 (Android only) and normally starts from the previous fit's planes, so a
-live-style row is the cost of its first fit. Not attempted, by the
+live-style row is the cost of its first fit; without triangles the
+corridor's live fit misses it at 2.4×. Not attempted, by the
 worker's report (`SPEED-REPORT.md` §5 and §9): the pipe stage's own
 arithmetic (cell marking, corner filter and cylinder fits — named there
 as the next candidate), a different neighbour structure for the fence or
@@ -1155,6 +1177,52 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   mm (two-pipes, the wall above) and the next largest 2.3 mm
   (low-density). Counted with `unmatched.py` on the comparison JSONs
   (`/tmp/opencode/structura-checks/speed-verify-orch/unmatched.txt`).
+- **F1 the live fit on real scans is not `main`'s** (found on 2026-12-15
+  while the pull request was drafted; no report, review or earlier part
+  of this entry compares live objects on real scans with `main`). On
+  the phone's path — the live fitter's meshes carry no triangles, so
+  the normals are estimated (`live_fit.dart:177`); no seeds,
+  provisional, live pass — `main` ad24d95 against a92767a gives:
+  Corridor_2C 12 → 14 objects, unclaimed 12676 → 22714, wall inliers
+  43571 → 33299; 7_Corridor_v01510 18 → 16, unclaimed 19054 → 14663,
+  wall inliers 46932 → 56921, its sheet-pile object (2976 points)
+  gone; 2_Base 7 → 7, unclaimed 21707 → 22484; 3_Ceiling 8 → 9,
+  unclaimed 5766 → 5903. The fence removes 6, 15, 26 and 7 points; no
+  pipe is set aside. The speed pass leaves this path bit-identical
+  (7305f9d against a92767a, all four scans), so the change is the
+  pipe-fix and review-fix rounds'. The planes of the largest live
+  objects move between the heads: `main`'s corridor ceiling (9724
+  inliers, 94 mm rms) has no counterpart within 5° and 50 mm of the
+  head's (8990, 37 mm). Against the same head's final fit of the
+  corridor (29 objects) only 2 of 12 (`main`) and 2 of 14 (head) live
+  objects match under that rule: the live fit is a rough preview on
+  both heads (rms 20–266 mm). The final fit with saved seeds on the
+  corridor keeps its 29 objects, same classes, same order — unclaimed
+  7341 → 7339, the fence removes four vertices no triangle connects,
+  two walls lose one point each, confidence and extent covered move
+  from the fifth decimal on. Mechanism not probed. The steady-state
+  live fit (live pass seeded from the previous fit's planes) is
+  measured on neither head. Open: device validation of the live
+  preview against v0.15.11. (`compare-real.txt`, `compare-notri.txt`.)
+- **F2 two diagonal objects on the positions-only synthetic scenes**
+  (found on 2026-12-15 while the pull request was drafted; present at
+  7305f9d and at a92767a, not on `main`, in no report or review).
+  `noisy` gains a `wall` object of 3119 inliers — confidence 0.368,
+  rms 34.8 mm, 11° off the long wall, a fifth of its outline covered —
+  and `two-pipes` an unclassified plane of 2216 inliers — confidence
+  0.121, 5.6 % of its outline covered. By the distance of the truth
+  points to each fitted plane (inferred, not a per-point match) the
+  first holds wall (1626), ground (684) and floor (642) points within
+  30 mm, the second pipe11 (1569), wall (1391), ground (1141) and
+  floor (657) points within 20 mm: planes that cut across the trench
+  corner. Under the one rule the positions-only count is 5 objects /
+  28990 points on three scenes on `main` → 2 / 5269 on two at the
+  final head (tilted 2 / 17241 and deep-wide 2 / 8222 gone; noisy
+  1 / 3527 → 1 / 3053); the rule does not list these two, since 3119
+  is 32 % of its role's largest fit. Against them: tilted's trench
+  floor 1609 mm → 2.3 mm and its ground tilt error 0.59° → 0.03°;
+  unclaimed 140951 → 42450. Mechanism not probed. (`unmatched-pos.txt`,
+  `cmp-pos-head.summary.txt`.)
 
 **Known seams (documented, not hidden):** the synthetic-scene fence is
 mesh-blind (positions-only harness input), so its numbers include fence
