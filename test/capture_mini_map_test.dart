@@ -192,6 +192,48 @@ void main() {
     expect(find.byTooltip('Hide map'), findsNothing);
   });
 
+  testWidgets('a five-value extent is dropped, the map still draws',
+      (tester) async {
+    final sink = await pumpCapture(tester);
+
+    // Five doubles is not a [minX,minY,minZ,maxX,maxY,maxZ] sextet: the
+    // payload must be dropped, never half-interpreted as a footprint.
+    await deliver(
+      tester,
+      sink,
+      progressEvent(
+        walkPathXZ: [0, 0, 1.5, 0],
+        gridExtentMeters: [-1, 0, -1, 2.5, 2],
+      ),
+    );
+
+    expect(find.byKey(const ValueKey('mini_map')), findsOneWidget);
+    final dropped = tester.widget<CustomPaint>(
+      find.descendant(
+        of: find.byKey(const ValueKey('mini_map')),
+        matching: find.byType(CustomPaint),
+      ),
+    );
+    expect((dropped.painter as dynamic).extentMeters, isNull);
+
+    // Control: the well-formed sextet DOES reach the painter.
+    await deliver(
+      tester,
+      sink,
+      progressEvent(
+        walkPathXZ: [0, 0, 1.5, 0],
+        gridExtentMeters: [-1, 0, -1, 2.5, 2, 3],
+      ),
+    );
+    final kept = tester.widget<CustomPaint>(
+      find.descendant(
+        of: find.byKey(const ValueKey('mini_map')),
+        matching: find.byType(CustomPaint),
+      ),
+    );
+    expect((kept.painter as dynamic).extentMeters, [-1, 0, -1, 2.5, 2, 3]);
+  });
+
   testWidgets('the map grows with the walk and survives keyless events',
       (tester) async {
     final sink = await pumpCapture(tester);

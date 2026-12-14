@@ -1551,6 +1551,121 @@ void main() {
     expect(calls['finish'], 1);
   });
 
+  testWidgets('a Retry resets the scan-area-full marker and the mini-map',
+      (tester) async {
+    CaptureChannel.instance.simulate = false;
+    final calls = <String, int>{
+      'start': 0,
+      'checkpoint': 0,
+      'resume': 0,
+      'finish': 0,
+      'cancel': 0,
+    };
+    const captureMethod = MethodChannel('structura/capture');
+    const eventsChannel = EventChannel('structura/capture/events');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(captureMethod, (call) async {
+      calls[call.method] = (calls[call.method] ?? 0) + 1;
+      if (call.method == 'checkpoint') {
+        // Every finish fails (the native session is gone): the error panel
+        // with Retry is the screen under test.
+        throw PlatformException(code: 'extract-failed', message: 'boom');
+      }
+      if (call.method == 'resume') return false;
+      return null; // start / cancel succeed
+    });
+    // Only the FIRST session delivers cap + map data; the fresh generation
+    // after the Retry deliberately gets a plain event — whatever the screen
+    // shows then is what the reset left, not a re-delivery.
+    var listens = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+      eventsChannel,
+      MockStreamHandler.inline(
+        onListen: (arguments, sink) {
+          listens++;
+          sink.success(listens == 1
+              ? <Object?, Object?>{
+                  'vertexCount': 900,
+                  'integrated': 12,
+                  'state': 'recording',
+                  'voxelFill': 1.0,
+                  'voxelCapReached': true,
+                  'walkPathXZ': <double>[0, 0, 1.5, 0],
+                  'gridExtentMeters': <double>[-1, 0, -1, 2.5, 2, 3],
+                }
+              : <Object?, Object?>{
+                  'vertexCount': 910,
+                  'integrated': 12,
+                  'state': 'recording',
+                },
+          );
+        },
+      ),
+    );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(captureMethod, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockStreamHandler(eventsChannel, null);
+    });
+
+    await pumpRecording(tester);
+    // The first session reached the cap and carries map data…
+    for (var i = 0;
+        i < 16 &&
+            find.byKey(const ValueKey('scan_area_full_marker'))
+                .evaluate()
+                .isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(
+      find.byKey(const ValueKey('scan_area_full_marker')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('mini_map')), findsOneWidget);
+
+    // …a failed finish (the native session is gone) puts up the error panel.
+    await tester.tap(find.text('Finish'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    for (var i = 0;
+        i < 40 && find.text('Capture failed').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Capture failed'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+
+    // Retry starts a FRESH generation: the dead session's cap state and
+    // walk/extent must never leak into it — the marker and the map stay
+    // gone even though the screen is live again.
+    await tester.tap(find.text('Retry'));
+    for (var i = 0;
+        i < 16 && find.text('Recording').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(find.text('910 pts'), findsOneWidget); // the fresh event arrived
+    expect(calls['start'], 2); // the fresh generation really restarted
+    expect(
+      find.byKey(const ValueKey('scan_area_full_marker')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('mini_map')), findsNothing);
+  });
+
   testWidgets(
       'a failed finalizing finish (Done) still pops, and the possibly-open '
       'session is cancelled by the dispose guard', (tester) async {
