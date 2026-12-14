@@ -157,6 +157,25 @@ void main() {
     expect(find.textContaining('Scan is full'), findsOneWidget);
   });
 
+  testWidgets('the marker is a left-aligned pill, not a full-width bar',
+      (tester) async {
+    final sink = await pumpCapture(tester);
+
+    await deliver(tester, sink, progressEvent(voxelFill: 1.0, voxelCapReached: true));
+
+    final markerRect = tester.getRect(
+      find.byKey(const ValueKey('scan_area_full_marker')),
+    );
+    final width = tester.view.physicalSize.width / tester.view.devicePixelRatio;
+    // The HUD column stretches its children; without the Align the pill's
+    // Row would take the whole row width.
+    expect(markerRect.width, lessThan(width));
+    // Left-aligned: hugging the HUD's left edge, with free width to the
+    // right (the same Align pattern as the details panel and mini-map).
+    expect(markerRect.left, lessThan(width / 2));
+    expect(width - markerRect.right, greaterThan(8.0));
+  });
+
   testWidgets('below the cap neither the marker nor a warning shows',
       (tester) async {
     final sink = await pumpCapture(tester);

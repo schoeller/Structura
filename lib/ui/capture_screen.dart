@@ -2930,11 +2930,18 @@ class _CaptureScreenState extends State<CaptureScreen>
                   // `voxelCapReached`). A visible flag over the camera view,
                   // not just the bottom guidance line: the user can act while
                   // the phone points away from the HUD. IgnorePointer: it
-                  // must never eat a touch meant for the camera view.
+                  // must never eat a touch meant for the camera view. The
+                  // HUD column stretches its children, so the Align keeps
+                  // the pill hugging the left edge instead of stretching
+                  // into a full-width bar (same as the details panel and
+                  // the mini-map).
                   const Padding(
                     padding: EdgeInsets.only(bottom: Insets.s),
-                    child: IgnorePointer(
-                      child: _VoxelCapMarker(),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: IgnorePointer(
+                        child: _VoxelCapMarker(),
+                      ),
                     ),
                   ),
                 if (_live && _mapOpen && _hasMiniMapData)
