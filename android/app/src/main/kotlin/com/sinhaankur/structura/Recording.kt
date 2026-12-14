@@ -87,7 +87,13 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
  *  replay needs to reproduce the capture (`edgeThresholdRelative`,
  *  `edgeThresholdMinMeters`, `missingConfidenceWeight`,
  *  `rejectStalePoseDepthPairs`, `confidenceMode`, `confidenceSoftExponent`,
- *  `confidenceSoftFloor`); older recordings read them as today's defaults. */
+ *  `confidenceSoftFloor`); older recordings read them as today's defaults.
+ *  Version 5 appends the four distance-weight settings (`distanceWeightEnabled`,
+ *  `distanceWeightStartMeters`, `distanceWeightEndMeters`,
+ *  `distanceWeightFloor`, +13 bytes); older recordings read the band as
+ *  today's defaults with the weight OFF — those captures ran at full weight.
+ *  Android writes version 5 from this branch on; the iPhone writer stays at
+ *  version 4. */
 object Recording {
     const val MAGIC = 0x53545231
     const val FOOTER = MAGIC xor 0x45
@@ -630,13 +636,16 @@ object RecordingReader {
                 else defaults.confidenceMode
             val confidenceSoftExponent = if (v4) s.f32() else defaults.confidenceSoftExponent
             val confidenceSoftFloor = if (v4) s.f32() else defaults.confidenceSoftFloor
-            // VERSION 5 appends the distance weight; every older recording
-            // reads it as the shared default (enabled — a v4 recording was
-            // captured before the weight existed, and the replay of its
-            // pixels is the ablation bench, see ReplayOverrides).
+            // VERSION 5 appends the distance weight. Older recordings read
+            // the flag OFF with the numeric band as today's defaults: they
+            // were captured at FULL weight on every pixel (the weight did
+            // not exist yet), so replaying them with the weight on would
+            // not reproduce the capture — full weight is the recipe they
+            // actually applied (the explicit ablation lives in
+            // ReplayOverrides).
             val v5 = version >= Recording.VERSION_5
             val distanceWeightEnabled = if (v5) s.bytes(1)[0] == 1.toByte()
-                else defaults.distanceWeightEnabled
+                else false
             val distanceWeightStartMeters = if (v5) s.f32()
                 else defaults.distanceWeightStartMeters
             val distanceWeightEndMeters = if (v5) s.f32()
