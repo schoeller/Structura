@@ -1615,34 +1615,81 @@ Uint8List? _statisticalOutlierMask(
     final bz = (pz / cell).floor();
     var filled = 0;
     var others = 0;
-    for (var dx = -1; dx <= 1; dx++) {
-      for (var dy = -1; dy <= 1; dy++) {
-        for (var dz = -1; dz <= 1; dz++) {
-          final s = grid.slotOf(bx + dx, by + dy, bz + dz);
-          if (s < 0) continue;
-          final end = grid.start[s + 1];
-          for (var i = grid.start[s]; i < end; i++) {
-            final u = grid.pts[i];
-            if (u == v) continue;
-            others++;
-            final qx = positions[u * 3] - px;
-            final qy = positions[u * 3 + 1] - py;
-            final qz = positions[u * 3 + 2] - pz;
-            final d2 = qx * qx + qy * qy + qz * qz;
-            var slot = filled;
-            if (filled < k) {
-              filled++;
-            } else {
-              if (d2 >= near[k - 1]) continue;
-              slot = k - 1;
-            }
-            while (slot > 0 && near[slot - 1] > d2) {
-              near[slot] = near[slot - 1];
-              slot--;
-            }
-            near[slot] = d2;
-          }
+    // Own cell first, then the 26 neighbours in a rotation of the
+    // original dx-slowest cycle: the own cell holds the nearest
+    // candidates, so the k-th-smallest threshold tightens before the
+    // outer rings are reached and the per-point filter declines the far
+    // candidates at one comparison instead of shifting them into the
+    // buffer. The accepted distances form the same multiset of k
+    // smallest values whatever order the candidates arrive in (ties at
+    // the threshold carry equal values, so the sorted buffer and its
+    // sum are identical), hence the same dist[v] to the last bit.
+    for (var step = 0; step < 27; step++) {
+      final int dx;
+      final int dy;
+      final int dz;
+      if (step == 0) {
+        dx = 0;
+        dy = 0;
+        dz = 0;
+      } else {
+        // Rotation of the original cycle: q = (step + 13) % 27 starts it
+        // at the own cell (q = 13) and keeps all 27 offsets distinct —
+        // (0,0,0) only at step 0, (1,1,1) at step 13.
+        final q = (step + 13) % 27;
+        dx = q ~/ 9 - 1;
+        dy = (q ~/ 3) % 3 - 1;
+        dz = q % 3 - 1;
+      }
+      // Exact cell skip: once the buffer holds k distances, a neighbour
+      // cell can only matter if some point inside it could beat the k-th
+      // nearest — impossible when the point-to-cell-box gap alone already
+      // reaches near[k-1], because every point u in that cell satisfies
+      // d2(u) >= gap2 >= near[k-1] and the per-point filter below would
+      // decline each of them (it continues on d2 >= near[k - 1]). The
+      // box edges are nudged outward by cell*1e-9 — orders of magnitude
+      // above the ulp-scale slack between the build's x*(1/cell) binning
+      // and the (n+1)*cell box arithmetic, so every point the build
+      // binned into the cell lies inside the nudged box and the gap is
+      // a true lower bound. Skipping changes nothing observable: near[]
+      // receives exactly the values it would have received, and the
+      // isolated verdict cannot flip (skips require filled == k, so
+      // others >= k > 0 — it is only ever tested against 0).
+      if (filled == k) {
+        final lowX = (bx + dx) * cell - cell * 1e-9;
+        final highX = (bx + dx + 1) * cell + cell * 1e-9;
+        final gx = lowX >= px ? lowX - px : (highX <= px ? px - highX : 0.0);
+        final lowY = (by + dy) * cell - cell * 1e-9;
+        final highY = (by + dy + 1) * cell + cell * 1e-9;
+        final gy = lowY >= py ? lowY - py : (highY <= py ? py - highY : 0.0);
+        final lowZ = (bz + dz) * cell - cell * 1e-9;
+        final highZ = (bz + dz + 1) * cell + cell * 1e-9;
+        final gz = lowZ >= pz ? lowZ - pz : (highZ <= pz ? pz - highZ : 0.0);
+        if (gx * gx + gy * gy + gz * gz >= near[k - 1]) continue;
+      }
+      final s = grid.slotOf(bx + dx, by + dy, bz + dz);
+      if (s < 0) continue;
+      final end = grid.start[s + 1];
+      for (var i = grid.start[s]; i < end; i++) {
+        final u = grid.pts[i];
+        if (u == v) continue;
+        others++;
+        final qx = positions[u * 3] - px;
+        final qy = positions[u * 3 + 1] - py;
+        final qz = positions[u * 3 + 2] - pz;
+        final d2 = qx * qx + qy * qy + qz * qz;
+        var slot = filled;
+        if (filled < k) {
+          filled++;
+        } else {
+          if (d2 >= near[k - 1]) continue;
+          slot = k - 1;
         }
+        while (slot > 0 && near[slot - 1] > d2) {
+          near[slot] = near[slot - 1];
+          slot--;
+        }
+        near[slot] = d2;
       }
     }
     if (others == 0 || filled == 0) {
