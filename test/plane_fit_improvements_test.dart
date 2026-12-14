@@ -232,11 +232,18 @@ void main() {
       }
       final wallVerts = b.vertexCount - groundVerts;
       const r = 0.05, zC = 6.0, yC = r;
+      // The arc runs toward −z so the (a,b,c) quad winding of
+      // [Builder.parametricGrid] derives OUTWARD-facing vertex normals —
+      // the orientation a scanned surface carries (channel normals face
+      // the sensor). The +z arc of the same parametrization winds them
+      // INTO the axis, an orientation no real scan produces: the pipe
+      // mask's outward-facing capture would then reject the true pipe
+      // surface itself.
       b.parametricGrid(
         fn: (i, j) => Vector3(
           10.5 + 3.0 * i / 75,
           yC + r * math.cos(math.pi * j / 10),
-          zC + r * math.sin(math.pi * j / 10),
+          zC - r * math.sin(math.pi * j / 10),
         ),
         stepsU: 75,
         stepsV: 10,
