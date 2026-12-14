@@ -782,6 +782,8 @@ class CaptureEvent {
     this.cameraYawDeg,
     this.voxelFill,
     this.voxelCapReached,
+    this.walkPathXZ,
+    this.gridExtentMeters,
     this.liveSeq,
     this.livePointCount,
     this.livePoints,
@@ -899,6 +901,17 @@ class CaptureEvent {
   /// added, so the scan should be finished. Null when unreported.
   final bool? voxelCapReached;
 
+  // ── mini-map payloads (null when the build doesn't send them — iOS,
+  //    older Android builds — the HUD then simply never draws a map) ────────
+  /// Walked path: flat [x0, z0, x1, z1, …] world metres (Y up, origin at
+  /// the session start), sampled by the native side on a 5 cm cadence.
+  /// Null or odd-length → no map path.
+  final List<double>? walkPathXZ;
+
+  /// Fused-grid bounds: flat [minX, minY, minZ, maxX, maxY, maxZ] world
+  /// metres. Null or not exactly 6 → no map rectangle.
+  final List<double>? gridExtentMeters;
+
   // ── live object fitting (Phase 2; null when the build doesn't send them,
   //    i.e. iOS, flag OFF, or older Android builds — the HUD then simply
   //    never live-fits and behaviour is byte-identical to before) ────────────
@@ -980,6 +993,8 @@ class CaptureEvent {
       cameraYawDeg: (m['cameraYawDeg'] as num?)?.toDouble(),
       voxelFill: (m['voxelFill'] as num?)?.toDouble(),
       voxelCapReached: m['voxelCapReached'] as bool?,
+      walkPathXZ: _doubleListFrom(m['walkPathXZ']),
+      gridExtentMeters: _doubleListFrom(m['gridExtentMeters']),
       liveSeq: (m['liveSeq'] as num?)?.toInt(),
       livePointCount: (m['livePointCount'] as num?)?.toInt(),
       livePoints: _livePointsView(m['livePoints']),
@@ -1045,6 +1060,13 @@ class CaptureEvent {
     if (raw is! List || raw.length < 3) return null;
     double at(int i) => raw[i] is num ? (raw[i] as num).toDouble() : 0.0;
     return [at(0), at(1), at(2)];
+  }
+
+  /// Tolerant double-list read for the mini-map keys: not a List → null
+  /// (wrong-typed values degrade instead of throwing on the event thread).
+  static List<double>? _doubleListFrom(Object? raw) {
+    if (raw is! List) return null;
+    return raw.map((v) => v is num ? v.toDouble() : 0.0).toList();
   }
 
   /// Tolerant int read for the aim keys: not a num → null (the pre-existing
