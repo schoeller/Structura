@@ -818,7 +818,9 @@ PlaneFitResult fitPlanes(
 
   var seeds = _seedsFromDetected(detectedPlanes);
   final hasDetectedSeeds = seeds.isNotEmpty;
-  if (!hasDetectedSeeds) seeds = _seedsFromHistogram(mesh, o);
+  if (!hasDetectedSeeds) {
+    seeds = _seedsFromHistogram(mesh, o, exclude: hasExcluded ? exclude : null);
+  }
   if (seeds.isEmpty && pointOnly) {
     // Positions-only fallback: seed the dominant planes of the estimated
     // point normals (the triangle histogram above found nothing because
@@ -2495,9 +2497,15 @@ List<_Seed> _seedsFromDetected(List<ScanPlaneInfo> planes) {
 
 /// Dominant-normal histogram fallback over the mesh's TRIANGLE normals:
 /// one (position, unit normal) sample per triangle, binned and split by
-/// [_seedsFromSamples]. Unchanged behaviour for indexed meshes — triangle
-/// order and arithmetic are preserved exactly.
-List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
+/// [_seedsFromSamples]. Triangles that touch an excluded vertex (removed
+/// outliers, detected pipes) contribute no sample — the same exclusion
+/// before seeding the positions-only path applies, so a pipe's triangles
+/// neither feed the bins nor tilt the bin means their samples share.
+List<_Seed> _seedsFromHistogram(
+  MeshData mesh,
+  PlaneFitOptions o, {
+  Uint8List? exclude,
+}) {
   final triangleCount = mesh.triangleCount;
   if (triangleCount == 0) return const [];
   final band = math.max(
@@ -2508,7 +2516,12 @@ List<_Seed> _seedsFromHistogram(MeshData mesh, PlaneFitOptions o) {
     _histogramMinSupportTriangles,
     (_histogramMinSupportFraction * triangleCount).ceil(),
   );
-  return _seedsFromSamples(_triangleNormalSamples(mesh), minCount, band, o);
+  return _seedsFromSamples(
+    _triangleNormalSamples(mesh, exclude: exclude),
+    minCount,
+    band,
+    o,
+  );
 }
 
 /// Dominant-normal histogram over a positions-only point cloud: the
@@ -2683,8 +2696,13 @@ class _NormalSamples {
 
 /// One sample per triangle: the triangle's unit normal and centroid, in
 /// triangle order (so histogram accumulation matches the previous
-/// in-loop arithmetic bit for bit). Degenerate triangles are skipped.
-_NormalSamples _triangleNormalSamples(MeshData mesh) {
+/// in-loop arithmetic bit for bit). Degenerate triangles are skipped, and
+/// so are triangles that touch a vertex in [exclude] (removed outliers,
+/// pipes — the indexed path's exclusion before seeding).
+_NormalSamples _triangleNormalSamples(
+  MeshData mesh, {
+  Uint8List? exclude,
+}) {
   final samples = _NormalSamples();
   final pos = mesh.positions;
   final idx = mesh.indices;
@@ -2692,6 +2710,10 @@ _NormalSamples _triangleNormalSamples(MeshData mesh) {
   for (var t = 0; t + 2 < idx.length; t += 3) {
     final a = idx[t], b = idx[t + 1], c = idx[t + 2];
     if (a >= vc || b >= vc || c >= vc) continue;
+    if (exclude != null &&
+        (exclude[a] != 0 || exclude[b] != 0 || exclude[c] != 0)) {
+      continue;
+    }
     final ax = pos[a * 3], ay = pos[a * 3 + 1], az = pos[a * 3 + 2];
     final e1x = pos[b * 3] - ax;
     final e1y = pos[b * 3 + 1] - ay;
