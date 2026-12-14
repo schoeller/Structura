@@ -799,3 +799,79 @@ strictly past the preset's depth range mirrored from native settings
 named `coverage` key; old scans show no coverage rows. The live-fit verdict
 is never changed — a contradiction with the shares is reported beside it.
 Coverage colour stays an explicit alternative (R19 unchanged).
+
+### R32 — Capture: scan-area-full marker, mini-map, far-depth weight from 4 m, iOS limited-tracking gate
+**Branch `feat/scan3d-capture`.** Four capture-side changes taken from the
+Scan3D survey (every scan3d figure is their claim, not reproduced here).
+Kotlin and Swift were first compiled by the CI of the pull request; nothing
+of the four ran on a phone.
+
+1. **"Scan area full" marker.** The plumbing existed (`voxelFill` /
+   `voxelCapReached` in the progress event, a text warning on the scan
+   screen); the gap was a marker over the camera view. `_VoxelCapMarker`:
+   a red-bordered pill in the status-chip family, wrapped in
+   `IgnorePointer`, shown while live and the cap is reached, left-aligned
+   in the HUD row (the HUD column stretches its children: without the
+   `Align` the pill was a full-width bar). Android only — iOS has no voxel
+   cap (its geometry is ARKit's anchor set) and never sends the key. An
+   event without the keys never clears a set state: the cap holds for the
+   session. Tests: `test/capture_scan_area_full_test.dart`.
+2. **Mini-map of scanned area and walked path.** Android publishes
+   `walkPathXZ` (a point is kept when the camera's ground position moves
+   more than 5 cm from the last kept one; at most 1200 points, then every
+   other point is dropped, the newest kept) and `gridExtentMeters` (the
+   fused grid's footprint, a read-only view) in the existing throttled
+   progress event, appended after the historical keys. Dart keeps a
+   payload only when it is well formed (an even-length path, exactly six
+   extent values), clears it on Retry, and shows the 132 px card and its
+   toggle only when map data exists — builds without the keys (iOS, older
+   Android) show nothing. Tests: `test/capture_mini_map_test.dart`,
+   `WalkPathMiniMapTest.kt`.
+3. **Distance weight for Android depth beyond 4 m.** Measured offline on
+   three Android recordings: the dominant-plane depth residual stays flat
+   (0.8–0.9 cm at every distance); what collapses past 3–4 m is ARCore's
+   reported confidence (normalised, 1–2 m = 1.0: 3–4 m 0.41, 4–5 m 0.19,
+   ≥ 6 m 0.06) and the valid-pixel share. New pixels beyond the start of
+   the band therefore count less: full weight to
+   `distanceWeightStartMeters` 4.0, linear down to `distanceWeightFloor`
+   0.25 at `distanceWeightEndMeters` 6.0, flat beyond
+   (`distanceWeightScale`: exactly 1 when the weight is off). Voxel size,
+   weight cap and the update formula are untouched;
+   `IntegrationStats.distanceWeighted` counts the discounted pixels. The
+   range gate and the presets stay as they were. ON by default — the
+   owner's order reads "less weight for Android depth beyond 4 m"; the
+   implementation had started the band at 3 m and was moved to 4 m after
+   the review — and switchable: an optional `distanceWeight` boolean on
+   the start call, the four fields on the replay call; `false` is the
+   exact pre-weight integration. STR1 is version 5 on Android from this
+   branch (four more fields in the settings block, 13 bytes); the reader
+   accepts versions 1–5; iPhone recordings stay version 4. A recording
+   below version 5 replays with the weight OFF: it was captured at full
+   weight and must reproduce what the phone did (the review caught that
+   the first version replayed them weighted). The committed fixture
+   `test/fixtures/frames.str1` is regenerated and the Dart contract test
+   pins version 5. NOT measured as a fusion outcome: the weight was never
+   replayed and no scan was taken with it.
+4. **iOS refuses geometry from `.limited` tracking frames.** Before: mesh
+   anchors, keyframes, feature points and the live preview were taken
+   regardless of the tracking state (only the frame recording was gated —
+   "their pose would be meaningless"). Now `lastFrameTrackingNormal`,
+   written from the frame callback's existing verdict, gates the anchor
+   callbacks (an anchor keeps its last normally tracked shape; removals
+   stay unconditional), the keyframe capture, the feature accumulation
+   and the preview snapshot — Android parity: its fused-geometry feed
+   runs only while TRACKING. On the false→true transition the anchors
+   ARKit holds at that moment are re-added, so a patch added during a
+   `.limited` stretch leaves no permanent hole; the flag is reset when a
+   session starts, is interrupted or is torn down. `sessionStats.onFrame`
+   stays ungated (the honest per-state measurement).
+
+**Found by review, fixed before the merge:** three JVM tests compared at
+more precision than their Float inputs carry; the replay of old
+recordings; the band start; the two holes in the iOS gate (a refused
+anchor was never reconciled, the flag was never reset); the marker
+layout; comments that cited files outside the repo.
+
+**Open:** the weight has no user interface and no outcome measurement;
+iPhone recordings pick up the weight only when their writer moves to
+version 5; the mini-map is Android only.
