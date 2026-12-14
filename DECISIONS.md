@@ -978,13 +978,15 @@ speed):** real scan Corridor_2C (76827 points): final fit 89–99 ms before
 synthetic positions-only scenes 0.09–0.64 s → 0.4–4.5 s. Roughly 8–10 µs
 more per point.
 
-**Verification figures:** committed suite 1007 tests green (4 added by
-the fix round); `flutter analyze` 0 errors, 58 issues on the committed
-tree (2 more from the untracked harness); stash-proof: the noise-cluster
-test fails on the pre-fix fence, all pass fixed; the live sparse-room
-regression was caught BY the suite against the first cut of S1.
+**Verification figures:** committed suite 1008 tests green (4 added by
+the fix round, 1 by the merged-component round); `flutter analyze` 0
+errors, 58 issues on the committed tree (2 more from the untracked
+harness); stash-proof: the noise-cluster test fails on the pre-fix
+fence, all pass fixed; the live sparse-room regression was caught BY
+the suite against the first cut of S1; the merged-component test fails
+on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
 
-**Open items (review S5/M7 + fix-round leftover):**
+**Open items (review S5/M7):**
 - **S5 sidecar seam.** `unclaimedPointCountFor`
   (`lib/vectorize/persistence.dart:181`; callers
   `lib/review/review_bundle.dart:147`, `lib/storage/scan_store.dart:220`)
@@ -995,12 +997,36 @@ regression was caught BY the suite against the first cut of S1.
 - **M7 thin cylindrical furniture.** Legs, rails, cables in 0.02–0.10 m
   are excluded like pipes and produce no object — by design and on by
   default. Confirm wanted on the final pass on device.
-- **S4 leftover — merged-component acceptance.** The detector's
-  acceptance gates reject candidates spanning a merged multi-pipe
-  component (two-pipes: 18443 marked → 3272 accepted). A curvature- or
-  radius-continuity split of merged components (or per-seed candidate
-  arbitration inside one component) would recover the fragmented-marking
-  acceptance without re-introducing the starvation.
+- **S4 leftover — merged-component acceptance, RESOLVED (round
+  2026-12-14, commits 5544fc1…b6e6455).** The loss was in the
+  acceptance stage, not marking: round-1 seed fits walked their radius
+  outward pass by pass (0.052 → 0.077 → 0.094 measured on two-pipes),
+  each pass re-reading a floor band that out-densifies the pipe arc,
+  until the radius left the acceptance window and the pipe died;
+  thin-pipe seed blocks (34–65 radially-agreeing points) had their
+  radius mode hijacked by the same band because the agreeing-subset
+  mode only engaged above the 150-inlier floor. Growth now refines the
+  centre only (radius frozen at the seed hint), the seed radius reads
+  the densest-annulus mode over the radially-agreeing subset from
+  `_pipeAgreeCoreMinPoints` 24 points (≥ 0.25 share), and mask marking
+  runs an outward-facing capture filter (signed radial dot ≥
+  `_pipeCaptureNormalDotMin` 0.35) — the fit's own gates stay
+  orientation-blind; capture filtering inside the fit amputated growth
+  (accepted pipe 7109 → 409 measured) and was reverted. Two-pipes nrm:
+  accepted truth pipe 3272 → 5000 of 6362 (pipe10 2216, pipe11 2784),
+  non-pipe mask 860 → 0, unclaimed 528, floor coverage 13960/13960;
+  the 2 extra objects (goal 8) are pipe-seat transition strips (79–167
+  pts, conf ≤ 0.30, sloped normals) the capture filter correctly
+  refuses to swallow. Deep-wide nrm: truth pipe10 3404/3404 held,
+  non-pipe 1368 → 1, floor coverage 36439/36439; every other scene
+  equal or better in both input modes; positions-only byte-identical;
+  real scan Corridor_2C identical (30-line object listing). Pinned by
+  `test/plane_fit_two_pipes_test.dart` (two touching half-pipes whose
+  marked cells form ONE component: 1987 masked on the pre-fix code vs
+  the 1732 the purity assert allows, 1688 on the fix). The committed
+  165 000-point pipe scene's mesh wound its derived normals INTO the
+  axis — an orientation no scan produces; corrected to wind outward
+  so the scene tests the detector, not the mesh convention.
 - Device validation of the isolation-share gate (0.2) and the cell
   budget (60000 cells) on real scans.
 
