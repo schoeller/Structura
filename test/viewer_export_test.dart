@@ -151,6 +151,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Export'));
     await tester.tap(find.text('Export'));
     await tester.pumpAndSettle();
     expect(find.text('Export to…'), findsOneWidget);
@@ -215,6 +216,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -239,6 +241,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -269,6 +272,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -296,6 +300,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -327,6 +332,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -347,6 +353,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
 
@@ -607,6 +614,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       final tile = tileOf(tester, row);
@@ -872,6 +880,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       expect(

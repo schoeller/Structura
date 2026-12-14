@@ -262,6 +262,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byType(Switch));
       await tester.tap(find.byType(Switch));
       await tester.pumpAndSettle();
       expect(
@@ -346,6 +347,7 @@ void main() {
     /// and return the produced file's bytes.
     Future<Uint8List> exportViaSheet(WidgetTester tester, String option) async {
       sharedCalls.clear();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       expect(find.text('Export to…'), findsOneWidget);
@@ -398,6 +400,7 @@ void main() {
       final objOff = await exportViaSheet(tester, 'OBJ (Blender / CAD)');
       final plyOff = await exportViaSheet(tester, 'PLY (point cloud / MeshLab)');
 
+      await tester.ensureVisible(find.byType(Switch));
       await tester.tap(find.byType(Switch));
       await tester.pumpAndSettle();
       expect(

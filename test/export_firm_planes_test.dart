@@ -668,6 +668,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text(option));
@@ -703,6 +704,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       final tile = tester.widget<ListTile>(
@@ -795,6 +797,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Export'));
       await tester.tap(find.text('Export'));
       await tester.pumpAndSettle();
       // The summary shows the firm count with no doubtful clause…

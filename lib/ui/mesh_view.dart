@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show kPanSlop;
 import 'package:flutter/material.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
@@ -87,6 +88,11 @@ class _MeshViewState extends State<MeshView> {
   // measurement state: up to two picked 3D points (world space)
   final List<vm.Vector3> _measurePoints = [];
 
+  // gesture bookkeeping for tap-vs-drag: focal travel so far and whether
+  // two fingers ever took part in the gesture in progress.
+  double _gestureTravel = 0;
+  bool _gestureTwoFinger = false;
+
   /// Outlier-resistant framing bounds for cloud-only scans: raw min/max lets a
   /// few far noise points inflate the bounding sphere, which pushes the camera
   /// far away (tiny, distorted, gesture-dead view). Percentile bounds fix that.
@@ -107,17 +113,23 @@ class _MeshViewState extends State<MeshView> {
       pan: _pan,
     );
     final candidates = <vm.Vector3>[];
-    final cloud = widget.scan.pointCloud;
-    if (cloud != null && !cloud.isEmpty) {
-      for (var i = 0; i < cloud.count; i++) {
-        candidates.add(vm.Vector3(cloud.positions[i * 3],
-            cloud.positions[i * 3 + 1], cloud.positions[i * 3 + 2]));
-      }
-    } else {
-      final m = widget.scan.mesh;
+    final m = widget.scan.mesh;
+    if (!m.isEmpty) {
+      // The mesh is the full reconstruction; the saved cloud may be just one
+      // frame's depth (iPhone) — sparse enough that most taps miss. Prefer
+      // mesh vertices whenever a mesh exists, and fall back to the cloud
+      // only for points-only scans.
       for (var v = 0; v < m.vertexCount; v++) {
         candidates.add(vm.Vector3(m.positions[v * 3],
             m.positions[v * 3 + 1], m.positions[v * 3 + 2]));
+      }
+    } else {
+      final cloud = widget.scan.pointCloud;
+      if (cloud != null && !cloud.isEmpty) {
+        for (var i = 0; i < cloud.count; i++) {
+          candidates.add(vm.Vector3(cloud.positions[i * 3],
+              cloud.positions[i * 3 + 1], cloud.positions[i * 3 + 2]));
+        }
       }
     }
     vm.Vector3? best;
@@ -134,7 +146,20 @@ class _MeshViewState extends State<MeshView> {
         best = p;
       }
     }
-    if (best == null) return;
+    if (best == null) {
+      // Say so — a silent return reads as a dead screen ("measures cannot
+      // be taken"). Same feedback channel the viewer reports with.
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Nothing within reach of that tap — tap on the '
+                'model to measure'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
     final picked = best; // promote out of the nullable var for the closure
     late final List<vm.Vector3> points;
     setState(() {
@@ -204,17 +229,23 @@ class _MeshViewState extends State<MeshView> {
       builder: (context, constraints) {
         _canvasSize = constraints.biggest;
         return GestureDetector(
-          onTapUp: widget.measureMode
-              ? (d) => _pickMeasurePoint(d.localPosition)
-              : null,
+          // Measure taps ride on the scale gesture itself (see onScaleEnd):
+          // a separate onTapUp competes in the gesture arena, and a finger
+          // that moves between the tap slop and the pan slop is a dead zone
+          // — the tap recognizer gives up and the scale recognizer never
+          // accepts, so the tap was silently dropped.
           onScaleStart: (d) {
             _startYaw = _yaw;
             _startPitch = _pitch;
             _startDist = _distance;
             _startPan = _pan.clone();
             _lastFocal = d.localFocalPoint;
+            _gestureTravel = 0;
+            _gestureTwoFinger = false;
           },
           onScaleUpdate: (d) {
+            _gestureTravel += d.focalPointDelta.distance;
+            if (d.pointerCount >= 2) _gestureTwoFinger = true;
             setState(() {
               if (d.pointerCount >= 2) {
                 // pinch → zoom (factor around the fit framing); two-finger drag → pan
@@ -229,6 +260,18 @@ class _MeshViewState extends State<MeshView> {
                     .clamp(-math.pi / 2 + 0.05, math.pi / 2 - 0.05);
               }
             });
+          },
+          onScaleEnd: (d) {
+            // A finger that barely moved is a tap, even when the scale
+            // gesture claimed it (or it slipped into the tap/pan dead
+            // zone): pick at the last focal position. For a stationary tap
+            // the recognizer only starts (at the sweep) and ends, so
+            // _lastFocal is the tap position itself.
+            if (widget.measureMode &&
+                !_gestureTwoFinger &&
+                _gestureTravel < kPanSlop) {
+              _pickMeasurePoint(_lastFocal);
+            }
           },
           child: LayoutBuilder(
             builder: (context, constraints) {

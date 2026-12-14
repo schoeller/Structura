@@ -154,32 +154,41 @@ class _ViewerScreenState extends State<ViewerScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Set reference distance'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-                'You measured ${measured.toStringAsFixed(3)} m between the two '
-                'points. Enter the TRUE length of that span (e.g. a '
-                'tape-measured wall or a standard door width).'),
-            const SizedBox(height: Insets.m),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(
-                labelText: 'True length (m)',
-                hintText: 'e.g. 0.9 for a door leaf',
+        // Scroll with the keyboard so the confirm button stays reachable on
+        // a phone, and pad by the insets the keyboard occupies.
+        scrollable: true,
+        content: Padding(
+          padding:
+              EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                  'You measured ${measured.toStringAsFixed(3)} m between the two '
+                  'points. Enter the TRUE length of that span (e.g. a '
+                  'tape-measured wall or a standard door width).'),
+              const SizedBox(height: Insets.m),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'True length (m)',
+                  hintText: 'e.g. 0.9 for a door leaf',
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(64, 44)),
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(64, 44)),
             onPressed: () {
               final v = double.tryParse(controller.text.replaceAll(',', '.'));
               if (v != null && v > 0) Navigator.of(context).pop(v);
@@ -252,33 +261,42 @@ class _ViewerScreenState extends State<ViewerScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Record check span'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-                'You measured this span in the scan. Enter its TAPE '
-                'length to record a withheld check span — it is NOT used '
-                'for calibration and does not change the scan; it only '
-                'tests the scale in the report.'),
-            const SizedBox(height: Insets.m),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(
-                labelText: 'Tape length (m)',
-                hintText: 'e.g. 2.415 from a tape measure',
+        // Scroll with the keyboard so the confirm button stays reachable on
+        // a phone, and pad by the insets the keyboard occupies.
+        scrollable: true,
+        content: Padding(
+          padding:
+              EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                  'You measured this span in the scan. Enter its TAPE '
+                  'length to record a withheld check span — it is NOT used '
+                  'for calibration and does not change the scan; it only '
+                  'tests the scale in the report.'),
+              const SizedBox(height: Insets.m),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Tape length (m)',
+                  hintText: 'e.g. 2.415 from a tape measure',
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(64, 44)),
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(64, 44)),
             onPressed: () {
               final v = double.tryParse(controller.text.replaceAll(',', '.'));
               if (v != null && v > 0) Navigator.of(context).pop(v);
@@ -355,8 +373,6 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final m = _scan.mesh;
-    final dims = m.dimensions();
     return Scaffold(
       appBar: AppBar(
         title: GestureDetector(
@@ -378,433 +394,459 @@ class _ViewerScreenState extends State<ViewerScreen> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          // 3D viewport — interactive software-rendered mesh (orbit/pan/zoom),
-          // with a shade-mode selector overlaid top-right.
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: Container(
-                    margin: const EdgeInsets.all(Insets.m),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .onSurface
-                            .withValues(alpha: 0.12),
-                      ),
-                    ),
-                    child: MeshView(
-                      scan: _scan,
-                      mode: _mode,
-                      measureMode: _measure,
-                      onMeasured: (d) => setState(() => _lastMeasure = d),
-                      planarCompletion: _planarCompletion,
-                      completionObjects: _vectorObjects,
-                    ),
-                  ),
-                ),
-                Positioned(
-                  top: Insets.l,
-                  right: Insets.l,
-                  child: _ModeSelector(
-                    mode: _mode,
-                    meshAvailable: !_scan.mesh.isEmpty,
-                    onChanged: (m) => setState(() => _mode = m),
-                  ),
-                ),
-                // Planar completion caption — always visible while the
-                // completion is on: what is inferred, that it is NOT scanned
-                // geometry, and the convex-hull limit (honest labelling).
-                if (_planarCompletion && _vectorObjects.isNotEmpty)
-                  Positioned(
-                    top: Insets.l,
-                    left: Insets.l,
-                    child: Container(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: Insets.s,
-                        vertical: Insets.xs,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.55),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: planarCompletionOutlineColor
-                              .withValues(alpha: 0.5),
-                        ),
-                      ),
-                      child: const Text(
-                        planarCompletionCaption,
-                        style: TextStyle(
-                          color: Colors.white70,
-                          fontSize: 11,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                  ),
-                // Reference-distance calibration (§6.3): with a measurement on
-                // screen whose true length you know, correct the scan's scale.
-                if (_measure && _lastMeasure != null)
-                  Positioned(
-                    left: Insets.l,
-                    right: Insets.l,
-                    bottom: Insets.m,
-                    child: _CalibrationBar(
-                      measured: _lastMeasure!,
-                      calibrated: _scan.calibration,
-                      onCalibrate: _calibrateScale,
-                      onCheckSpan: _recordCheckSpan,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          // stats + honest quality label
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: Row(
-              children: [
-                _Stat(label: 'Quality', value: _scan.quality.label),
-                // Cloud-only scans (Android before meshing) report points, and
-                // Size comes from the cloud — an empty mesh would read zeros.
-                if (_scan.mesh.isEmpty) ...[
-                  _Stat(
-                    label: 'Points',
-                    value: _fmt(_scan.pointCloud?.count ?? 0),
-                  ),
-                  _Stat(
-                    label: 'Size',
-                    value:
-                        '${_cloudDims.x.toStringAsFixed(2)}×${_cloudDims.y.toStringAsFixed(2)}×${_cloudDims.z.toStringAsFixed(2)} m',
-                  ),
-                ] else ...[
-                  _Stat(label: 'Triangles', value: _fmt(m.triangleCount)),
-                  _Stat(
-                    label: 'Size',
-                    value:
-                        '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m',
-                  ),
-                  if (_scan.planes.isNotEmpty)
-                    _Stat(label: 'Planes', value: '${_scan.planes.length}'),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: Insets.m),
-          // Planar completion (viewer only): translucent surfaces over the
-          // fitted plane objects, so the scan's gaps are visible. Enabled
-          // only when planes were actually fitted; disabled with the honest
-          // reason otherwise. The overlay is drawn — never saved into the
-          // mesh, never exported.
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            // One compact line, not a two-line tile: the viewer's body is a
-            // fixed column, and a taller control here pushes the sections
-            // below it off the bottom of a short screen.
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _vectorObjects.isEmpty
-                        ? '$planarCompletionLabel — $planarCompletionNoPlanesReason'
-                        : planarCompletionLabel,
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                ),
-                Switch(
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  value: _planarCompletion,
-                  onChanged: _vectorObjects.isEmpty
-                      ? null
-                      : (on) => setState(() => _planarCompletion = on),
-                ),
-              ],
-            ),
-          ),
-          // Structural recognition layer: ARCore-tracked planes, persisted per
-          // scan — walls/floors/ceilings with metric extents.
-          if (_scan.planes.isNotEmpty) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-              child: Theme(
-                data: Theme.of(context)
-                    .copyWith(dividerColor: Colors.transparent),
-                child: ExpansionTile(
-                  tilePadding: EdgeInsets.zero,
-                  title: Text(
-                    'Structural planes (${_scan.planes.length})',
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  subtitle: Text(
-                    'ARCore-tracked surfaces — the civil-engineering layer',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 12,
-                    ),
-                  ),
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          return Column(
+            children: [
+              // 3D viewport — interactive software-rendered mesh (orbit/pan/zoom),
+              // with a shade-mode selector overlaid top-right.
+              Expanded(
+                child: Stack(
                   children: [
-                    for (final p in _scan.planes)
-                      ListTile(
-                        dense: true,
-                        leading: Icon(
-                          p.type == 'VERTICAL'
-                              ? Icons.rectangle_outlined
-                              : Icons.crop_square,
-                          size: 20,
-                          color: Theme.of(context).colorScheme.primary,
-                        ),
-                        title: Text(
-                          '${p.surfaceKind} — ${p.extentX.toStringAsFixed(2)}×${p.extentZ.toStringAsFixed(2)} m',
-                        ),
-                        subtitle: Text(
-                          'at y=${p.cy.toStringAsFixed(2)} m · ${p.polygonVertices}-pt outline',
-                          style: TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                            fontSize: 11,
+                    Positioned.fill(
+                      child: Container(
+                        margin: const EdgeInsets.all(Insets.m),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.12),
                           ),
+                        ),
+                        child: MeshView(
+                          scan: _scan,
+                          mode: _mode,
+                          measureMode: _measure,
+                          onMeasured: (d) => setState(() => _lastMeasure = d),
+                          planarCompletion: _planarCompletion,
+                          completionObjects: _vectorObjects,
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: Insets.l,
+                      right: Insets.l,
+                      child: _ModeSelector(
+                        mode: _mode,
+                        meshAvailable: !_scan.mesh.isEmpty,
+                        onChanged: (m) => setState(() => _mode = m),
+                      ),
+                    ),
+                    // Planar completion caption — always visible while the
+                    // completion is on: what is inferred, that it is NOT scanned
+                    // geometry, and the convex-hull limit (honest labelling).
+                    if (_planarCompletion && _vectorObjects.isNotEmpty)
+                      Positioned(
+                        top: Insets.l,
+                        left: Insets.l,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: Insets.s,
+                            vertical: Insets.xs,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.55),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: planarCompletionOutlineColor
+                                  .withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: const Text(
+                            planarCompletionCaption,
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 11,
+                              height: 1.3,
+                            ),
+                          ),
+                        ),
+                      ),
+                    // Reference-distance calibration (§6.3): with a measurement on
+                    // screen whose true length you know, correct the scan's scale.
+                    if (_measure && _lastMeasure != null)
+                      Positioned(
+                        left: Insets.l,
+                        right: Insets.l,
+                        bottom: Insets.m,
+                        child: _CalibrationBar(
+                          measured: _lastMeasure!,
+                          calibrated: _scan.calibration,
+                          onCalibrate: _calibrateScale,
+                          onCheckSpan: _recordCheckSpan,
                         ),
                       ),
                   ],
                 ),
               ),
-            ),
-            const SizedBox(height: Insets.m),
-          ],
-          // Vector objects (vectorizePlanes ON): the fitted planes with the
-          // D2 road tag — the user marks a ground/unclassified plane as
-          // "Road" (roads lie at ground level, so geometry alone cannot
-          // separate them; no auto-classification until the ML phase).
-          if (_vectorObjects.isNotEmpty) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-              child: Theme(
-                data: Theme.of(context)
-                    .copyWith(dividerColor: Colors.transparent),
-                child: ExpansionTile(
-                  tilePadding: EdgeInsets.zero,
-                  title: Text(
-                    'Vector objects (${_vectorObjects.length})',
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  subtitle: Text(
-                    'Fitted planes — tag a surface as road for the report '
-                    'and exports',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontSize: 12,
-                    ),
-                  ),
-                  children: [
-                    for (var i = 0; i < _vectorObjects.length; i++)
-                      ListTile(
-                        dense: true,
-                        leading: Icon(
-                          _vectorObjects[i].cls == VectorClass.road
-                              ? Icons.route
-                              : Icons.rectangle_outlined,
-                          size: 20,
-                          color: Theme.of(context).colorScheme.primary,
-                        ),
-                        title: Text(
-                          '${vectorClassLabel(_vectorObjects[i].cls)} — '
-                          '${_fmt(_vectorObjects[i].inlierCount)} inliers · '
-                          'fit residual '
-                          '${_vectorObjects[i].rmsMm.toStringAsFixed(1)} mm',
-                        ),
-                        subtitle: Text(
-                          // The standing marker rides on final objects only:
-                          // provisional live fits are labelled provisional,
-                          // not graded (planeStanding returns null for them).
-                          [
-                            _vectorObjects[i].provisional
-                                ? 'provisional'
-                                : 'final',
-                            planeStandingMarker(_vectorObjects[i]),
-                            '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
-                          ]
-                              .whereType<String>()
-                              .join(' · '),
-                          style: TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                            fontSize: 11,
-                          ),
-                        ),
-                        trailing: canTagAsRoad(_vectorObjects[i])
-                            ? TextButton(
-                                onPressed:
-                                    _busy ? null : () => _setRoadTag(i, true),
-                                child: const Text('Tag as road'),
-                              )
-                            : (_vectorObjects[i].cls == VectorClass.road
-                                ? TextButton(
-                                    onPressed: _busy
-                                        ? null
-                                        : () => _setRoadTag(i, false),
-                                    child: const Text('Remove road tag'),
-                                  )
-                                : null),
-                      ),
-                  ],
+              // Everything below the 3D view scrolls (capped at half the
+              // body) instead of squeezing the viewport off a phone
+              // screen: the view keeps a sensible minimum height and the
+              // stats/lists/actions become reachable by scrolling.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: constraints.maxHeight * 0.5,
                 ),
+                child: SingleChildScrollView(child: _belowViewport()),
               ),
-            ),
-            const SizedBox(height: Insets.m),
-          ],
-          // De-drift banner — only when the scan looks duplicated (the "two
-          // toilets" case). Honest: says what it found and what a fix would do.
-          if (_drift.doubled)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-              child: Container(
-                padding: const EdgeInsets.all(Insets.s),
-                decoration: BoxDecoration(
-                  border: Border.all(
-                    color: Theme.of(context)
-                        .colorScheme
-                        .secondary
-                        .withValues(alpha: 0.4),
-                  ),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.content_copy,
-                      size: 18,
-                      color: Theme.of(context).colorScheme.secondary,
-                    ),
-                    const SizedBox(width: Insets.s),
-                    Expanded(
-                      child: Text(
-                        _drift.summary,
-                        style: const TextStyle(fontSize: 12, height: 1.3),
-                      ),
-                    ),
-                    const SizedBox(width: Insets.s),
-                    TextButton(
-                      onPressed: _busy ? null : _fixDoubling,
-                      child: const Text('Merge'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          if (_drift.doubled) const SizedBox(height: Insets.m),
-          // View in AR — place/walk the scan at real scale (iOS AR Quick Look).
-          // Needs a triangulated mesh AND a device that can actually present
-          // AR: [ArService.checkAvailability] decides (mesh / ARCore on
-          // Android / AR Quick Look on iOS), and an unavailable AR greys the
-          // button out with the honest reason instead of failing on tap.
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: Tooltip(
-              message: switch (_arAvailability) {
-                null => 'Checking AR availability…',
-                ArAvailability.supported => 'Open in AR at real scale',
-                final a => a.reason,
-              },
-              child: SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: (_busy || !(_arAvailability?.supported ?? false))
-                      ? null
-                      : _viewInAR,
-                  icon: const Icon(Icons.view_in_ar),
-                  label: Text(
-                    'View in AR — '
-                    '${_arAvailability?.shortReason ?? 'real scale'}',
-                    maxLines: 2,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: Insets.m),
-          // straighten + optimize controls — "Straighten walls" snaps the mesh
-          // onto the tracked structural planes (Room scans with ≥3 planes in a
-          // gravity-aligned frame; anything else is disabled with the honest
-          // reason). It is reversible: the pre-straightening mesh is archived
-          // (disk for saved scans, memory for this session) and the button
-          // becomes "Undo straighten". Optimize cleans a triangulated mesh; a
-          // points-only scan has nothing for either to do, so they're disabled
-          // honestly.
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Tooltip(
-                        message: _canUndoStraighten
-                            ? 'Restore the mesh as it was before straightening'
-                            : (_straightenReason ??
-                                'Snap walls exactly vertical and square'),
-                        child: OutlinedButton.icon(
-                          onPressed: _straightenActionEnabled
-                              ? (_canUndoStraighten
-                                  ? _undoStraighten
-                                  : _straighten)
-                              : null,
-                          icon: Icon(
-                            _canUndoStraighten
-                                ? Icons.undo
-                                : Icons.architecture,
-                          ),
-                          label: Text(
-                            _canUndoStraighten
-                                ? 'Undo straighten'
-                                : 'Straighten walls',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: Insets.s),
-                    Expanded(
-                      child: Tooltip(
-                        message: _scan.mesh.isEmpty
-                            ? 'Needs a mesh — points are already voxel-reduced'
-                            : 'Weld, de-speckle, decimate',
-                        child: OutlinedButton.icon(
-                          onPressed:
-                              (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
-                          icon: const Icon(Icons.auto_fix_high),
-                          label: const Text('Optimize'),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: Insets.s),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _busy ? null : _showExportSheet,
-                    icon: const Icon(Icons.share),
-                    label: const Text('Export'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: Insets.l),
-        ],
+            ],
+          );
+        },
       ),
+    );
+  }
+
+  /// Everything under the 3D viewport: stats, plane/vector lists, the AR
+  /// button and the action bar. [build] wraps this in a capped scrollable
+  /// so a tall stack scrolls instead of squeezing the viewport.
+  Widget _belowViewport() {
+    final m = _scan.mesh;
+    final dims = m.dimensions();
+    return Column(
+      children: [
+        // stats + honest quality label
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+          child: Row(
+            children: [
+              _Stat(label: 'Quality', value: _scan.quality.label),
+              // Cloud-only scans (Android before meshing) report points, and
+              // Size comes from the cloud — an empty mesh would read zeros.
+              if (_scan.mesh.isEmpty) ...[
+                _Stat(
+                  label: 'Points',
+                  value: _fmt(_scan.pointCloud?.count ?? 0),
+                ),
+                _Stat(
+                  label: 'Size',
+                  value:
+                      '${_cloudDims.x.toStringAsFixed(2)}×${_cloudDims.y.toStringAsFixed(2)}×${_cloudDims.z.toStringAsFixed(2)} m',
+                ),
+              ] else ...[
+                _Stat(label: 'Triangles', value: _fmt(m.triangleCount)),
+                _Stat(
+                  label: 'Size',
+                  value:
+                      '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m',
+                ),
+                if (_scan.planes.isNotEmpty)
+                  _Stat(label: 'Planes', value: '${_scan.planes.length}'),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: Insets.m),
+        // Planar completion (viewer only): translucent surfaces over the
+        // fitted plane objects, so the scan's gaps are visible. Enabled
+        // only when planes were actually fitted; disabled with the honest
+        // reason otherwise. The overlay is drawn — never saved into the
+        // mesh, never exported.
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+          // One compact line, not a two-line tile: the viewer's body is a
+          // fixed column, and a taller control here pushes the sections
+          // below it off the bottom of a short screen.
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _vectorObjects.isEmpty
+                      ? '$planarCompletionLabel — $planarCompletionNoPlanesReason'
+                      : planarCompletionLabel,
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              Switch(
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                value: _planarCompletion,
+                onChanged: _vectorObjects.isEmpty
+                    ? null
+                    : (on) => setState(() => _planarCompletion = on),
+              ),
+            ],
+          ),
+        ),
+        // Structural recognition layer: ARCore-tracked planes, persisted per
+        // scan — walls/floors/ceilings with metric extents.
+        if (_scan.planes.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+            child: Theme(
+              data: Theme.of(context)
+                  .copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: Text(
+                  'Structural planes (${_scan.planes.length})',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  'ARCore-tracked surfaces — the civil-engineering layer',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
+                ),
+                children: [
+                  for (final p in _scan.planes)
+                    ListTile(
+                      dense: true,
+                      leading: Icon(
+                        p.type == 'VERTICAL'
+                            ? Icons.rectangle_outlined
+                            : Icons.crop_square,
+                        size: 20,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      title: Text(
+                        '${p.surfaceKind} — ${p.extentX.toStringAsFixed(2)}×${p.extentZ.toStringAsFixed(2)} m',
+                      ),
+                      subtitle: Text(
+                        'at y=${p.cy.toStringAsFixed(2)} m · ${p.polygonVertices}-pt outline',
+                        style: TextStyle(
+                          color:
+                              Theme.of(context).colorScheme.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: Insets.m),
+        ],
+        // Vector objects (vectorizePlanes ON): the fitted planes with the
+        // D2 road tag — the user marks a ground/unclassified plane as
+        // "Road" (roads lie at ground level, so geometry alone cannot
+        // separate them; no auto-classification until the ML phase).
+        if (_vectorObjects.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+            child: Theme(
+              data: Theme.of(context)
+                  .copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: Text(
+                  'Vector objects (${_vectorObjects.length})',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  'Fitted planes — tag a surface as road for the report '
+                  'and exports',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
+                ),
+                children: [
+                  for (var i = 0; i < _vectorObjects.length; i++)
+                    ListTile(
+                      dense: true,
+                      leading: Icon(
+                        _vectorObjects[i].cls == VectorClass.road
+                            ? Icons.route
+                            : Icons.rectangle_outlined,
+                        size: 20,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      title: Text(
+                        '${vectorClassLabel(_vectorObjects[i].cls)} — '
+                        '${_fmt(_vectorObjects[i].inlierCount)} inliers · '
+                        'fit residual '
+                        '${_vectorObjects[i].rmsMm.toStringAsFixed(1)} mm',
+                      ),
+                      subtitle: Text(
+                        // The standing marker rides on final objects only:
+                        // provisional live fits are labelled provisional,
+                        // not graded (planeStanding returns null for them).
+                        [
+                          _vectorObjects[i].provisional
+                              ? 'provisional'
+                              : 'final',
+                          planeStandingMarker(_vectorObjects[i]),
+                          '${(_vectorObjects[i].extentCovered.clamp(0.0, 1.0) * 100).round()}% extent',
+                        ]
+                            .whereType<String>()
+                            .join(' · '),
+                        style: TextStyle(
+                          color:
+                              Theme.of(context).colorScheme.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
+                      ),
+                      trailing: canTagAsRoad(_vectorObjects[i])
+                          ? TextButton(
+                              onPressed:
+                                  _busy ? null : () => _setRoadTag(i, true),
+                              child: const Text('Tag as road'),
+                            )
+                          : (_vectorObjects[i].cls == VectorClass.road
+                              ? TextButton(
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _setRoadTag(i, false),
+                                  child: const Text('Remove road tag'),
+                                )
+                              : null),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: Insets.m),
+        ],
+        // De-drift banner — only when the scan looks duplicated (the "two
+        // toilets" case). Honest: says what it found and what a fix would do.
+        if (_drift.doubled)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+            child: Container(
+              padding: const EdgeInsets.all(Insets.s),
+              decoration: BoxDecoration(
+                border: Border.all(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .secondary
+                      .withValues(alpha: 0.4),
+                ),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.content_copy,
+                    size: 18,
+                    color: Theme.of(context).colorScheme.secondary,
+                  ),
+                  const SizedBox(width: Insets.s),
+                  Expanded(
+                    child: Text(
+                      _drift.summary,
+                      style: const TextStyle(fontSize: 12, height: 1.3),
+                    ),
+                  ),
+                  const SizedBox(width: Insets.s),
+                  TextButton(
+                    onPressed: _busy ? null : _fixDoubling,
+                    child: const Text('Merge'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (_drift.doubled) const SizedBox(height: Insets.m),
+        // View in AR — place/walk the scan at real scale (iOS AR Quick Look).
+        // Needs a triangulated mesh AND a device that can actually present
+        // AR: [ArService.checkAvailability] decides (mesh / ARCore on
+        // Android / AR Quick Look on iOS), and an unavailable AR greys the
+        // button out with the honest reason instead of failing on tap.
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+          child: Tooltip(
+            message: switch (_arAvailability) {
+              null => 'Checking AR availability…',
+              ArAvailability.supported => 'Open in AR at real scale',
+              final a => a.reason,
+            },
+            child: SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: (_busy || !(_arAvailability?.supported ?? false))
+                    ? null
+                    : _viewInAR,
+                icon: const Icon(Icons.view_in_ar),
+                label: Text(
+                  'View in AR — '
+                  '${_arAvailability?.shortReason ?? 'real scale'}',
+                  maxLines: 2,
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: Insets.m),
+        // straighten + optimize controls — "Straighten walls" snaps the mesh
+        // onto the tracked structural planes (Room scans with ≥3 planes in a
+        // gravity-aligned frame; anything else is disabled with the honest
+        // reason). It is reversible: the pre-straightening mesh is archived
+        // (disk for saved scans, memory for this session) and the button
+        // becomes "Undo straighten". Optimize cleans a triangulated mesh; a
+        // points-only scan has nothing for either to do, so they're disabled
+        // honestly.
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Insets.m),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Tooltip(
+                      message: _canUndoStraighten
+                          ? 'Restore the mesh as it was before straightening'
+                          : (_straightenReason ??
+                              'Snap walls exactly vertical and square'),
+                      child: OutlinedButton.icon(
+                        onPressed: _straightenActionEnabled
+                            ? (_canUndoStraighten
+                                ? _undoStraighten
+                                : _straighten)
+                            : null,
+                        icon: Icon(
+                          _canUndoStraighten
+                              ? Icons.undo
+                              : Icons.architecture,
+                        ),
+                        label: Text(
+                          _canUndoStraighten
+                              ? 'Undo straighten'
+                              : 'Straighten walls',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: Insets.s),
+                  Expanded(
+                    child: Tooltip(
+                      message: _scan.mesh.isEmpty
+                          ? 'Needs a mesh — points are already voxel-reduced'
+                          : 'Weld, de-speckle, decimate',
+                      child: OutlinedButton.icon(
+                        onPressed:
+                            (_busy || _scan.mesh.isEmpty) ? null : _autoClean,
+                        icon: const Icon(Icons.auto_fix_high),
+                        label: const Text('Optimize'),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: Insets.s),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _busy ? null : _showExportSheet,
+                  icon: const Icon(Icons.share),
+                  label: const Text('Export'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: Insets.l),
+      ],
     );
   }
 
@@ -1321,15 +1363,17 @@ class _CalibrationBar extends StatelessWidget {
                     ? 'Measured ${measured.toStringAsFixed(3)} m — true length known?'
                     : 'Calibrated ×${calibrated!.factor.toStringAsFixed(4)} '
                         '(${calibrated!.summary})',
-                style: const TextStyle(fontSize: 12, color: Colors.white70),
+                style: const TextStyle(fontSize: 14, color: Colors.white70),
               ),
             ),
             const SizedBox(width: Insets.s),
             TextButton(
+              style: TextButton.styleFrom(minimumSize: const Size(64, 44)),
               onPressed: () => onCalibrate(measured),
               child: const Text('Set reference…'),
             ),
             TextButton(
+              style: TextButton.styleFrom(minimumSize: const Size(64, 44)),
               onPressed: () => onCheckSpan(measured),
               child: const Text('Check span…'),
             ),
