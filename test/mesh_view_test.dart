@@ -429,6 +429,128 @@ void main() {
     expect(measured.single, closeTo(1.0, 1e-6));
   });
 
+  testWidgets('mesh vertices are the pick candidates when the saved cloud '
+      'is sparse (iPhone: the cloud is one frame of depth)', (tester) async {
+    // A real mesh plus a three-point cloud far from the model: with the old
+    // cloud-first candidates this scan could not be measured at all.
+    final sparse = PointCloud(
+      positions: Float32List.fromList(const [
+        40, 40, 40, //
+        -40, 40, 40,
+        40, -40, 40,
+      ]),
+      confidence: Float32List.fromList(const [0.9, 0.9, 0.9]),
+    );
+    final measured = <double>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MeshView(
+            scan: _scanOf(cube, cloud: sparse),
+            measureMode: true,
+            onMeasured: measured.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final view = tester.view;
+    final widgetSize = view.physicalSize / view.devicePixelRatio;
+    final widgetFrame = _frameFor(cube, widgetSize);
+    final cornerA = widgetFrame.project(_cornerWorld(cube, 1))!;
+    final cornerB = widgetFrame.project(_cornerWorld(cube, 3))!;
+    await tester.tapAt(cornerA);
+    await tester.pump();
+    await tester.tapAt(cornerB);
+    await tester.pump();
+    expect(measured, hasLength(1));
+    expect(measured.single, closeTo(1.0, 1e-6));
+  });
+
+  testWidgets('a tap far from everything reports itself and picks nothing',
+      (tester) async {
+    final measured = <double>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MeshView(
+            scan: cubeScan,
+            measureMode: true,
+            onMeasured: measured.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final view = tester.view;
+    final widgetSize = view.physicalSize / view.devicePixelRatio;
+    final widgetFrame = _frameFor(cube, widgetSize);
+    // a point well inside the view and far from every projected vertex
+    // (pick radius is 28 px); screen corners sit outside the viewport.
+    final projs = [
+      for (var i = 0; i < 8; i++) widgetFrame.project(_cornerWorld(cube, i))!,
+    ];
+    Offset inset(Offset c) =>
+        Offset(c.dx == 0 ? 10 : c.dx - 10, c.dy == 0 ? 10 : c.dy - 10);
+    Offset far = Offset.zero;
+    var bestMin = -1.0;
+    for (final c in [
+      Offset.zero,
+      Offset(widgetSize.width, 0),
+      Offset(0, widgetSize.height),
+      Offset(widgetSize.width, widgetSize.height),
+    ].map(inset)) {
+      final minD = projs.map((p) => (p - c).distance).reduce(math.min);
+      if (minD > bestMin) {
+        bestMin = minD;
+        far = c;
+      }
+    }
+    expect(bestMin, greaterThan(36), reason: 'tap must miss every vertex');
+    await tester.tapAt(far);
+    await tester.pump();
+    // feedback instead of silence, consistent with the viewer's toasts
+    expect(find.byType(SnackBar), findsOneWidget);
+    // the far tap consumed no pick: the next two taps complete the span
+    await tester.tapAt(widgetFrame.project(_cornerWorld(cube, 1))!);
+    await tester.pump();
+    await tester.tapAt(widgetFrame.project(_cornerWorld(cube, 3))!);
+    await tester.pump();
+    expect(measured, hasLength(1));
+    expect(measured.single, closeTo(1.0, 1e-6));
+  });
+
+  testWidgets('a tap that slips past the tap slop is not swallowed',
+      (tester) async {
+    final measured = <double>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MeshView(
+            scan: cubeScan,
+            measureMode: true,
+            onMeasured: measured.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final view = tester.view;
+    final widgetSize = view.physicalSize / view.devicePixelRatio;
+    final widgetFrame = _frameFor(cube, widgetSize);
+    final cornerA = widgetFrame.project(_cornerWorld(cube, 1))!;
+    final cornerB = widgetFrame.project(_cornerWorld(cube, 3))!;
+    // ~22 px of travel: past the tap recognizer's slop (18), below the
+    // scale recognizer's pan slop (36) — the dead zone where the old
+    // onTapUp silently dropped the pick.
+    await tester.dragFrom(cornerA, const Offset(18, 12));
+    await tester.pump();
+    await tester.tapAt(cornerB);
+    await tester.pump();
+    expect(measured, hasLength(1));
+    expect(measured.single, closeTo(1.0, 1e-6));
+  });
+
   testWidgets('a 400k+-triangle mesh still paints end to end', (tester) async {
     final huge = _heightfield(448); // 448² × 2 = 401,408 triangles
     expect(huge.triangleCount, greaterThan(MeshView.maxTrianglesForSolid));

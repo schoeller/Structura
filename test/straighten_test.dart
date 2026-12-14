@@ -362,6 +362,7 @@ void main() {
       expect(straightenButton(tester).onPressed, isNotNull);
 
       await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
         await tester.tap(find.text('Straighten walls'));
         var waited = 0;
         while (find.textContaining('Straightened').evaluate().isEmpty &&
@@ -403,6 +404,7 @@ void main() {
       final originalBytes = MeshCodec.encodeMesh(scan.mesh);
 
       await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
         await tester.tap(find.text('Straighten walls'));
         var waited = 0;
         while (find.textContaining('Straightened').evaluate().isEmpty &&
@@ -415,6 +417,7 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Undo straighten'));
         await tester.tap(find.text('Undo straighten'));
         var waited = 0;
         while (find.textContaining('Straighten undone').evaluate().isEmpty &&
