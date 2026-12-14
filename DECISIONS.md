@@ -822,7 +822,7 @@ Coverage colour stays an explicit alternative (R19 unchanged).
    under a pipe agrees radially and out-densifies the annulus).
 2. **Normals on every path.** No code change needed on the live path —
    `fitPlanes` estimates normals whenever the mesh carries none, and the
-   live fitter builds positions-only meshes (`live_fit.dart:174`,
+   live fitter builds positions-only meshes (`live_fit.dart:177`,
    `indices: Uint32List(0)`). An earlier draft of this entry cited
    `scan_processor.dart:111–116` for the live path; that range is the
    processed-mesh constructor, not the live path (review M5). Delivered as
@@ -972,11 +972,80 @@ the loss is in the acceptance stage. Every other scene improved or held —
 deep-wide unclaimed −89% with pipe +73% — so the round ships and records
 the component-merge behaviour as the open item below.
 
-**Orchestrator fit-time facts (all input modes, nothing tuned for
-speed):** real scan Corridor_2C (76827 points): final fit 89–99 ms before
-→ 352–368 ms after the batch, live-style fit 21–25 ms → 276–280 ms;
-synthetic positions-only scenes 0.09–0.64 s → 0.4–4.5 s. Roughly 8–10 µs
-more per point.
+**Fit-time cost** (state at the end of R31, after the speed pass of
+2026-12-15; desktop, test JIT — nothing ran on a phone). Three heads
+measured in one sitting with one harness (never committed; voxel 0.03 m;
+the corridor scan's two fits are the same calls as in the earlier timing
+runs), interleaved over five rounds so that the machine's load falls on
+all three heads alike: `main` ad24d95 (the same `plane_fit.dart` as
+b610643), the head before the speed pass 7305f9d, and the head after it
+ccd05f3. Medians of five runs in ms; the five runs of a case spread by
+8% at the median, a quarter of them by more than 12%. Min..max and the
+raw rounds:
+`/tmp/opencode/structura-checks/speed-verify-orch/timing-table.txt`.
+"Live-style" is the fit without seeds, provisional, live pass — the
+shape of a live fit before any plane is known.
+
+| real scan | fit | main | before pass | after pass | after / main |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Corridor_2C, 76827 points | final, saved seeds | 161 | 346 | 303 | 1.9× |
+| Corridor_2C | live-style | 56 | 230 | 202 | 3.6× |
+| 7_Corridor_v01510, 103016 points | live-style | 298 | 654 | 459 | 1.5× |
+| 2_Base, 38711 points | live-style | 134 | 265 | 207 | 1.5× |
+| 3_Ceiling, 16768 points | live-style | 55 | 127 | 101 | 1.8× |
+
+| synthetic scene (points) | normals: main | before | after | after / main | positions only: main | before | after | after / main |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| basic (224655) | 485 | 1524 | 961 | 2.0× | 370 | 1552 | 914 | 2.5× |
+| cluttered (198800) | 413 | 1167 | 754 | 1.8× | 309 | 1036 | 740 | 2.4× |
+| deep-wide (350267) | 848 | 3037 | 2148 | 2.5× | 592 | 3137 | 1966 | 3.3× |
+| low-density (64278) | 96 | 270 | 268 | 2.8× | 98 | 279 | 275 | 2.8× |
+| noisy (209729) | 421 | 1361 | 792 | 1.9× | 314 | 1261 | 817 | 2.6× |
+| pipe-free (223741) | 422 | 1341 | 773 | 1.8× | 312 | 1478 | 750 | 2.4× |
+| rotated (144536) | 258 | 737 | 494 | 1.9× | 197 | 744 | 474 | 2.4× |
+| tilted (182965) | 371 | 994 | 690 | 1.9× | 265 | 921 | 597 | 2.3× |
+| two-pipes (225974) | 490 | 1455 | 850 | 1.7× | 320 | 1390 | 751 | 2.3× |
+| very-low-density (51624) | 120 | 239 | 230 | 1.9× | 78 | 219 | 226 | 2.9× |
+
+The speed pass (a12e6db, 455fc38, 2437d85, ccd05f3: 23 code hunks in
+`plane_fit.dart`; 30 more hunks are `dart format` only) replaces the map
+of cell lists in `_PointGrid` with flat typed arrays and a dense slot
+table, lets the statistical fence's neighbour walk visit the own cell
+first and skip cells that cannot hold a k-th nearest neighbour, shares
+one grid between the fence and the pipe stage, and backs
+`_NormalSamples` with `Float64List`s.
+
+Against 7305f9d it takes 12% off the corridor scan (both fits), 20–30%
+off the three other real scans and 29–49% off eight synthetic scenes in
+both input modes, and leaves low-density and very-low-density within the
+noise (0.96–1.03×).
+
+Not one fitted result changed. 25 cases — the ten synthetic scenes in
+both input modes, the corridor scan's final fit with saved seeds and its
+live-style fit, three more real scans live-style — give a bit-identical
+`PlaneFitResult.toJson()` at 7305f9d and at ccd05f3; the twenty
+synthetic inventories and the corridor scan's final inventory also equal
+the stored reference inventories of the pipe-fix round
+(`pipefix-after-{nrm,pos}/run1`, times masked).
+`PlaneFitResult.toJson()` carries every object's figures and counts but
+no per-point assignment: that the same points went to the same objects
+is inferred from it, not compared. `flutter analyze`: 58 issues, 0
+errors, as before; 1008 tests pass.
+
+Still slower than `main` on every case. The working target for the pass
+— at most twice `main`'s time on each case — is met on the corridor
+scan's final fit, the three other real scans and eight of the ten scenes
+with normals (basic at 2.0×, on the line); it is missed on the corridor
+scan's live-style fit (3.6×), deep-wide (2.5× with normals, 3.3×
+positions-only), low-density (2.8×) and every positions-only scene
+(2.3–3.3×). The live fitter refits about once a second during a scan
+(Android only) and normally starts from the previous fit's planes, so a
+live-style row is the cost of its first fit. Not attempted, by the
+worker's report (`SPEED-REPORT.md` §5 and §9): the pipe stage's own
+arithmetic (cell marking, corner filter and cylinder fits — named there
+as the next candidate), a different neighbour structure for the fence or
+sampling ahead of it (both out of scope for a pass that must not change
+a result), and product gates on the live path (a product decision).
 
 **Verification figures:** committed suite 1008 tests green (4 added by
 the fix round, 1 by the merged-component round); `flutter analyze` 0
@@ -986,7 +1055,7 @@ fence, all pass fixed; the live sparse-room regression was caught BY
 the suite against the first cut of S1; the merged-component test fails
 on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
 
-**Open items (review S5/M7):**
+**Open items:**
 - **S5 sidecar seam.** `unclaimedPointCountFor`
   (`lib/vectorize/persistence.dart:181`; callers
   `lib/review/review_bundle.dart:147`, `lib/storage/scan_store.dart:220`)
@@ -1013,14 +1082,25 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   `_pipeCaptureNormalDotMin` 0.35) — the fit's own gates stay
   orientation-blind; capture filtering inside the fit amputated growth
   (accepted pipe 7109 → 409 measured) and was reverted. Two-pipes nrm:
-  accepted truth pipe 3272 → 5000 of 6362 (pipe10 2216, pipe11 2784),
-  non-pipe mask 860 → 0, unclaimed 528, floor coverage 13960/13960;
-  the 2 extra objects (goal 8) are pipe-seat transition strips (79–167
-  pts, conf ≤ 0.30, sloped normals) the capture filter correctly
-  refuses to swallow. Deep-wide nrm: truth pipe10 3404/3404 held,
-  non-pipe 1368 → 1, floor coverage 36439/36439; every other scene
-  equal or better in both input modes; positions-only byte-identical;
-  real scan Corridor_2C identical (30-line object listing). Pinned by
+  accepted truth pipe 2784 → 5000 of 6362 (pipe10 0 → 2216, pipe11 2784
+  held; raw mask 3272 → 5000), non-pipe points taken as pipe 488 → 0,
+  unclaimed 528, floor coverage 13960/13960. Objects 10 against the
+  goal's 8: four of them (79–167 points, 507 in total) are longitudinal
+  bands of pipe surface on the upper flanks that are not inliers of any
+  accepted fit — the capture loop visits only the accepted fit's
+  inliers, so `_pipeCaptureNormalDotMin` cannot reach them; three are
+  `unclassifiedPlane` at confidence ≤ 0.24, one is `wall` at 0.295 and
+  reads as a second surface 0.27 m off the long wall (open item below).
+  Deep-wide nrm: truth pipe 3404 of 3732 held, non-pipe 1367 → 0 (one
+  unlabelled outlier stays masked at both heads), floor coverage
+  36439/36439. The eight other scenes: no truth pipe point lost (noisy
+  +390), non-pipe in the mask 232–777 → 0 on each of the seven that held
+  any (the four outliers among them, truth label −1, stay masked). This
+  round leaves the positions-only path byte-identical and the real scan
+  Corridor_2C identical (30-line object listing; no pipe is accepted
+  there). That statement covers this round only: the review-fix round
+  before it changes the outlier fence (S1), the seeds on indexed meshes
+  (S3) and tie assignment (M1) on every scene, by design. Pinned by
   `test/plane_fit_two_pipes_test.dart` (two touching half-pipes whose
   marked cells form ONE component: 1987 masked on the pre-fix code vs
   the 1732 the purity assert allows, 1688 on the fix). The committed
@@ -1029,6 +1109,52 @@ on the pre-fix acceptance (mask 1987 > 1732) and passes fixed.
   so the scene tests the detector, not the mesh convention.
 - Device validation of the isolation-share gate (0.2) and the cell
   budget (60000 cells) on real scans.
+- Device validation of the pipe acceptance constants. The capture filter
+  `_pipeCaptureNormalDotMin` 0.35 and `_pipeAgreeCoreMinPoints` 24 rest
+  on synthetic scenes whose pipe normals are exact radial directions.
+  Below 0.35 the floor is excluded by geometry alone; above it the
+  filter measures fit accuracy, and nothing but two synthetic scenes
+  supports the value. The final pass takes its normals from triangle
+  winding (Android) or ARKit anchors (iOS); "faces the sensor" is a
+  convention there, not a guarantee. Where it breaks, the filter refuses
+  the point and the pipe stays unmasked — it fails safe, never to a
+  wrong mask.
+- Pipe-surface bands left as small objects (two-pipes: four objects, 507
+  points, one labelled `wall` at confidence 0.295, 0.267 m off the long
+  wall). Fold them in the classifier, the `wall`-labelled one first. Not
+  probed yet: why the accepted fits skip those flanks — unmarked,
+  non-members, rejected candidates or outside the shell tolerance.
+- Trench wall holding pipe points (two-pipes: 327 pipe11 points inside
+  the wall object; its rms is 41.78 mm here, 44.93 mm at d679951, and
+  was 3.01 mm at fb97a9d only because those points then sat in junk
+  fragments; the plane stays within 4.6 mm of truth).
+  `_mergeDuplicateWalls` measures its gap, `duplicateMaxGapMeters` 0.30,
+  at the midpoint of the centroids, so a wall-class region fitted to a
+  pipe flank 0.26–0.41 m off the wall merges when its outline overlaps.
+  Inferred from the numbers and the tolerances, not probed. Candidate
+  fix: test the union's spread against the larger member's rms, or the
+  gap inside the overlap.
+- Round-1 review items M2 and M3, carried, not applied. M2: the
+  duplicate-seed test compares the offset `d` across seeds with
+  different axes; comparing the plane gap at the cluster centroid as
+  `_seedDuplicatesRegion` does changes which seeds are deduplicated, so
+  it needs its own measured round. M3: `_pipeMinAngularCoverage` 0.55
+  sits just above a half-pipe's nominal 0.50, and the committed
+  half-pipe test passes on centre offset or bin rounding — the margin is
+  unquantified; a ~140°-arc test would pin it.
+- Objects that match nothing in the truth, channel normals, at 7305f9d
+  (each scene's fit compared with its truth, one rule for both heads):
+  ten on four scenes — deep-wide 90, 50 and 53 points, rotated 90 and
+  83, tilted 61, two-pipes 167, 161, 79 and 100 — against 40 on nine
+  scenes on `main`: 34 unclassified planes, 18 of them also phantom
+  horizontals; five further phantom horizontals, classed `ground`; and
+  one second fit under a wall role. The 53, 61 and 100-point ones are
+  classed `wall` and read as a second surface of a wall (0.85 m, 0.65 m
+  and 0.27 m off it). Every named wall has an object; apart from those
+  three second surfaces, the largest position error of a wall fit is 4.6
+  mm (two-pipes, the wall above) and the next largest 2.3 mm
+  (low-density). Counted with `unmatched.py` on the comparison JSONs
+  (`/tmp/opencode/structura-checks/speed-verify-orch/unmatched.txt`).
 
 **Known seams (documented, not hidden):** the synthetic-scene fence is
 mesh-blind (positions-only harness input), so its numbers include fence
