@@ -120,9 +120,12 @@ class Builder {
 
   int get vertexCount => pos.length ~/ 3;
 
-  MeshData mesh({Float32List? normals}) => MeshData(
+  /// [indices] overrides the stamped triangle list — `Uint32List(0)`
+  /// yields the live fitter's positions-only mesh (no triangles, so
+  /// `fitPlanes` must estimate every normal from positions).
+  MeshData mesh({Float32List? normals, Uint32List? indices}) => MeshData(
         positions: Float32List.fromList(pos),
-        indices: Uint32List.fromList(idx),
+        indices: indices ?? Uint32List.fromList(idx),
         normals: normals,
       );
 }
@@ -361,6 +364,124 @@ void main() {
         reason: 'a 400 pts/m² surface must survive unthinned',
       );
       expect(r.pipePointCount, 0);
+    });
+
+    // The fence's mean, σ and median must read REAL neighbour distances
+    // only. With isolated scatter present, the old fence fed the 1e6
+    // isolation sentinels into the population: three scattered points
+    // were enough to drag the fence past 300 m and let a tight noise
+    // cluster survive every threshold. The cluster below hangs inside
+    // the fence grid's block reach — the floor enters its neighbour
+    // count — yet its mean neighbour distance (≈ 0.12 m, measured
+    // against the real fence ≈ 0.085 m) sits far above it. Its points
+    // have neighbours (each other), so no isolation verdict catches
+    // them; only the real fence does.
+    test('tight noise cluster removed beside isolated scatter', () {
+      final b = Builder();
+      groundPatch(b, x0: 0, z0: 0, sizeX: 3, sizeZ: 3, step: 0.03);
+      final gridVerts = b.vertexCount;
+      final rng = math.Random(7);
+      const scattered = 20;
+      for (var k = 0; k < scattered; k++) {
+        b.point(
+          -0.5 + 4.0 * rng.nextDouble(),
+          0.4 + 0.8 * rng.nextDouble(),
+          -0.5 + 4.0 * rng.nextDouble(),
+        );
+      }
+      // The cluster: three points 3 cm across, hanging 14 cm above the
+      // floor — no triangle, but a neighbour each.
+      const cluster = [
+        [1.5, 0.14, 1.5],
+        [1.53, 0.14, 1.5],
+        [1.5, 0.14, 1.53],
+      ];
+      for (final p in cluster) {
+        b.point(p[0], p[1], p[2]);
+      }
+
+      final r = fitPlanes(b.mesh(), const [], scanId: 'noise-cluster');
+
+      expectHonestAccounting(r);
+      expect(
+        r.removedOutlierCount,
+        greaterThanOrEqualTo(scattered + cluster.length),
+        reason: 'the isolated scatter AND the tight cluster must sit '
+            'above the fence — the cluster is the case the '
+            'sentinel-inflated fence let through',
+      );
+      final grounds = r.objects.where((o) => o.cls == VectorClass.ground);
+      expect(grounds, hasLength(1));
+      expect(
+        grounds.single.inlierCount,
+        greaterThan((gridVerts * 0.95).round()),
+        reason: 'the grid surface survives unthinned',
+      );
+    });
+
+    // Wherever the fence is real it has no triangle connectivity to
+    // vouch for a vertex, so a sparse REAL surface beside a dense one
+    // must survive it: the wall's neighbour distances are the cloud's
+    // tail, and only the median floor (the dense surface's own spacing)
+    // keeps the fence low enough to catch junk yet clear of the wall.
+    test('positions-only: sparse wall beside dense floor keeps its points',
+        () {
+      final b = Builder();
+      groundPatch(b, x0: 0, z0: 0, sizeX: 3, sizeZ: 3, step: 0.03);
+      final floorVerts = b.vertexCount;
+      b.grid(
+        origin: [3, 0, 0], // wall x = 3, 400 pts/m²
+        uAxis: [0, 0.05, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 40,
+        stepsV: 40,
+      );
+      final wallVerts = b.vertexCount - floorVerts;
+
+      final m = b.mesh(indices: Uint32List(0));
+      expect(m.triangleCount, 0);
+      final r = fitPlanes(m, const [], scanId: 'sparse-wall-pos');
+
+      expectHonestAccounting(r);
+      final walls = r.objects.where((o) => o.cls == VectorClass.wall);
+      expect(walls, hasLength(1));
+      expect(
+        walls.single.inlierCount,
+        greaterThan((wallVerts * 0.9).round()),
+        reason: 'the fence must not thin the sparse surface',
+      );
+      final grounds = r.objects.where((o) => o.cls == VectorClass.ground);
+      expect(grounds, hasLength(1));
+      expect(
+        grounds.single.inlierCount,
+        greaterThan((floorVerts * 0.95).round()),
+      );
+    });
+
+    // No real neighbour distance anywhere (a grid spaced several cells
+    // apart is one point per cell) leaves the fence without a population.
+    // It must ABSTAIN, not mask the cloud wholesale: the live fitter's
+    // positions-only snapshots look exactly like this and still have to
+    // fit. 23×23 = 529 points — past the 500-point gate, so the fence
+    // actually runs.
+    test('positions-only: an all-isolated cloud is not masked wholesale',
+        () {
+      final b = Builder();
+      b.grid(
+        origin: [0, 0, 0],
+        uAxis: [0.2, 0, 0], // 0.2 m step >> 0.09 m cell: one point per cell
+        vAxis: [0, 0, 0.2],
+        stepsU: 22,
+        stepsV: 22,
+      );
+      final r = fitPlanes(
+        b.mesh(indices: Uint32List(0)),
+        const [],
+        scanId: 'all-isolated',
+      );
+
+      expect(r.removedOutlierCount, 0);
+      expectHonestAccounting(r);
     });
   });
 }
