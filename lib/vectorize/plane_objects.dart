@@ -387,6 +387,28 @@ class PlaneFitOptions {
   /// from horizontal. Unvalidated beyond this recording.
   static const double defaultCeilingMaxTiltDeg = 25.0;
 
+  /// Share of the mesh's vertices trimmed from EACH end of its finite
+  /// heights before the mid-height reference (the midpoint the exact
+  /// ground/ceiling tilt rules split rooms at) is taken. The raw bounds
+  /// read single extreme vertices, and one LOCALIZED tall structure — a
+  /// stairwell or shaft seen through an opening, a mis-reconstructed
+  /// streak — drags the top bound (and with it the mid-height) far above
+  /// the room's ceiling: on a real iPhone corridor scan whose mesh also
+  /// holds a stair volume up to 4.34 m (≈5% of vertices, footprint
+  /// ≈1.5 × 1 m), the raw mid-height 1.47 m sat ABOVE the corridor's real
+  /// 1.14–1.25 m ceiling, classed both of its large down-facing surfaces
+  /// ground, and the one-level rule then demoted both to
+  /// `unclassifiedPlane` as phantom floors. Trimming 1% per end reads the
+  /// mid-height from the mesh's body: on the corridor the reference moves
+  /// to 0.97 m and both surfaces class ceiling (and unite into one); on
+  /// the ceiling-pointed room scan (test/fixtures/ceiling_scan_points.f32)
+  /// the reference moves 0.23 → 0.25 m and every class is unchanged.
+  /// A percentile, not a meters gate, so it scales with any room. The
+  /// height BANDS keep the raw bounds: a thin tail must not shrink the
+  /// top/bottom bands a drift-bent ceiling fragment relies on.
+  /// Unvalidated beyond these two recordings.
+  static const double midHeightTrimFraction = 0.01;
+
   /// A plane is "near-vertical" (wall candidate) when its tilt from vertical
   /// is at most this. Kept at 15° — drift-tilted surfaces beyond this are
   /// still walls when [defaultWallMaxDriftTiltDeg] accepts them.

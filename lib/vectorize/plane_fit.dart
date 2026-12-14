@@ -475,7 +475,22 @@ PlaneFitResult fitPlanes(
       voxelSizeMeters: o.voxelSizeMeters,
     );
   }
-  final midHeight = (minY + maxY) / 2;
+  // The mid-height reference the exact ground/ceiling tilt rules split
+  // rooms at: the midpoint of the TRIMMED vertical bounds (the raw bounds
+  // sit at single extreme vertices). One localized tall structure — the
+  // real corridor scan's stair volume, ≈5% of vertices up to 4.34 m —
+  // pushed the raw midpoint to 1.47 m, ABOVE that corridor's 1.14–1.25 m
+  // ceiling: both large ceiling surfaces classed ground below it and the
+  // one-level rule demoted them as phantom floors. Trimming
+  // [PlaneFitOptions.midHeightTrimFraction] per end reads the reference
+  // from the mesh's body instead. The height BANDS below and the
+  // drift-wall quarters keep the RAW bounds: a thin tail must not shrink
+  // the bands a drift-bent ceiling fragment relies on.
+  final (trimLo, trimHi) =
+      _trimmedHeightBounds(mesh.positions, PlaneFitOptions.midHeightTrimFraction);
+  final midHeight = trimLo == null || trimHi == null
+      ? (minY + maxY) / 2
+      : (trimLo + trimHi) / 2;
   final heightRange = maxY - minY;
   final lowerQuarter = minY + heightRange / 4;
   final upperQuarter = maxY - heightRange / 4;
@@ -3203,6 +3218,27 @@ bool _outlinesTouch(_Region a, _Region b, double voxel) {
   }
   if (count == 0) return (0, 0, 0);
   return (minY, maxY, count);
+}
+
+/// The vertical bounds with [fraction] of the finite heights trimmed from
+/// EACH end — the robust reference the mid-height midpoint reads (see
+/// [PlaneFitOptions.midHeightTrimFraction]). `(null, null)` when fewer
+/// than three finite heights remain to trim within (the caller's raw
+/// bounds then stand in). The sort is O(n log n) over the mesh's vertices
+/// once per fit.
+(double?, double?) _trimmedHeightBounds(Float32List positions, double fraction) {
+  final ys = <double>[];
+  final n = positions.length ~/ 3;
+  for (var v = 0; v < n; v++) {
+    final y = positions[v * 3 + 1];
+    if (y.isFinite) ys.add(y);
+  }
+  if (ys.length < 3) return (null, null);
+  ys.sort();
+  final lo = ys[((ys.length - 1) * fraction).floor()];
+  final hi = ys[((ys.length - 1) * (1.0 - fraction)).floor()];
+  if (!(lo < hi)) return (null, null);
+  return (lo, hi);
 }
 
 /// Sanitised feature points: finite xyz triples only; a truncated tail and
