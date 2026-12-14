@@ -501,6 +501,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     frameCount = 0
     meshAnchors.removeAll()
     planeAnchors.removeAll()
+    // A fresh session begins with no frame verdict yet: an anchor callback
+    // that precedes the first frame must not inherit the last session's
+    // gate (a stale true would admit unposed geometry).
+    lastFrameTrackingNormal = false
     keyframes.removeAll()
     lastKeyframePosition = nil
     lastKeyframeForward = nil
@@ -616,6 +620,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let tracking = isTrackingNormally(frame.camera)
     // The anchor callbacks below carry no frame argument: they consult THIS
     // verdict as their geometry gate (see lastFrameTrackingNormal).
+    if tracking && !lastFrameTrackingNormal {
+      // False→true: tracking just recovered from a .limited stretch. Anchors
+      // ADDED during that stretch were refused (the gated didAdd), and a
+      // settled patch ARKit never sends another didUpdate for would stay a
+      // permanent hole — re-add every anchor the frame holds now (the same
+      // two types the anchor callbacks accept; removals stay unconditional).
+      for a in frame.anchors {
+        if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m }
+        if let p = a as? ARPlaneAnchor { planeAnchors[p.identifier] = p }
+      }
+    }
     lastFrameTrackingNormal = tracking
     // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+; on iOS 13.4–13.x
     // treat the frame as "no depth this frame" (stats degrade gracefully).
@@ -821,6 +836,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// itself cannot deliver frames.
   func sessionWasInterrupted(_ session: ARSession) {
     sessionRunning = false
+    // The gate closes with the interruption: the re-localising session must
+    // not admit anchors until its next didUpdate frame re-verdicts .normal.
+    lastFrameTrackingNormal = false
     emitStatus("Tracking interrupted — resume when ready.",
                state: CaptureState.trackingLost)
   }
@@ -1530,6 +1548,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     session = nil
     meshAnchors.removeAll()
     planeAnchors.removeAll()
+    // The gate dies with the session: a stale true must not admit anchors
+    // ahead of the next session's first frame verdict.
+    lastFrameTrackingNormal = false
     lastFrame = nil
     keyframes.removeAll()
     lastKeyframePosition = nil
