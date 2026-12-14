@@ -659,7 +659,6 @@ const double _pipeMinFitToleranceMeters = 0.04;
 
 // ── public entry point ───────────────────────────────────────────────────────
 
-
 /// Fit plane objects to [mesh], seeded from [detectedPlanes] (the scan's
 /// recorded structural planes) when present, else from a dominant-normal
 /// histogram. See the library doc for the pipeline and the guarantees.
@@ -748,8 +747,10 @@ PlaneFitResult fitPlanes(
   // from the mesh's body instead. The height BANDS below and the
   // drift-wall quarters keep the RAW bounds: a thin tail must not shrink
   // the bands a drift-bent ceiling fragment relies on.
-  final (trimLo, trimHi) =
-      _trimmedHeightBounds(mesh.positions, PlaneFitOptions.midHeightTrimFraction);
+  final (trimLo, trimHi) = _trimmedHeightBounds(
+    mesh.positions,
+    PlaneFitOptions.midHeightTrimFraction,
+  );
   final midHeight = trimLo == null || trimHi == null
       ? (minY + maxY) / 2
       : (trimLo + trimHi) / 2;
@@ -775,7 +776,8 @@ PlaneFitResult fitPlanes(
   // per-vertex array below runs over mesh + feature points; the mesh-only
   // count stays [pointCount] for the reported point accounting.
   final features = _validFeaturePoints(featurePoints);
-  final featureMask = features.isEmpty ? null : Uint8List(pointCount + features.length ~/ 3);
+  final featureMask =
+      features.isEmpty ? null : Uint8List(pointCount + features.length ~/ 3);
   if (featureMask != null) {
     for (var f = 0; f < features.length ~/ 3; f++) {
       featureMask[pointCount + f] = 1;
@@ -854,8 +856,7 @@ PlaneFitResult fitPlanes(
       }
     }
   }
-  if (o.detectPipes &&
-      pointCount - removedOutliers >= 2 * _pipeMinInliers) {
+  if (o.detectPipes && pointCount - removedOutliers >= 2 * _pipeMinInliers) {
     final mask = _detectPipeMask(
       positions: mesh.positions,
       normals: normals,
@@ -992,7 +993,8 @@ PlaneFitResult fitPlanes(
         featureBand: featureBand,
         meshPointCount: pointCount,
       );
-      if (regrown == null || !_regionSupportOk(regrown, featureMask, pointCount, o)) {
+      if (regrown == null ||
+          !_regionSupportOk(regrown, featureMask, pointCount, o)) {
         continue;
       }
       verts = regrown;
@@ -1042,11 +1044,8 @@ PlaneFitResult fitPlanes(
       // Positions-only samples planify their offsets against the bin mean
       // normals (see [_planifySampleOffsets]); mesh samples keep the
       // triangle/vertex-normal n·p arithmetic.
-      sampleOffsets:
-          pointOnly ? _planifySampleOffsets(samples, o) : null,
-    )
-        .where((seed) => !_seedDuplicatesRegion(seed, regions, band))
-        .toList();
+      sampleOffsets: pointOnly ? _planifySampleOffsets(samples, o) : null,
+    ).where((seed) => !_seedDuplicatesRegion(seed, regions, band)).toList();
     if (found.isEmpty) break;
     final baseIndex = seeds.length;
     seeds.addAll(found);
@@ -1153,9 +1152,8 @@ PlaneFitResult fitPlanes(
     // measurements, not geometry — the point accounting subtracts from the
     // mesh's vertex count).
     final meshInliers = _meshPointCount(r.verts, pointCount);
-    final ratio = slab > 0
-        ? (meshInliers / slab).clamp(0.0, 1.0).toDouble()
-        : 0.0;
+    final ratio =
+        slab > 0 ? (meshInliers / slab).clamp(0.0, 1.0).toDouble() : 0.0;
     final extent = (peakDensity > 0 && r.rectArea > _minOutlineRectAreaM2)
         ? (r.verts.length / (r.rectArea * peakDensity))
             .clamp(0.0, 1.0)
@@ -1178,8 +1176,7 @@ PlaneFitResult fitPlanes(
       isRoad: isRoad,
     );
 
-    var confidence =
-        math.sqrt(ratio * extent).clamp(0.0, 1.0).toDouble();
+    var confidence = math.sqrt(ratio * extent).clamp(0.0, 1.0).toDouble();
     if (cls == VectorClass.sheetPile) {
       confidence *= 0.5;
       if (confidence < _sheetPileMinConfidence) {
@@ -1257,8 +1254,7 @@ PlaneFitResult fitPlanes(
             Vector3(d.region.uExtent, d.region.vExtent, d.region.nExtent),
         ripplePeriod: d.ripple?.period,
         rippleAmplitude: d.ripple?.amplitude,
-        thicknessMeters:
-            d.region.thickMerge &&
+        thicknessMeters: d.region.thickMerge &&
                 d.region.thicknessMeters > _minOutlineRectAreaM2
             ? d.region.thicknessMeters
             : null,
@@ -1361,9 +1357,30 @@ PlaneFitResult fitPlanes(
 /// detection). Cell keys pack 21 bits per axis, offset by 2²⁰ so
 /// negative coordinates pack too — grids up to ~2M cells per axis are
 /// exact (the same budget the decimation cluster key proved out, R26).
+///
+/// Storage is flat typed arrays: cells are slots numbered in first-visit
+/// order, each slot's points contiguous in ascending index order, and
+/// neighbour probes resolve through a dense slot table over the occupied
+/// box (a grid whose box cannot fit the cap stays on the key map). The
+/// previous per-lookup `Map<int, List<int>>` boxed a fresh heap key for
+/// every one of the 27 neighbour probes per point — profiled at 45–70%
+/// of the whole fit. Enumerations are unchanged: slots iterate in the
+/// map's old insertion order and points in the old append order.
 class _PointGrid {
   _PointGrid(this.positions, int count, double cellSize)
       : _inv = 1.0 / cellSize {
+    // Slots are assigned in first-visit order — exactly the packed-key
+    // map's insertion order the consumers iterate — and each cell's
+    // points are laid out in ascending index order by the counting pass,
+    // exactly the per-cell append order the consumers walk. Every
+    // enumeration a consumer can observe is therefore identical to the
+    // map-of-lists layout this replaces.
+    final counts = <int>[];
+    final bxList = <int>[];
+    final byList = <int>[];
+    final bzList = <int>[];
+    final slotAt = Int32List(count);
+    slotAt.fillRange(0, count, -1);
     for (var v = 0; v < count; v++) {
       final x = positions[v * 3];
       final y = positions[v * 3 + 1];
@@ -1374,18 +1391,133 @@ class _PointGrid {
       // regression in plane_fit_test.dart).
       if (!(x.isFinite && y.isFinite && z.isFinite)) continue;
       final key = keyOf(x, y, z);
-      final cell = cells[key];
-      if (cell == null) {
-        cells[key] = <int>[v];
-      } else {
-        cell.add(v);
+      var slot = _slotMap[key];
+      if (slot == null) {
+        slot = counts.length;
+        _slotMap[key] = slot;
+        bxList.add((key >> 42) - _gridOffset);
+        byList.add(((key >> 21) & _gridMax) - _gridOffset);
+        bzList.add((key & _gridMax) - _gridOffset);
+        counts.add(0);
+      }
+      slotAt[v] = slot;
+      counts[slot]++;
+    }
+    final occupied = counts.length;
+    start = Int32List(occupied + 1);
+    for (var s = 0; s < occupied; s++) {
+      start[s + 1] = start[s] + counts[s];
+    }
+    pts = Int32List(start[occupied]);
+    cbx = Int32List(occupied);
+    cby = Int32List(occupied);
+    cbz = Int32List(occupied);
+    for (var s = 0; s < occupied; s++) {
+      cbx[s] = bxList[s];
+      cby[s] = byList[s];
+      cbz[s] = bzList[s];
+    }
+    final cursor = Int32List(occupied);
+    for (var s = 0; s < occupied; s++) {
+      cursor[s] = start[s];
+    }
+    for (var v = 0; v < count; v++) {
+      final s = slotAt[v];
+      if (s < 0) continue;
+      pts[cursor[s]++] = v;
+    }
+
+    // Dense slot table over the occupied box: one Int32List load per
+    // neighbour probe instead of a boxed-key hash lookup. A grid whose
+    // box cannot fit the cap (a handful of points spread over a huge
+    // extent) stays on the key map.
+    if (occupied > 0) {
+      var minX = cbx[0], maxX = cbx[0];
+      var minY = cby[0], maxY = cby[0];
+      var minZ = cbz[0], maxZ = cbz[0];
+      for (var s = 1; s < occupied; s++) {
+        if (cbx[s] < minX) minX = cbx[s];
+        if (cbx[s] > maxX) maxX = cbx[s];
+        if (cby[s] < minY) minY = cby[s];
+        if (cby[s] > maxY) maxY = cby[s];
+        if (cbz[s] < minZ) minZ = cbz[s];
+        if (cbz[s] > maxZ) maxZ = cbz[s];
+      }
+      final dimX = maxX - minX + 1;
+      final dimY = maxY - minY + 1;
+      final dimZ = maxZ - minZ + 1;
+      final product = dimX * dimY * dimZ;
+      final cap = math.max(count * 8, 1 << 16);
+      if (product <= cap) {
+        final dense = Int32List(product);
+        dense.fillRange(0, product, -1);
+        for (var s = 0; s < occupied; s++) {
+          dense[((cbx[s] - minX) * dimY + (cby[s] - minY)) * dimZ +
+              (cbz[s] - minZ)] = s;
+        }
+        _dense = dense;
+        _minX = minX;
+        _minY = minY;
+        _minZ = minZ;
+        _dimX = dimX;
+        _dimY = dimY;
+        _dimZ = dimZ;
       }
     }
   }
 
   final Float32List positions;
   final double _inv;
-  final cells = <int, List<int>>{};
+  final _slotMap = <int, int>{};
+
+  /// Cell s occupies pts[start[s]..start[s+1]) in ascending point order;
+  /// slots are numbered in first-visit order.
+  late final Int32List start;
+  late final Int32List pts;
+  late final Int32List cbx;
+  late final Int32List cby;
+  late final Int32List cbz;
+  Int32List? _dense;
+  int _minX = 0, _minY = 0, _minZ = 0;
+  int _dimX = 0, _dimY = 0, _dimZ = 0;
+
+  int get occupied => cbx.length;
+
+  /// The slot of the cell containing grid coordinate (bx, by, bz), or
+  /// -1 when the cell is empty. Coordinates are clamped into the packed
+  /// key space first — a block probe at the grid border lands back on
+  /// the border cell, exactly as the packed-key arithmetic did.
+  int slotOf(int bx, int by, int bz) {
+    var x = bx + _gridOffset;
+    var y = by + _gridOffset;
+    var z = bz + _gridOffset;
+    if (x < 0) {
+      x = 0;
+    } else if (x > _gridMax) {
+      x = _gridMax;
+    }
+    if (y < 0) {
+      y = 0;
+    } else if (y > _gridMax) {
+      y = _gridMax;
+    }
+    if (z < 0) {
+      z = 0;
+    } else if (z > _gridMax) {
+      z = _gridMax;
+    }
+    final dense = _dense;
+    if (dense != null) {
+      final dx = x - _gridOffset - _minX;
+      if (dx < 0 || dx >= _dimX) return -1;
+      final dy = y - _gridOffset - _minY;
+      if (dy < 0 || dy >= _dimY) return -1;
+      final dz = z - _gridOffset - _minZ;
+      if (dz < 0 || dz >= _dimZ) return -1;
+      return dense[(dx * _dimY + dy) * _dimZ + dz];
+    }
+    return _slotMap[(x << 42) | (y << 21) | z] ?? -1;
+  }
 
   int keyOf(double x, double y, double z) {
     final bx = ((x * _inv).floor() + _gridOffset).clamp(0, _gridMax).toInt();
@@ -1455,9 +1587,11 @@ Uint8List? _statisticalOutlierMask(
     for (var dx = -1; dx <= 1; dx++) {
       for (var dy = -1; dy <= 1; dy++) {
         for (var dz = -1; dz <= 1; dz++) {
-          final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
-          if (list == null) continue;
-          for (final u in list) {
+          final s = grid.slotOf(bx + dx, by + dy, bz + dz);
+          if (s < 0) continue;
+          final end = grid.start[s + 1];
+          for (var i = grid.start[s]; i < end; i++) {
+            final u = grid.pts[i];
             if (u == v) continue;
             others++;
             final qx = positions[u * 3] - px;
@@ -1584,15 +1718,6 @@ Uint8List? _statisticalOutlierMask(
 
 /// Cell key from already-computed cell coordinates (the negative-offset
 /// shift must match [_PointGrid.keyOf]).
-int _packCoords(int bx, int by, int bz) {
-  const offset = 1 << 20;
-  const max = (1 << 21) - 1;
-  final x = (bx + offset).clamp(0, max).toInt();
-  final y = (by + offset).clamp(0, max).toInt();
-  final z = (bz + offset).clamp(0, max).toInt();
-  return (x << 42) | (y << 21) | z;
-}
-
 /// Points on a pipe-like cylinder, kept out of the planes. The detector
 /// marks locally CURVED cells, groups them into connected components and
 /// fits each component as a cylinder:
@@ -1651,21 +1776,25 @@ Uint8List? _detectPipeMask({
   // pipe run is made of — and silently starves the components above the
   // inlier gate; it also re-evaluates the dense cells' identical blocks
   // many times over.
-  final cellStride = (grid.cells.length / _pipeMarkBudget).ceil();
+  final cellStride = (grid.occupied / _pipeMarkBudget).ceil();
   var cellSeen = 0;
-  final cellMarked = <int>{};
-  for (final key in grid.cells.keys) {
+  final cellMarked = <int>[];
+  for (var s = 0; s < grid.occupied; s++) {
     if (cellSeen++ % cellStride != 0) continue;
-    final (bx, by, bz) = _unpackCoords(key);
+    final bx = grid.cbx[s];
+    final by = grid.cby[s];
+    final bz = grid.cbz[s];
     var mx = 0.0, my = 0.0, mz = 0.0, m = 0;
     var sxx = 0.0, sxy = 0.0, sxz = 0.0;
     var syy = 0.0, syz = 0.0, szz = 0.0;
     for (var dx = -1; dx <= 1; dx++) {
       for (var dy = -1; dy <= 1; dy++) {
         for (var dz = -1; dz <= 1; dz++) {
-          final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
-          if (list == null) continue;
-          for (final u in list) {
+          final ns = grid.slotOf(bx + dx, by + dy, bz + dz);
+          if (ns < 0) continue;
+          final end = grid.start[ns + 1];
+          for (var i = grid.start[ns]; i < end; i++) {
+            final u = grid.pts[i];
             if (exclude[u] != 0) continue;
             final qx = positions[u * 3];
             final qy = positions[u * 3 + 1];
@@ -1722,7 +1851,7 @@ Uint8List? _detectPipeMask({
     )) {
       continue;
     }
-    cellMarked.add(key);
+    cellMarked.add(s);
   }
   if (cellMarked.isEmpty) return null;
   final mask = Uint8List(count);
@@ -1739,22 +1868,28 @@ Uint8List? _detectPipeMask({
   // component is retried on the remainder — measured on two-pipes, where
   // both pipes share one component with the floor.
   final components = <List<int>>[];
-  final visited = <int>{};
+  final isMarked = Uint8List(grid.occupied);
+  for (final s in cellMarked) {
+    isMarked[s] = 1;
+  }
+  final visited = Uint8List(grid.occupied);
   for (final key in cellMarked) {
-    if (visited.contains(key)) continue;
+    if (visited[key] != 0) continue;
     final comp = <int>[key];
-    visited.add(key);
+    visited[key] = 1;
     final queue = <int>[key];
     while (queue.isNotEmpty) {
       final k = queue.removeLast();
-      final (bx, by, bz) = _unpackCoords(k);
+      final bx = grid.cbx[k];
+      final by = grid.cby[k];
+      final bz = grid.cbz[k];
       for (var dx = -1; dx <= 1; dx++) {
         for (var dy = -1; dy <= 1; dy++) {
           for (var dz = -1; dz <= 1; dz++) {
             if (dx == 0 && dy == 0 && dz == 0) continue;
-            final nk = _packCoords(bx + dx, by + dy, bz + dz);
-            if (!cellMarked.contains(nk) || visited.contains(nk)) continue;
-            visited.add(nk);
+            final nk = grid.slotOf(bx + dx, by + dy, bz + dz);
+            if (nk < 0 || isMarked[nk] == 0 || visited[nk] != 0) continue;
+            visited[nk] = 1;
             comp.add(nk);
             queue.add(nk);
           }
@@ -1776,7 +1911,9 @@ Uint8List? _detectPipeMask({
     while (accepted < o.pipeMaxCylinders) {
       final members = <int>[];
       for (final key in comp) {
-        for (final u in grid.cells[key] ?? const <int>[]) {
+        final end = grid.start[key + 1];
+        for (var i = grid.start[key]; i < end; i++) {
+          final u = grid.pts[i];
           if (exclude[u] == 0 && mask[u] == 0) members.add(u);
         }
       }
@@ -1784,12 +1921,15 @@ Uint8List? _detectPipeMask({
       final seedStride = math.max(1, comp.length ~/ _pipeSeedsPerComponent);
       _CylinderFit? best;
       for (var s = 0; s < comp.length; s += seedStride) {
-        final (bx, by, bz) = _unpackCoords(comp[s]);
+        final seed = comp[s];
         // Seed block: the 27 cells around the seed cell. Its position
         // PCA gives the local pipe axis (the block is elongated along
         // the run); its channel normals' covariance pole gives the same
         // axis for curved surfaces even where the block carries
         // attached-plane points.
+        final bx = grid.cbx[seed];
+        final by = grid.cby[seed];
+        final bz = grid.cbz[seed];
         final block = <int>[];
         var nrmxx = 0.0, nrmxy = 0.0, nrmxz = 0.0;
         var nrmyy = 0.0, nrmyz = 0.0, nrmzz = 0.0;
@@ -1798,10 +1938,11 @@ Uint8List? _detectPipeMask({
         for (var dx = -1; dx <= 1; dx++) {
           for (var dy = -1; dy <= 1; dy++) {
             for (var dz = -1; dz <= 1; dz++) {
-              final list =
-                  grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
-              if (list == null) continue;
-              for (final u in list) {
+              final ns = grid.slotOf(bx + dx, by + dy, bz + dz);
+              if (ns < 0) continue;
+              final end = grid.start[ns + 1];
+              for (var i = grid.start[ns]; i < end; i++) {
+                final u = grid.pts[i];
                 if (exclude[u] != 0 || mask[u] != 0) continue;
                 block.add(u);
                 mx += positions[u * 3];
@@ -1958,9 +2099,11 @@ bool _isCornerCell(
   for (var dx = -1; dx <= 1; dx++) {
     for (var dy = -1; dy <= 1; dy++) {
       for (var dz = -1; dz <= 1; dz++) {
-        final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
-        if (list == null) continue;
-        for (final u in list) {
+        final s = grid.slotOf(bx + dx, by + dy, bz + dz);
+        if (s < 0) continue;
+        final end = grid.start[s + 1];
+        for (var i = grid.start[s]; i < end; i++) {
+          final u = grid.pts[i];
           if (exclude[u] != 0) continue;
           final len = normalLen[u];
           if (!(len > _normalLengthEpsilon)) continue;
@@ -2020,15 +2163,6 @@ bool _isCornerCell(
     if (dot.abs() < _pipeCornerSplitDotMin) return false;
   }
   return true;
-}
-
-(int, int, int) _unpackCoords(int key) {
-  const offset = 1 << 20;
-  return (
-    (key >> 42) - offset,
-    ((key >> 21) & ((1 << 21) - 1)) - offset,
-    (key & ((1 << 21) - 1)) - offset,
-  );
 }
 
 /// Distance of point [m] from the axis line through [centre] with
@@ -2314,9 +2448,8 @@ _CylinderFit _fitCylinder(
   final centre = seedCentre == null
       ? Vector3(cx, cy, cz)
       : Vector3(seedCentre.x, seedCentre.y, seedCentre.z);
-  final maxCentreShift = seedCentre == null
-      ? double.infinity
-      : _pipeCentreClampMeters;
+  final maxCentreShift =
+      seedCentre == null ? double.infinity : _pipeCentreClampMeters;
   var radius = 0.0;
   var prevShift = double.infinity;
   for (var pass = 0; pass < _pipeCentrePasses; pass++) {
@@ -2715,8 +2848,7 @@ Float64List _planifySampleOffsets(_NormalSamples samples, PlaneFitOptions o) {
     mx /= len;
     my /= len;
     mz /= len;
-    offsets[t] =
-        mx * pos[t * 3] + my * pos[t * 3 + 1] + mz * pos[t * 3 + 2];
+    offsets[t] = mx * pos[t * 3] + my * pos[t * 3 + 1] + mz * pos[t * 3 + 2];
   }
   return offsets;
 }
@@ -2930,10 +3062,11 @@ List<_Seed> _seedsFromSamples(
     // Split the bin's signed offsets into surfaces: one noisy plane's own
     // spread stays within a couple of distance bands, distinct parallel
     // surfaces lie further apart. Ascending scan → deterministic clusters.
-    final order = members[bin]..sort((a, b) {
-      final c = offsets[a].compareTo(offsets[b]);
-      return c != 0 ? c : a.compareTo(b);
-    });
+    final order = members[bin]
+      ..sort((a, b) {
+        final c = offsets[a].compareTo(offsets[b]);
+        return c != 0 ? c : a.compareTo(b);
+      });
     var start = 0;
     for (var i = 1; i <= order.length; i++) {
       if (i < order.length &&
@@ -3030,8 +3163,10 @@ bool _seedDuplicatesRegion(_Seed seed, List<_Region> regions, double band) {
     final dot = seed.normal.dot(r.normal);
     if (dot.abs() < cosMerge) continue;
     final c = r.centroid;
-    final gap = (seed.normal.x * c.x + seed.normal.y * c.y +
-                seed.normal.z * c.z - seed.d) -
+    final gap = (seed.normal.x * c.x +
+            seed.normal.y * c.y +
+            seed.normal.z * c.z -
+            seed.d) -
         (r.normal.x * c.x + r.normal.y * c.y + r.normal.z * c.z - r.d);
     if (gap.abs() < band) return true;
   }
@@ -3072,7 +3207,8 @@ List<int> _assignOwner(
     final vy = normals[v * 3 + 1];
     final vz = normals[v * 3 + 2];
     final vl = normalLen[v];
-    final isFeature = featureMask != null && featureBand > 0 && featureMask[v] != 0;
+    final isFeature =
+        featureMask != null && featureBand > 0 && featureMask[v] != 0;
     final vBand = isFeature ? featureBand : band;
     // Feature points carry no normal — the gate cannot apply to them.
     final testNormal = !isFeature && vl > _normalLengthEpsilon;
@@ -3257,8 +3393,8 @@ List<int> _polishTieBoundary(
     var bestSeed = current;
     var bestDot = -1.0;
     final ownN = seeds[current].normal;
-    final ownA = (ownN.x * px + ownN.y * py + ownN.z * pz - seeds[current].d)
-        .abs();
+    final ownA =
+        (ownN.x * px + ownN.y * py + ownN.z * pz - seeds[current].d).abs();
     if (ownA <= nearest + tie) {
       bestDot = ((vx * ownN.x + vy * ownN.y + vz * ownN.z) / vl).abs();
     } else {
@@ -3647,8 +3783,7 @@ int _demoteInconsistentSurfaces(
       // the keeper's surface. Its plane must be near the keeper's plane
       // (angle and distance; a tilted patch rides one edge on the floor)
       // and its points must lie within the keeper's footprint.
-      if (m.meshInliers >
-          keeper.meshInliers * surfacePatchMaxInlierShare) {
+      if (m.meshInliers > keeper.meshInliers * surfacePatchMaxInlierShare) {
         continue;
       }
       final planeGap = _planeDistanceOf(keeper.region, m.region.centroid);
@@ -3685,9 +3820,7 @@ bool _liesWithinFootprint(
   Float32List positions,
   double voxel,
 ) {
-  final ids = patch.verts.isNotEmpty
-      ? patch.verts
-      : const <int>[];
+  final ids = patch.verts.isNotEmpty ? patch.verts : const <int>[];
   if (ids.isEmpty && patch.outline.isEmpty) return false;
   var inside = 0;
   var total = 0;
@@ -3987,7 +4120,12 @@ List<int> _simplifyLoop(
       final b = pts[i];
       final next = pts[(i + 1) % n];
       final dist = _pointSegmentDistance(
-        xs[b], ys[b], xs[prev], ys[prev], xs[next], ys[next],
+        xs[b],
+        ys[b],
+        xs[prev],
+        ys[prev],
+        xs[next],
+        ys[next],
       );
       if (dist < bestD) {
         bestD = dist;
@@ -4328,8 +4466,8 @@ List<(double, double)>? _rectilinearWallOutline({
   } // sanity: not beyond the hull
   if (area > hullArea * (1.0 - wallOutlineMinNotchFraction)) {
     {
-    return null;
-  } // no genuine notch: the hull is already the tight outline
+      return null;
+    } // no genuine notch: the hull is already the tight outline
   }
   var outsidePoints = 0;
   final grace = 1.5 * math.max(cellU, cellV);
@@ -4412,14 +4550,11 @@ List<(double, double)>? _simplifyRectilinear(
       if (e1 == null || e2 == null || e3 == null) return null;
       if (!(e1.$1 == e3.$1 && e1.$2 == e3.$2)) continue; // ends not parallel
       if (e1.$1 == e2.$1 && e1.$2 == e2.$2) continue; // jog not perpendicular
-      final jogLen =
-          e2.$1 != 0 ? (c.$1 - b.$1).abs() : (c.$2 - b.$2).abs();
+      final jogLen = e2.$1 != 0 ? (c.$1 - b.$1).abs() : (c.$2 - b.$2).abs();
       if (jogLen > snap) continue;
       if (m - 2 < 4) continue;
-      final len1 =
-          e1.$1 != 0 ? (b.$1 - a.$1).abs() : (b.$2 - a.$2).abs();
-      final len3 =
-          e3.$1 != 0 ? (dP.$1 - c.$1).abs() : (dP.$2 - c.$2).abs();
+      final len1 = e1.$1 != 0 ? (b.$1 - a.$1).abs() : (b.$2 - a.$2).abs();
+      final len3 = e3.$1 != 0 ? (dP.$1 - c.$1).abs() : (dP.$2 - c.$2).abs();
       // Snap the shorter parallel edge's far endpoint onto the longer
       // edge's line: keepFirstLine → dP moves onto a's line; else a moves
       // onto dP's line. Both moves run along the jog axis, so every edge
@@ -4601,7 +4736,12 @@ void _mergeDuplicateWalls(
   while (mergedAny) {
     mergedAny = false;
     for (var i = 0; i < regions.length && !mergedAny; i++) {
-      if (!_isWallCandidateForMerge(regions[i], o, lowerQuarter, upperQuarter)) {
+      if (!_isWallCandidateForMerge(
+        regions[i],
+        o,
+        lowerQuarter,
+        upperQuarter,
+      )) {
         continue;
       }
       for (var j = i + 1; j < regions.length; j++) {
@@ -4619,8 +4759,8 @@ void _mergeDuplicateWalls(
         final mx = (a.centroid.x + b.centroid.x) / 2;
         final my = (a.centroid.y + b.centroid.y) / 2;
         final mz = (a.centroid.z + b.centroid.z) / 2;
-        final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d)
-            .abs();
+        final gap =
+            (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d).abs();
         if (gap >= duplicateMaxGapMeters) continue;
         final overlaps = _outlinesTouch(a, b, o.voxelSizeMeters) ||
             _inPlaneOverlapFraction(a, b) >= thickWallMinOverlapFraction;
@@ -4683,7 +4823,9 @@ _Region? _uniteRegions(
   } else {
     keep = a.verts.length >= b.verts.length ? a : b;
   }
-  final union = List<int>.of(a.verts)..addAll(b.verts)..sort();
+  final union = List<int>.of(a.verts)
+    ..addAll(b.verts)
+    ..sort();
   final fit = weightedPlaneFit(positions, union);
   Vector3 normal;
   double d;
@@ -4775,8 +4917,9 @@ bool? _mergeRule(
   final dot = a.normal.dot(b.normal);
   final bothCeiling = _isCeilingCandidate(a, cosCeiling, midHeight) &&
       _isCeilingCandidate(b, cosCeiling, midHeight);
-  final bothBand = _isBandCeilingCandidate(a, cosBandCeiling, ceilingBandBottomY) &&
-      _isBandCeilingCandidate(b, cosBandCeiling, ceilingBandBottomY);
+  final bothBand =
+      _isBandCeilingCandidate(a, cosBandCeiling, ceilingBandBottomY) &&
+          _isBandCeilingCandidate(b, cosBandCeiling, ceilingBandBottomY);
   final ceilingPair = (bothCeiling && dot.abs() >= cosCeiling) ||
       (bothBand && dot.abs() >= cosBandCeiling);
   // A WIDER angle gate is a SMALLER cosine floor: a ceiling pair has
@@ -4792,8 +4935,7 @@ bool? _mergeRule(
   final mx = (a.centroid.x + b.centroid.x) / 2;
   final my = (a.centroid.y + b.centroid.y) / 2;
   final mz = (a.centroid.z + b.centroid.z) / 2;
-  final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d)
-      .abs();
+  final gap = (a.normal.x * mx + a.normal.y * my + a.normal.z * mz - a.d).abs();
   if (gap < band) {
     return _outlinesTouch(a, b, o.voxelSizeMeters) ? false : null;
   }
@@ -4872,8 +5014,7 @@ double _foldGap(_Region a, _Region b) {
   var minAbs = double.infinity;
   for (final p in b.outline) {
     final sd =
-        (a.normal.x * p.x + a.normal.y * p.y + a.normal.z * p.z - a.d)
-            .abs();
+        (a.normal.x * p.x + a.normal.y * p.y + a.normal.z * p.z - a.d).abs();
     if (sd < minAbs) minAbs = sd;
   }
   return minAbs;
@@ -4912,7 +5053,9 @@ double _inPlaneOverlapFraction(_Region a, _Region b) {
 /// every side. The hull's AABB is the inliers' AABB.
 bool _outlinesTouch(_Region a, _Region b, double voxel) {
   var aMinX = double.infinity, aMinY = double.infinity, aMinZ = double.infinity;
-  var aMaxX = -double.infinity, aMaxY = -double.infinity, aMaxZ = -double.infinity;
+  var aMaxX = -double.infinity,
+      aMaxY = -double.infinity,
+      aMaxZ = -double.infinity;
   for (final p in a.outline) {
     if (p.x < aMinX) aMinX = p.x;
     if (p.y < aMinY) aMinY = p.y;
@@ -4922,7 +5065,9 @@ bool _outlinesTouch(_Region a, _Region b, double voxel) {
     if (p.z > aMaxZ) aMaxZ = p.z;
   }
   var bMinX = double.infinity, bMinY = double.infinity, bMinZ = double.infinity;
-  var bMaxX = -double.infinity, bMaxY = -double.infinity, bMaxZ = -double.infinity;
+  var bMaxX = -double.infinity,
+      bMaxY = -double.infinity,
+      bMaxZ = -double.infinity;
   for (final p in b.outline) {
     if (p.x < bMinX) bMinX = p.x;
     if (p.y < bMinY) bMinY = p.y;
@@ -4970,7 +5115,10 @@ bool _outlinesTouch(_Region a, _Region b, double voxel) {
 /// than three finite heights remain to trim within (the caller's raw
 /// bounds then stand in). The sort is O(n log n) over the mesh's vertices
 /// once per fit.
-(double?, double?) _trimmedHeightBounds(Float32List positions, double fraction) {
+(double?, double?) _trimmedHeightBounds(
+  Float32List positions,
+  double fraction,
+) {
   final ys = <double>[];
   final n = positions.length ~/ 3;
   for (var v = 0; v < n; v++) {
@@ -5353,8 +5501,7 @@ Float32List _estimatePointNormals(
 
   final stride = pointCount <= _pointNormalMaxEstimates
       ? 1
-      : (pointCount + _pointNormalMaxEstimates - 1) ~/
-          _pointNormalMaxEstimates;
+      : (pointCount + _pointNormalMaxEstimates - 1) ~/ _pointNormalMaxEstimates;
   final candidates = <int>[];
   for (var v = 0; v < pointCount; v += stride) {
     final px = positions[v * 3];
@@ -5389,9 +5536,8 @@ Float32List _estimatePointNormals(
     // Canonical sign: the dominant-axis component points positive, so a
     // planar surface's normals all land in the same histogram face.
     final ax = n.x.abs(), ay = n.y.abs(), az = n.z.abs();
-    final positive = (ax >= ay && ax >= az)
-        ? n.x >= 0
-        : (ay >= az ? n.y >= 0 : n.z >= 0);
+    final positive =
+        (ax >= ay && ax >= az) ? n.x >= 0 : (ay >= az ? n.y >= 0 : n.z >= 0);
     normals[v * 3] = positive ? n.x : -n.x;
     normals[v * 3 + 1] = positive ? n.y : -n.y;
     normals[v * 3 + 2] = positive ? n.z : -n.z;
