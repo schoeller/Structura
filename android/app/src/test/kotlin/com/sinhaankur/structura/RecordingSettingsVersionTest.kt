@@ -17,8 +17,9 @@ import java.nio.ByteOrder
  * [CaptureSettings.distanceWeightStartMeters],
  * [CaptureSettings.distanceWeightEndMeters],
  * [CaptureSettings.distanceWeightFloor]) round-trip through the settings
- * block, every older version still reads (with today's defaults for the
- * fields it predates), and the version 4 gate settings keep round-tripping.
+ * block (on AND off), every older version still reads — the fields it
+ * predates as today's defaults, with the weight OFF because those captures
+ * ran at full weight — and the version 4 gate settings keep round-tripping.
  */
 class RecordingSettingsVersionTest {
 
@@ -183,6 +184,51 @@ class RecordingSettingsVersionTest {
     }
 
     @Test
+    fun theWeightOnRoundTripsExactlyWhatWasWritten() {
+        val file = tempRecording("structura-settings-v5-roundtrip-on")
+        try {
+            // The companion round trip writes the weight OFF; this one keeps
+            // it ON with a non-default band, so a reader that answered the
+            // defaults could satisfy neither test.
+            val onNonDefault = CaptureSettings(
+                modeLabel = "settings-v5-on",
+                distanceWeightEnabled = true,
+                distanceWeightStartMeters = 4.5f,
+                distanceWeightEndMeters = 7f,
+                distanceWeightFloor = 0.5f,
+            )
+            val packets = listOf(
+                wallPacket(onNonDefault, 1_000_000_000L, 200),
+                wallPacket(onNonDefault, 1_033_000_000L, 200),
+            )
+            RecordingWriter(file.absolutePath).use { w ->
+                w.writeSettings(onNonDefault)
+                packets.forEach { w.append(it) }
+            }
+            val data = RecordingReader.read(file.absolutePath)
+            val s = data.settings
+            assertEquals(onNonDefault.modeLabel, s.modeLabel)
+            assertEquals(true, s.distanceWeightEnabled)
+            assertEquals(onNonDefault.distanceWeightStartMeters,
+                s.distanceWeightStartMeters, 0f)
+            assertEquals(onNonDefault.distanceWeightEndMeters,
+                s.distanceWeightEndMeters, 0f)
+            assertEquals(onNonDefault.distanceWeightFloor,
+                s.distanceWeightFloor, 0f)
+            // The band values are NON-default, so the equality above cannot
+            // be satisfied by the reader falling back to the defaults.
+            val defaults = CaptureSettings()
+            assertTrue(defaults.distanceWeightStartMeters != s.distanceWeightStartMeters)
+            assertTrue(defaults.distanceWeightEndMeters != s.distanceWeightEndMeters)
+            assertTrue(defaults.distanceWeightFloor != s.distanceWeightFloor)
+            assertEquals(2, data.packets.size)
+            assertTrue(!data.truncated)
+        } finally {
+            cleanup(file)
+        }
+    }
+
+    @Test
     fun theSevenFusionSettingsRoundTrip() {
         val file = tempRecording("structura-settings-v4-roundtrip")
         try {
@@ -260,11 +306,18 @@ class RecordingSettingsVersionTest {
         }
     }
 
-    /** A synthetic version 3 settings block: the layout before version 4
-     *  appended the fusion gate settings. */
-    private fun writeV3Recording(file: File, settings: CaptureSettings) {
+    /**
+     * A synthetic legacy settings block carrying exactly the fields [version]
+     * defines: version 3 stops before version 4's fusion gate settings, and
+     * version 4 stops before version 5's distance weight — the layouts the
+     * writers of those days produced.
+     */
+    private fun writeLegacyRecording(file: File, version: Int, settings: CaptureSettings) {
         val mode = settings.modeLabel.toByteArray(Charsets.UTF_8)
-        val fields = ByteBuffer.allocate(mode.size + 47).order(ByteOrder.LITTLE_ENDIAN)
+        val v4 = version >= Recording.VERSION_4
+        val fields = ByteBuffer
+            .allocate(mode.size + if (v4) 69 else 47)
+            .order(ByteOrder.LITTLE_ENDIAN)
         fields.putInt(mode.size).put(mode)
         fields.putFloat(settings.voxelSizeMeters)
         fields.putFloat(settings.minDepthMeters)
@@ -279,9 +332,18 @@ class RecordingSettingsVersionTest {
         fields.putFloat(settings.edgeWeight)
         fields.put(0) // RAY_BAND
         fields.putInt(settings.liveSnapshotFrames)
+        if (v4) {
+            fields.putFloat(settings.edgeThresholdRelative)
+            fields.putFloat(settings.edgeThresholdMinMeters)
+            fields.putFloat(settings.missingConfidenceWeight)
+            fields.put((if (settings.rejectStalePoseDepthPairs) 1 else 0).toByte())
+            fields.put((if (settings.confidenceMode == ConfidenceMode.SOFT) 1 else 0).toByte())
+            fields.putFloat(settings.confidenceSoftExponent)
+            fields.putFloat(settings.confidenceSoftFloor)
+        }
         val body = ByteBuffer.allocate(12 + fields.position() + 4).order(ByteOrder.LITTLE_ENDIAN)
         body.putInt(Recording.MAGIC)
-        body.putInt(Recording.VERSION_3)
+        body.putInt(version)
         body.putInt(fields.position())
         body.put(fields.array())
         body.putInt(Recording.FOOTER)
@@ -292,14 +354,18 @@ class RecordingSettingsVersionTest {
     fun version3BlockStillReadsWithTodaysDefaultsForTheLaterFields() {
         val file = tempRecording("structura-settings-v3-legacy")
         try {
-            writeV3Recording(file, CaptureSettings(modeLabel = "legacy-v3", liveSnapshotFrames = 7))
+            writeLegacyRecording(
+                file, Recording.VERSION_3,
+                CaptureSettings(modeLabel = "legacy-v3", liveSnapshotFrames = 7))
             val data = RecordingReader.read(file.absolutePath)
             val s = data.settings
             assertTrue(data.packets.isEmpty())
             assertTrue(!data.truncated)
             assertEquals("legacy-v3", s.modeLabel)
             assertEquals("the version 3 field it does carry", 7, s.liveSnapshotFrames)
-            // …and the version 4/5 fields as today's defaults.
+            // …the version 4 fields as today's defaults, and the version 5
+            // band as the defaults with the weight OFF: a pre-v5 recording
+            // was captured at full weight, so replay must not discount.
             val defaults = CaptureSettings()
             assertEquals(defaults.edgeThresholdRelative, s.edgeThresholdRelative, 0f)
             assertEquals(defaults.edgeThresholdMinMeters, s.edgeThresholdMinMeters, 0f)
@@ -308,7 +374,38 @@ class RecordingSettingsVersionTest {
             assertEquals(defaults.confidenceMode, s.confidenceMode)
             assertEquals(defaults.confidenceSoftExponent, s.confidenceSoftExponent, 0f)
             assertEquals(defaults.confidenceSoftFloor, s.confidenceSoftFloor, 0f)
-            assertEquals(defaults.distanceWeightEnabled, s.distanceWeightEnabled)
+            assertEquals(false, s.distanceWeightEnabled)
+            assertEquals(defaults.distanceWeightStartMeters, s.distanceWeightStartMeters, 0f)
+            assertEquals(defaults.distanceWeightEndMeters, s.distanceWeightEndMeters, 0f)
+            assertEquals(defaults.distanceWeightFloor, s.distanceWeightFloor, 0f)
+        } finally {
+            cleanup(file)
+        }
+    }
+
+    @Test
+    fun version4BlockReadsWithTheWeightOffAndTheBandDefaults() {
+        val file = tempRecording("structura-settings-v4-legacy")
+        try {
+            writeLegacyRecording(
+                file, Recording.VERSION_4,
+                CaptureSettings(
+                    modeLabel = "legacy-v4",
+                    liveSnapshotFrames = 9,
+                    confidenceSoftExponent = 2f))
+            val data = RecordingReader.read(file.absolutePath)
+            val s = data.settings
+            assertTrue(data.packets.isEmpty())
+            assertTrue(!data.truncated)
+            assertEquals("legacy-v4", s.modeLabel)
+            assertEquals("the version 4 fields it does carry", 9, s.liveSnapshotFrames)
+            assertEquals(2f, s.confidenceSoftExponent, 0f)
+            // The weight did not exist when this recording was written: it
+            // was captured at FULL weight, so the reader must answer OFF
+            // (never today's enabled default) with the band at the shared
+            // defaults — that is the recipe the capture actually applied.
+            assertEquals(false, s.distanceWeightEnabled)
+            val defaults = CaptureSettings()
             assertEquals(defaults.distanceWeightStartMeters, s.distanceWeightStartMeters, 0f)
             assertEquals(defaults.distanceWeightEndMeters, s.distanceWeightEndMeters, 0f)
             assertEquals(defaults.distanceWeightFloor, s.distanceWeightFloor, 0f)

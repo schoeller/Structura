@@ -1110,6 +1110,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
         edgeThresholdRelative = (call.argument<Any>("edgeThresholdRelative") as? Number)?.toFloat(),
         edgeThresholdMinMeters = (call.argument<Any>("edgeThresholdMinMeters") as? Number)?.toFloat(),
         missingConfidenceWeight = (call.argument<Any>("missingConfidenceWeight") as? Number)?.toFloat(),
+        distanceWeightEnabled = (call.argument<Any>("distanceWeightEnabled") as? Boolean),
+        distanceWeightStartMeters = (call.argument<Any>("distanceWeightStartMeters") as? Number)?.toFloat(),
+        distanceWeightEndMeters = (call.argument<Any>("distanceWeightEndMeters") as? Number)?.toFloat(),
+        distanceWeightFloor = (call.argument<Any>("distanceWeightFloor") as? Number)?.toFloat(),
         rejectStalePoseDepthPairs = (call.argument<Any>("rejectStalePoseDepthPairs") as? Boolean),
     )
     Thread {
