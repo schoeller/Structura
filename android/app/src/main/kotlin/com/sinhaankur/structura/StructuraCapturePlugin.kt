@@ -1590,8 +1590,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
   /** Progress from the fusion worker (main thread, throttled by the worker).
    *  Carries the milestone-8 counters: acquired/fresh/submitted/integrated/
    *  dropped/failed, queue latency, voxel state, per-stage timings. The map
-   *  itself is built by the pure [ProgressEventBuilder] — with the
-   *  `liveVectorize` flag OFF it is byte-for-byte the historical event. */
+   *  itself is built by the pure [ProgressEventBuilder] — the historical
+   *  keys in their historical order, then the `walkPathXZ`/`gridExtentMeters`
+   *  mini-map keys appended; with the `liveVectorize` flag OFF no `live*`
+   *  keys are ever added. */
   override fun onProgress(
       coverage: Double,
       vertexCount: Int,
