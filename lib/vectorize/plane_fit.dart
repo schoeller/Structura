@@ -3172,7 +3172,11 @@ List<int> _polishTieBoundary(
       if (s == bestSeed) continue;
       final n = seeds[s].normal;
       final a = (n.x * px + n.y * py + n.z * pz - seeds[s].d).abs();
-      if (a > nearest + tie) continue;
+      // The tie window never widens the band: with the nearest candidate
+      // close to the band's edge, nearest + tie can exceed the band by up
+      // to `tie` — a seed outside every seed's reach must not take the
+      // vertex through the tie window.
+      if (a > nearest + tie || a > band) continue;
       final dot = ((vx * n.x + vy * n.y + vz * n.z) / vl).abs();
       if (dot < o.normalDotThreshold) continue;
       if (dot > bestDot + _assignTieAxisMargin) {
