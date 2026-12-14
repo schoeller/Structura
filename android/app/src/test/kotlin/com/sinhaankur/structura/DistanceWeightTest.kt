@@ -8,8 +8,8 @@ import org.junit.Test
  * The distance weight (distant Android depth counts less): the pure factor
  * [CaptureSettings.distanceWeightScale], the switches that restore the old
  * behaviour, the presets' relationship to it, and the integration-level
- * discount on a far wall (same wall, same confidence — the deeper grid's
- * mean voxel weight drops by exactly the factor).
+ * discount on a far wall (the same wall fused with the weight on and off —
+ * every voxel weighs exactly the factor less).
  *
  * The numbers (full weight to 3 m, linear to a 0.25 floor at 6 m) follow the
  * measured confidence collapse on three STR1 recordings
@@ -125,19 +125,28 @@ class DistanceWeightTest {
         )
     }
 
-    /** Mean voxel weight after fusing ONE wall frame into a fresh grid. */
-    private fun meanVoxelWeight(z: Float): Float {
-        val grid = TsdfGrid(s())
-        grid.integrate(wallPacket(grid, z, conf = 200, ts = 1L))
-        assertTrue("voxels inserted", grid.voxels.isNotEmpty())
-        return grid.voxels.values.map { it.weight }.average().toFloat()
-    }
-
+    /**
+     * The same far wall (4.5 m: halfway through the 3–6 m band, factor
+     * 0.625) fused once with the distance weight on and once with it off.
+     * The weight scales every observation and so every voxel's weight; it
+     * never moves a voxel, so the two grids hold the same keys and each
+     * voxel weighs exactly the factor less. (A NEAR wall is no reference:
+     * at 1 m the 2 cm pixel pitch lands several rays in one 3 cm voxel and
+     * their weights add, at 4.5 m about one ray does.)
+     */
     @Test
     fun aFarWallWeighsExactlyTheFactorLess() {
-        val near = meanVoxelWeight(1f)   // scale 1
-        val far = meanVoxelWeight(4.5f)  // scale 0.625
-        assertEquals(0.625f, far / near, 0.02f)
+        val on = TsdfGrid(s())
+        val off = TsdfGrid(s(enabled = false))
+        on.integrate(wallPacket(on, 4.5f, conf = 200, ts = 1L))   // scale 0.625
+        off.integrate(wallPacket(off, 4.5f, conf = 200, ts = 1L)) // scale 1
+        assertTrue("voxels inserted", on.voxels.isNotEmpty())
+        assertEquals("the weight scales observations, it never moves a voxel",
+            off.voxels.keys, on.voxels.keys)
+        for ((key, v) in on.voxels) {
+            val full = off.voxels.getValue(key).weight
+            assertEquals("voxel $key", 0.625f * full, v.weight, 1e-5f * maxOf(1f, full))
+        }
     }
 
     @Test
