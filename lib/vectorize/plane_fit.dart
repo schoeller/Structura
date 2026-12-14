@@ -415,6 +415,11 @@ const int _pointNormalMinNeighbours = 3;
 /// device-tested.
 const int _outlierRemovalMinPoints = 500;
 
+/// Initial backing length of a [_NormalSamples] array (doubles, not
+/// samples — three per sample). Capacity doubling grows past this
+/// immediately; it only skips the first couple of reallocations.
+const int _normalSamplesInitialCapacity = 256;
+
 /// Cell edge of the pre-fit exclusion grid, in voxels. Three keeps the
 /// 27-cell neighbourhood wide enough to hold the neighbour budget on a
 /// 400 pts/m² surface (the sparsest measured scene). Unvalidated until
@@ -2933,10 +2938,21 @@ _NormalSamples _unclaimedNormalSamples(
 
 /// Flat, growable (position, unit normal) sample list.
 class _NormalSamples {
-  final positions = <double>[];
-  final normals = <double>[];
+  /// Flat unboxed backing instead of growable [List<double]: each [add]
+  /// boxed six doubles into heap boxes — profiled at 10–24% of the whole
+  /// fit across the seeding stages. A Float64List holds the identical
+  /// 64-bit values unboxed, and capacity doubling preserves the append
+  /// order, so every indexed read sees the same sequence of the same
+  /// values. [positions] and [normals] expose the live backing for the
+  /// consumers' indexed walks; no consumer holds a reference across an
+  /// [add] (both arrays are only read once building is done).
+  Float64List _positions = Float64List(_normalSamplesInitialCapacity);
+  Float64List _normals = Float64List(_normalSamplesInitialCapacity);
+  int _n = 0;
 
-  int get count => positions.length ~/ 3;
+  int get count => _n;
+  Float64List get positions => _positions;
+  Float64List get normals => _normals;
 
   void add(
     double px,
@@ -2946,14 +2962,22 @@ class _NormalSamples {
     double ny,
     double nz,
   ) {
-    positions
-      ..add(px)
-      ..add(py)
-      ..add(pz);
-    normals
-      ..add(nx)
-      ..add(ny)
-      ..add(nz);
+    if (_n * 3 + 3 > _positions.length) {
+      final p = Float64List(_positions.length * 2);
+      p.setRange(0, _positions.length, _positions);
+      _positions = p;
+      final q = Float64List(_normals.length * 2);
+      q.setRange(0, _normals.length, _normals);
+      _normals = q;
+    }
+    final i = _n * 3;
+    _positions[i] = px;
+    _positions[i + 1] = py;
+    _positions[i + 2] = pz;
+    _normals[i] = nx;
+    _normals[i + 1] = ny;
+    _normals[i + 2] = nz;
+    _n++;
   }
 }
 
