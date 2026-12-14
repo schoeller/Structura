@@ -483,10 +483,21 @@ const double _assignTieAxisMargin = 0.002;
 /// until device-tested.
 const int _pipeMinInliers = 150;
 
-/// Cells are marked from a strided sample of at most this many points
-/// (the 27-cell block covariance is O(block size) per sampled point).
-/// Unvalidated until device-tested.
-const int _pipeMarkBudget = 40000;
+/// Occupied cells the curved-cell marking evaluates at most — beyond the
+/// budget the occupied cells stride, each selected cell is read exactly
+/// once with its full 27-cell block. The budget is a CELL count, not a
+/// point count: marking, connectivity and trials are all per cell, so the
+/// mark's completeness is bounded by the scene's area (≈ 486 m² of surface
+/// at the 0.09 m default cell), not by the cloud's point count. The
+/// measured scenes top out at 43 205 occupied cells (deep-wide,
+/// 349 659 usable points) and mark completely, at the same block-walk cost
+/// the previous 40 000-point stride paid — which re-read dense cells'
+/// identical blocks many times over and still left a third of deep-wide's
+/// cells unevaluated. A scene with more occupied cells than the budget
+/// strides and can miss thin structures silently — fail-safe (no false
+/// exclusion), and the ceiling is deliberate. Unvalidated until
+/// device-tested.
+const int _pipeMarkBudget = 60000;
 
 /// A block must hold at least this many points for its cell to be markable
 /// — below it the eigenvalues are noise. Unvalidated until device-tested.
@@ -1578,22 +1589,25 @@ Uint8List? _detectPipeMask({
   if (usable < 2 * _pipeMinInliers) return null;
 
   // Curved-cell marks: a pipe's block has a circular cross-section
-  // (λ2 ≈ λ3); every plane, wall corner and L-junction is flat (λ2 ≥ 10·λ3
-  // — λ3 is the surface thickness). Trials anchor only in marked cells, so
-  // plane/corner pairs never spawn trials at all.
-  final markStride = math.max(1, usable ~/ _pipeMarkBudget);
+  // (λ2 ≈ λ3); every plane, wall corner and L-junction is flat (λ3 is the
+  // surface thickness and λ2 the in-plane spread, so their λ2/λ3 lands
+  // orders of magnitude above the [_pipeCurvedRatio] gate). Trials anchor
+  // only in marked cells, so plane/corner pairs never spawn trials at all.
+  //
+  // Marks are per CELL — connectivity, seed fits and trials all run per
+  // cell — so the budget strides over OCCUPIED CELLS, not points: every
+  // selected cell is evaluated exactly once against its full 27-cell
+  // block. A per-point stride skips a cell as soon as its population
+  // drops under the stride — exactly the sparsely-populated cells a thin
+  // pipe run is made of — and silently starves the components above the
+  // inlier gate; it also re-evaluates the dense cells' identical blocks
+  // many times over.
+  final cellStride = (grid.cells.length / _pipeMarkBudget).ceil();
+  var cellSeen = 0;
   final cellMarked = <int>{};
-  var seenMark = 0;
-  for (var v = 0; v < count; v++) {
-    if (exclude[v] != 0) continue;
-    seenMark++;
-    if (seenMark % markStride != 0) continue;
-    final px = positions[v * 3];
-    final py = positions[v * 3 + 1];
-    final pz = positions[v * 3 + 2];
-    final bx = (px / cell).floor();
-    final by = (py / cell).floor();
-    final bz = (pz / cell).floor();
+  for (final key in grid.cells.keys) {
+    if (cellSeen++ % cellStride != 0) continue;
+    final (bx, by, bz) = _unpackCoords(key);
     var mx = 0.0, my = 0.0, mz = 0.0, m = 0;
     var sxx = 0.0, sxy = 0.0, sxz = 0.0;
     var syy = 0.0, syz = 0.0, szz = 0.0;
@@ -1640,8 +1654,9 @@ Uint8List? _detectPipeMask({
       czz,
     );
     // Rod: circular cross-section → λ2 ≈ λ3. Plane / L-junction: λ3 is
-    // the surface thickness, λ2 the in-plane spread → λ2 ≥ 10·λ3. λ3 at
-    // exactly 0 (a perfect plane) cannot divide → never marks.
+    // the surface thickness, λ2 the in-plane spread — λ2/λ3 lands orders
+    // of magnitude above the gate. λ3 at exactly 0 (a perfect plane)
+    // cannot divide → never marks.
     if (!(l3 > 1e-12) || l2 > _pipeCurvedRatio * l3) continue;
     // Corner filter: two tight normal clusters well apart = two planes
     // meeting. Only channel normals judge; without them the mark stands.
@@ -1658,13 +1673,7 @@ Uint8List? _detectPipeMask({
     )) {
       continue;
     }
-    cellMarked.add(
-      grid.keyOf(
-        positions[v * 3],
-        positions[v * 3 + 1],
-        positions[v * 3 + 2],
-      ),
-    );
+    cellMarked.add(key);
   }
   if (cellMarked.isEmpty) return null;
   final mask = Uint8List(count);

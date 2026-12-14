@@ -15,18 +15,23 @@ import 'package:vector_math/vector_math_64.dart';
 ///      detected before seeding and kept out of the planes
 ///      ([PlaneFitResult.pipePointCount]); with detection off it seeded
 ///      phantom walls, so the scene carries no real walls and ANY wall
-///      object is a failure.
+///      object is a failure. The detector marks per cell, so its
+///      completeness must hold at any cloud size (a 165 000-point scene).
 ///   2. normals from positions: a positions-only mesh (the live fitter's
-///      MeshData carries no channel normals) fits the same planes as the
-///      same mesh WITH exact channel normals — the estimation path is
-///      not a quality downgrade.
+///      MeshData carries no channel normals and no triangles) fits the
+///      same planes as the same mesh WITH exact channel normals — the
+///      estimation path is not a quality downgrade.
 ///   3. large plane fully claimed: a wide flat floor sharing its
 ///      histogram bin with a drift-tilted surface keeps its own seed
 ///      normal (seeds split per offset cluster) — the pre-fix bin-mean
 ///      tilt left a measured 22 m floor 28% claimed.
 ///   4. statistical outlier removal: scattered noise points are removed
 ///      before fitting ([PlaneFitResult.removedOutlierCount]) while a
-///      sparse (400 pts/m²) grid surface survives intact.
+///      sparse (400 pts/m²) grid surface survives intact. The fence's
+///      mean, σ and median read real neighbour distances only — a tight
+///      noise cluster survives no more than isolated scatter — and on
+///      the positions-only path (no triangle connectivity to vouch for
+///      a vertex) a sparse wall beside a dense floor keeps its points.
 ///
 /// Every scene is built from deterministic triangle grids (fixed-seed
 /// Random only for the outlier scatter), so the fits are reproducible.
@@ -205,13 +210,67 @@ void main() {
         reason: 'the plane under the pipe survives the detection',
       );
     });
+
+    // Marking is per CELL while the old budget strided per POINT, so the
+    // stride left a cell unevaluated as soon as its population dropped
+    // under the stride — silent starvation that grew with the cloud
+    // (stride 1 only below 80 000 usable points; the measured scenes sit
+    // just under). This scene is 3× past that line: a real phone scan
+    // must still lose its pipe here.
+    test('pipe found in a 165 000-point scene', () {
+      final b = Builder();
+      groundPatch(b, x0: 0, z0: 0, sizeX: 24, sizeZ: 12, step: 0.05);
+      final groundVerts = b.vertexCount;
+      for (final z in [0.0, 12.0]) {
+        b.grid(
+          origin: [0, 0, z], // long wall along x, 2.5 m high
+          uAxis: [0.05, 0, 0],
+          vAxis: [0, 0.05, 0],
+          stepsU: 480,
+          stepsV: 50,
+        );
+      }
+      final wallVerts = b.vertexCount - groundVerts;
+      const r = 0.05, zC = 6.0, yC = r;
+      b.parametricGrid(
+        fn: (i, j) => Vector3(
+          10.5 + 3.0 * i / 75,
+          yC + r * math.cos(math.pi * j / 10),
+          zC + r * math.sin(math.pi * j / 10),
+        ),
+        stepsU: 75,
+        stepsV: 10,
+      );
+      final pipeVerts = b.vertexCount - groundVerts - wallVerts;
+      expect(b.vertexCount, greaterThan(80000));
+
+      final res = fitPlanes(b.mesh(), const [], scanId: 'pipe-large-cloud');
+
+      expectHonestAccounting(res);
+      expect(
+        res.pipePointCount,
+        greaterThan(pipeVerts ~/ 2),
+        reason: 'the pipe must still be marked in a cloud this size',
+      );
+      final grounds = res.objects.where((o) => o.cls == VectorClass.ground);
+      expect(grounds, isNotEmpty);
+      final groundInliers = grounds.fold(0, (s, o) => s + o.inlierCount);
+      expect(
+        groundInliers,
+        greaterThan((groundVerts * 0.8).round()),
+        reason: 'the wide floor survives the detection',
+      );
+    });
   });
 
   group('normals estimated from positions', () {
-    // One ground + one wall; fit twice — with NO channel normals (the
-    // live fitter's positions-only MeshData) and with exact per-vertex
-    // channel normals. The estimated run must reach the same classes and
-    // near-identical coverage: estimation is not a downgrade.
+    // The live fitter builds its MeshData with `indices: Uint32List(0)`
+    // (live_fit.dart) and no channel normals, so its fits MUST take the
+    // estimate-from-positions path. The bare run below carries no
+    // triangles for exactly that reason; an indexed run (normals derived
+    // from triangles) is kept as a second case. Both must fit the same
+    // planes as the identical mesh with exact per-vertex channel normals:
+    // estimation is not a downgrade.
     test('positions-only mesh fits the same planes as channel normals', () {
       final b = Builder();
       groundPatch(b, x0: 0, z0: 0, sizeX: 3, sizeZ: 3, step: 0.05);
