@@ -220,9 +220,11 @@ void main() {
     () {
       final bytes = frames.readAsBytesSync();
       final bd = ByteData.sublistView(bytes);
-      // magic 'STR1' + version (4 since every fusion setting is recorded)
+      // magic 'STR1' + version (5 since the distance weight is recorded;
+      // the settings block is length-prefixed, so the walk below needs no
+      // version branch)
       expect(bd.getUint32(0, Endian.little), 0x53545231);
-      expect(bd.getUint32(4, Endian.little), 4);
+      expect(bd.getUint32(4, Endian.little), 5);
       // settings block: length-prefixed; parse to find the first frame block
       final sLen = bd.getUint32(8, Endian.little);
       var off = 12 + sLen;
