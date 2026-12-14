@@ -426,6 +426,14 @@ const double _exclusionCellVoxels = 3.0;
 /// until device-tested.
 const double _exclusionMinCellMeters = 0.03;
 
+/// The neighbour-grid cell edge shared by the exclusion stages (the
+/// statistical fence and the pipe detector grid the same points at the
+/// same size, so the build is hoisted and the grid instance shared).
+double _exclusionCellSize(PlaneFitOptions o) => math.max(
+      o.voxelSizeMeters * _exclusionCellVoxels,
+      _exclusionMinCellMeters,
+    );
+
 /// Neighbour distance reported for a point whose 27-cell neighbourhood
 /// holds no other point — far above any surface spacing. A sentinel is a
 /// removal verdict only while isolation stays rare (see
@@ -829,6 +837,12 @@ PlaneFitResult fitPlanes(
   final exclude = Uint8List(totalPoints);
   var removedOutliers = 0;
   var pipePoints = 0;
+  // One neighbour grid shared by the exclusion stages: the statistical
+  // fence and the pipe detector grid the same points at the same cell
+  // size, and the duplicate build measured a large share of the
+  // exclusion stages. The grid is read-only, so sharing the instance
+  // changes no enumeration a consumer can observe.
+  _PointGrid? exclusionGrid;
   if (o.statisticalOutlierRemoval) {
     // Vertices the mesh's own triangles reference: the mesh vouches for
     // them (see [_statisticalOutlierMask]'s meshConnected doc). Built
@@ -841,11 +855,17 @@ PlaneFitResult fitPlanes(
         if (t < pointCount) meshConnected[t] = 1;
       }
     }
+    exclusionGrid ??= _PointGrid(
+      mesh.positions,
+      pointCount,
+      _exclusionCellSize(o),
+    );
     final mask = _statisticalOutlierMask(
       mesh.positions,
       pointCount,
       o,
       meshConnected: meshConnected,
+      grid: exclusionGrid,
     );
     if (mask != null) {
       for (var v = 0; v < pointCount; v++) {
@@ -857,6 +877,11 @@ PlaneFitResult fitPlanes(
     }
   }
   if (o.detectPipes && pointCount - removedOutliers >= 2 * _pipeMinInliers) {
+    exclusionGrid ??= _PointGrid(
+      mesh.positions,
+      pointCount,
+      _exclusionCellSize(o),
+    );
     final mask = _detectPipeMask(
       positions: mesh.positions,
       normals: normals,
@@ -865,6 +890,7 @@ PlaneFitResult fitPlanes(
       exclude: exclude,
       band: band,
       o: o,
+      grid: exclusionGrid,
     );
     if (mask != null) {
       for (var v = 0; v < pointCount; v++) {
@@ -1545,6 +1571,10 @@ Uint8List? _statisticalOutlierMask(
   Float32List positions,
   int count,
   PlaneFitOptions o, {
+  /// The neighbour grid shared with the pipe stage when both stages run
+  /// (identical points and cell size — see the call site).
+  required _PointGrid grid,
+
   /// Vertices the mesh's own triangles reference. A triangle-connected
   /// vertex is surface BY CONSTRUCTION — the mesh vouches for it — and a
   /// purely positional fence must never thin it: a sparse but real
@@ -1559,11 +1589,7 @@ Uint8List? _statisticalOutlierMask(
 }) {
   final k = o.outlierRemovalNeighbors < 1 ? 1 : o.outlierRemovalNeighbors;
   if (count < math.max(_outlierRemovalMinPoints, k + 1)) return null;
-  final cell = math.max(
-    o.voxelSizeMeters * _exclusionCellVoxels,
-    _exclusionMinCellMeters,
-  );
-  final grid = _PointGrid(positions, count, cell);
+  final cell = _exclusionCellSize(o);
   final dist = Float64List(count);
   // The k smallest squared neighbour distances, insertion-sorted (k ≤ 16
   // in practice — a fixed small buffer beats any general structure).
@@ -1749,12 +1775,12 @@ Uint8List? _detectPipeMask({
   required Uint8List exclude,
   required double band,
   required PlaneFitOptions o,
+
+  /// The neighbour grid shared with the statistical fence when both
+  /// stages run (identical points and cell size — see the call site).
+  required _PointGrid grid,
 }) {
-  final cell = math.max(
-    o.voxelSizeMeters * _exclusionCellVoxels,
-    _exclusionMinCellMeters,
-  );
-  final grid = _PointGrid(positions, count, cell);
+  final cell = _exclusionCellSize(o);
 
   var usable = 0;
   for (var v = 0; v < count; v++) {
