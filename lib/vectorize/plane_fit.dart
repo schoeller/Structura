@@ -10,11 +10,23 @@ import 'plane_objects.dart';
 ///
 /// Turns a scan mesh into parametric plane objects ([PrimitiveObject]):
 ///
+///   0. Pre-fit exclusions (mesh points only, before anything seeds):
+///      statistical OUTLIER REMOVAL drops scattered noise points whose
+///      neighbour distances sit far above the cloud's typical spacing
+///      (counted in [PlaneFitResult.removedOutlierCount]), and PIPE
+///      DETECTION keeps points on a pipe-like cylinder out of the planes
+///      (counted in [PlaneFitResult.pipePointCount]) — a curved pipe run
+///      otherwise seeds phantom walls. Both report separately; neither is
+///      counted as unclaimed.
 ///   1. Seeds: the scan's detected [ScanPlaneInfo]s (normal + centre) in
 ///      input order when present; otherwise a dominant-normal histogram —
 ///      over mesh triangle normals for indexed meshes, over estimated point
 ///      normals for positions-only snapshots (the live fitter's meshes) —
-///      binned on a unit-cube map and split by signed offset. After the
+///      binned on a unit-cube map and split by signed offset; each offset
+///      cluster seeds with its OWN samples' mean normal, so a surface that
+///      shares a normal bin with a differently-tilted neighbour (a flat
+///      trench floor beside a drift-tilted ground) does not inherit the
+///      neighbour's tilt. After the
 ///      first fit, RESIDUAL SEEDING re-runs the histogram search over every
 ///      point no surviving object claimed (bounded rounds): a corridor
 ///      whose seeds cover only the floor still gets its walls and ceiling.
@@ -395,6 +407,180 @@ const int _pointNormalMaxNeighbours = 16;
 /// normal gate and the seeding sample set. Unvalidated until device-tested.
 const int _pointNormalMinNeighbours = 3;
 
+// ── pre-fit exclusions (statistical outliers, pipes) ──────────────────────────
+
+/// Statistical outlier removal below this many mesh points is skipped —
+/// the fence needs a population to set itself against, and small live
+/// snapshots carry nothing worth removing. Unvalidated until
+/// device-tested.
+const int _outlierRemovalMinPoints = 500;
+
+/// Cell edge of the pre-fit exclusion grid, in voxels. Three keeps the
+/// 27-cell neighbourhood wide enough to hold the neighbour budget on a
+/// 400 pts/m² surface (the sparsest measured scene). Unvalidated until
+/// device-tested.
+const double _exclusionCellVoxels = 3.0;
+
+/// Floor under the exclusion grid's cell edge, metres — a live Object
+/// preset's 5 mm voxel would otherwise crowd every cell. Unvalidated
+/// until device-tested.
+const double _exclusionMinCellMeters = 0.03;
+
+/// Neighbour distance reported for a point whose 27-cell neighbourhood
+/// holds no other point — far above any surface spacing, so the fence
+/// removes it (it would sit unclaimed forever anyway). Unvalidated until
+/// device-tested.
+const double _outlierIsolatedDistance = 1.0e6;
+
+/// The outlier fence's spread term never drops below this fraction of the
+/// MEDIAN neighbour distance (see the fence comment in
+/// [_statisticalOutlierMask]): a noiseless uniform grid must survive the
+/// fence while isolated points — whole multiples of the median away —
+/// are still removed. Measured on a plain 61×61 grid: mean 0.0717,
+/// σ 0.0038, median 0.0707 — the plain mean+2σ fence trimmed the 240
+/// perimeter points, the floored fence (mean + 0.0707) trims none; the
+/// isolated scatter of the synthetic scenes sits 3–10× above it and is
+/// still removed. Unvalidated until device-tested.
+const double _outlierFenceMedianFloorFraction = 1.0;
+
+/// A vertex whose two best seed distances agree closer than this fraction
+/// of the distance band is an exact boundary tie (see [_polishTieBoundary]):
+/// float32 vertex coordinates leave ~1e-7 m of fit noise between two planes
+/// through one point, so the window must sit well above that yet far below
+/// any physical offset. At the default band (0.06 m) this is 0.6 mm.
+/// Unvalidated until device-tested.
+const double _assignTieBandFraction = 0.01;
+
+/// The axis-agreement advantage a competing seed needs before the boundary
+/// polish hands a tied vertex over (see [_polishTieBoundary]): below this,
+/// the dots differ by float dust only — two coplanar seeds (a mat resting
+/// on the floor it belongs to, twin seeds of one noisy plane) agree to
+/// ~1e-16 and the incumbent must stand. A shared seam between surfaces
+/// that genuinely meet at an angle clears it easily: on the folded-10°
+/// wall pair the seam vertex's agreement is 0.996 with the flat half and
+/// 1.000 with its own half — a 0.004 advantage, twice this margin.
+/// Unvalidated until device-tested.
+const double _assignTieAxisMargin = 0.002;
+
+/// A pipe-like cylinder must hold at least this many shell inliers to be
+/// accepted (the smallest measured scene pipe holds thousands). Unvalidated
+/// until device-tested.
+const int _pipeMinInliers = 150;
+
+/// Cells are marked from a strided sample of at most this many points
+/// (the 27-cell block covariance is O(block size) per sampled point).
+/// Unvalidated until device-tested.
+const int _pipeMarkBudget = 40000;
+
+/// A block must hold at least this many points for its cell to be markable
+/// — below it the eigenvalues are noise. Unvalidated until device-tested.
+const int _pipeMarkMinBlockPoints = 10;
+
+/// The marking ratio: λ2 of the block's position covariance over λ3.
+/// Measured on deep-wide (cell 0.09 m, 27-cell blocks): pipe blocks
+/// p50 3.15, p90 5.59; floor p50 517, wall p50 638, ground p50 610.
+/// 6 keeps 91% of the pipe's blocks and marks floor/wall blocks only at
+/// corners and scene edges. The corner cells are filtered by
+/// [_pipeCornerSplitDotMin]/[_pipeCornerClusterAngleMinDeg]. Unvalidated
+/// until device-tested.
+const double _pipeCurvedRatio = 6.0;
+
+/// Corner filter: a marked cell whose channel normals split into two TIGHT
+/// clusters (every normal within this |dot| of its cluster's mean) at
+/// least [_pipeCornerClusterAngleMinDeg] apart is two planes meeting — a
+/// wall/floor corner marks "curved" (both slabs inflate λ3) but must not
+/// anchor trials. A pipe's normals sweep continuously and fail the tight
+/// test. Value is cos(30°). Unvalidated until device-tested.
+const double _pipeCornerSplitDotMin = 0.8660254037844387;
+
+/// Minimum angle between the two cluster means for a corner verdict. See
+/// [_pipeCornerSplitDotMin]. Unvalidated until device-tested.
+const double _pipeCornerClusterAngleMinDeg = 45;
+
+/// A cell needs at least this many channel normals for the corner filter
+/// to judge it; with fewer the mark stands. Unvalidated until
+/// device-tested.
+const int _pipeCornerMinNormals = 6;
+
+/// Marked-cell components examined as cylinder candidates, largest first.
+/// Bounds the cost; real trench sections carry a handful of pipe runs and
+/// dozens of blend strips that fail the gates quickly. Unvalidated until
+/// device-tested.
+const int _pipeMaxComponents = 8;
+
+/// Seed cells tried per component (evenly strided through the cell list):
+/// each seed fits the cylinder locally on its 27-cell block, then grows
+/// along the annulus through the whole component. More seeds raise the
+/// chance one lands on each pipe run in a mixed component; cost grows
+/// linearly. Unvalidated until device-tested.
+const int _pipeSeedsPerComponent = 10;
+
+/// Growth passes: re-collect the annulus shell around the fitted
+/// geometry over the whole component and refit, so one acceptance covers
+/// the whole pipe run instead of the seed's fragment. Unvalidated until
+/// device-tested.
+const int _pipeGrowPasses = 3;
+
+/// Half-width of the radial mode-search window: the fitted radius is the
+/// centre of the densest 2 × this-wide slice of radial distances (see the
+/// fit comment). Unvalidated until device-tested.
+const double _pipeModeWindowMeters = 0.025;
+
+/// When a seed centre is given, the iterated centre is clamped to this
+/// distance from it: the seed sits on the pipe surface and the true
+/// centre is within the pipe radius, so anything beyond this is a drift
+/// onto a competing surface. Unvalidated until device-tested.
+const double _pipeCentreClampMeters = 0.12;
+
+/// An accepted cylinder's inliers must OCCUPY the axis's angular circle —
+/// the fraction of [_pipeAngularCoverageBins] equal bins around the axis
+/// holding at least one inlier reaches this. Measured on deep-wide: a
+/// full-ring pipe covers 1.00 while every wall/floor corner-blend
+/// "cylinder" (a genuine concave arc with radial normals — indistinguish-
+/// able from a pipe by radius or agreement) covers ≤ 0.46. The 0.55
+/// sacrifices arcs wrapping less than ~200° (half-visible pipes); device
+/// testing must revisit. Unvalidated until device-tested.
+const double _pipeMinAngularCoverage = 0.55;
+
+/// Angular bins around the cylinder axis for the coverage gate above.
+/// Unvalidated until device-tested.
+const int _pipeAngularCoverageBins = 24;
+
+/// The inliers' NORMAL directions projected ⊥ the axis must occupy at
+/// least this fraction of the same bins: a pipe's normals sweep with its
+/// surface, while a flat seam strip's points spread around the axis
+/// (point coverage 0.63-1.00 measured on pipe-free) while its normals sit
+/// in one or two constant directions. Measured, deep-wide/pipe-free
+/// (24 bins): flat strips 0.04-0.13, the full squashed pipe 0.50 (its
+/// normals span only the visible half circle), pipe fragments 0.3-0.5.
+/// 0.30 rejects strips with 2× margin and keeps the pipe. Unvalidated
+/// until device-tested.
+const double _pipeMinNormalCoverage = 0.30;
+
+/// A cluster's inliers within the fitted cylinder's shell must reach this
+/// fraction of the cluster, else the cylinder is refused (a straight
+/// wall-corner line fails here or on the radius gate). Unvalidated until
+/// device-tested.
+const double _pipeMinClusterInlierFraction = 0.60;
+
+/// An inlier's normal must agree with the cylinder's radial direction to
+/// within this |dot|. Measured on the deep-wide synthetic pipe: its
+/// radial normals carry ~35° noise (median |dot| 0.81), so 0.80 would
+/// drop half the pipe. Unvalidated until device-tested.
+const double _pipeNormalDotMin = 0.75;
+
+/// Share of inliers whose normal agrees with the radial direction — the
+/// second cylinder gate (a bent sheet's normals stay parallel to each
+/// other, a cylinder's sweep radially). Measured: deep-wide pipe
+/// 0.59-0.62, wall/floor corner tangent trial 0.21-0.25. Unvalidated
+/// until device-tested.
+const double _pipeNormalAgreeFraction = 0.50;
+
+/// Floor under the cylinder shell's inlier tolerance, metres (the
+/// distance band on coarse scenes, more than this on fine ones).
+/// Unvalidated until device-tested.
+const double _pipeMinFitToleranceMeters = 0.04;
+
 // ── public entry point ───────────────────────────────────────────────────────
 
 
@@ -551,6 +737,69 @@ PlaneFitResult fitPlanes(
     normalLen[v] = math.sqrt(x * x + y * y + z * z);
   }
 
+  // Pre-fit exclusions (mesh points only; feature points are already
+  // outlier-filtered upstream and always take part):
+  //
+  // 1. Statistical outlier removal — scattered noise points whose
+  //    neighbour distances sit far above the cloud's typical spacing
+  //    cannot seed, join or be counted against any plane; the honest
+  //    count is reported, never folded into "unclaimed".
+  // 2. Pipe detection — points on a pipe-like cylinder are excluded so a
+  //    curved run can neither seed nor join a plane (a trench pipe
+  //    otherwise comes back as phantom walls); no cylinder object is
+  //    fitted yet, the points are simply kept out and counted.
+  final exclude = Uint8List(totalPoints);
+  var removedOutliers = 0;
+  var pipePoints = 0;
+  if (o.statisticalOutlierRemoval) {
+    // Vertices the mesh's own triangles reference: the mesh vouches for
+    // them (see [_statisticalOutlierMask]'s meshConnected doc). Built
+    // once, only when triangles exist — the positions-only path has none
+    // and passes null.
+    Uint8List? meshConnected;
+    if (mesh.triangleCount > 0) {
+      meshConnected = Uint8List(pointCount);
+      for (final t in mesh.indices) {
+        if (t < pointCount) meshConnected[t] = 1;
+      }
+    }
+    final mask = _statisticalOutlierMask(
+      mesh.positions,
+      pointCount,
+      o,
+      meshConnected: meshConnected,
+    );
+    if (mask != null) {
+      for (var v = 0; v < pointCount; v++) {
+        if (mask[v] != 0) {
+          exclude[v] = 1;
+          removedOutliers++;
+        }
+      }
+    }
+  }
+  if (o.detectPipes &&
+      pointCount - removedOutliers >= 2 * _pipeMinInliers) {
+    final mask = _detectPipeMask(
+      positions: mesh.positions,
+      normals: normals,
+      normalLen: normalLen,
+      count: pointCount,
+      exclude: exclude,
+      band: band,
+      o: o,
+    );
+    if (mask != null) {
+      for (var v = 0; v < pointCount; v++) {
+        if (mask[v] != 0 && exclude[v] == 0) {
+          exclude[v] = 1;
+          pipePoints++;
+        }
+      }
+    }
+  }
+  final hasExcluded = removedOutliers > 0 || pipePoints > 0;
+
   var seeds = _seedsFromDetected(detectedPlanes);
   final hasDetectedSeeds = seeds.isNotEmpty;
   if (!hasDetectedSeeds) seeds = _seedsFromHistogram(mesh, o);
@@ -559,7 +808,14 @@ PlaneFitResult fitPlanes(
     // point normals (the triangle histogram above found nothing because
     // there are no triangles). Reads the merged buffer: feature points
     // carry no estimated normal, so the length gate below skips them.
-    seeds = _seedsFromPointSamples(positions, normals, normalLen, band, o);
+    seeds = _seedsFromPointSamples(
+      positions,
+      normals,
+      normalLen,
+      band,
+      o,
+      exclude: hasExcluded ? exclude : null,
+    );
   }
   if (!hasDetectedSeeds && features.isNotEmpty) {
     // No detected-plane seed: add up to 8 seeds from a normal histogram
@@ -583,7 +839,13 @@ PlaneFitResult fitPlanes(
   // weak-seed retry may only grow into the rest — detected/previous
   // objects keep priority. Feature points claim like any point; the
   // reported point accounting stays MESH-only (see the object pass below).
+  // Pre-fit exclusions (removed outliers, pipes) block from the start.
   final claimed = Uint8List(totalPoints);
+  if (hasExcluded) {
+    for (var v = 0; v < pointCount; v++) {
+      claimed[v] = exclude[v];
+    }
+  }
   final regions = <_Region>[];
 
   // Round 0: the initial seed fit — 1. assign → 2. refine → 3. re-grow,
@@ -602,6 +864,15 @@ PlaneFitResult fitPlanes(
     normalLen,
     band,
     o,
+    // Pre-fit exclusions (removed outliers, detected pipes) block from
+    // the start — the same rule the weak-seed and residual rounds apply
+    // via [claimed]. Without this the round-0 regions swept excluded
+    // points back in (measured on a plain two-grid scene: 354
+    // fence-removed boundary points reappeared in object inlier counts
+    // and broke the documented point accounting), and on synthetic
+    // trench scenes pipe points joined planes the detector had just
+    // excluded them from.
+    blocked: hasExcluded ? claimed : null,
     featureMask: featureMask,
     featureBand: featureBand,
   );
@@ -613,6 +884,7 @@ PlaneFitResult fitPlanes(
     normalLen,
     band,
     o,
+    blocked: hasExcluded ? claimed : null,
     featureMask: featureMask,
     featureBand: featureBand,
   );
@@ -677,6 +949,7 @@ PlaneFitResult fitPlanes(
       claimed,
       regions,
       band,
+      exclude: hasExcluded ? exclude : null,
     );
     if (samples.count == 0) break;
     final minSupport = math.max(
@@ -924,12 +1197,16 @@ PlaneFitResult fitPlanes(
   for (final ob in objects) {
     claimedByObjects += ob.inlierCount;
   }
+  var unclaimed = pointCount - claimedByObjects - removedOutliers - pipePoints;
+  if (unclaimed < 0) unclaimed = 0;
   return PlaneFitResult(
     objects: objects,
     pointCount: pointCount,
-    unclaimedPointCount: pointCount - claimedByObjects,
+    unclaimedPointCount: unclaimed,
     voxelSizeMeters: o.voxelSizeMeters,
     inconsistentSurfaces: inconsistentSurfaces,
+    removedOutlierCount: removedOutliers,
+    pipePointCount: pipePoints,
   );
 }
 
@@ -999,6 +1276,1126 @@ PlaneFitResult fitPlanes(
   return (normal: n, centroid: Vector3(cx, cy, cz));
 }
 
+// ── pre-fit exclusions ───────────────────────────────────────────────────────
+
+/// Uniform spatial-hash grid over the first [count] points of [positions]
+/// (the shared neighbour search behind outlier removal and pipe
+/// detection). Cell keys pack 21 bits per axis, offset by 2²⁰ so
+/// negative coordinates pack too — grids up to ~2M cells per axis are
+/// exact (the same budget the decimation cluster key proved out, R26).
+class _PointGrid {
+  _PointGrid(this.positions, int count, double cellSize)
+      : _inv = 1.0 / cellSize {
+    for (var v = 0; v < count; v++) {
+      final x = positions[v * 3];
+      final y = positions[v * 3 + 1];
+      final z = positions[v * 3 + 2];
+      // A non-finite coordinate has no cell: floor(±∞) throws and one
+      // poisoned vertex must not crash the whole fit (a ±∞ vertex is
+      // expected to simply never join a plane — see the scene h′
+      // regression in plane_fit_test.dart).
+      if (!(x.isFinite && y.isFinite && z.isFinite)) continue;
+      final key = keyOf(x, y, z);
+      final cell = cells[key];
+      if (cell == null) {
+        cells[key] = <int>[v];
+      } else {
+        cell.add(v);
+      }
+    }
+  }
+
+  final Float32List positions;
+  final double _inv;
+  final cells = <int, List<int>>{};
+
+  int keyOf(double x, double y, double z) {
+    final bx = ((x * _inv).floor() + _gridOffset).clamp(0, _gridMax).toInt();
+    final by = ((y * _inv).floor() + _gridOffset).clamp(0, _gridMax).toInt();
+    final bz = ((z * _inv).floor() + _gridOffset).clamp(0, _gridMax).toInt();
+    return (bx << 42) | (by << 21) | bz;
+  }
+
+  /// The cell coordinates a key packed (for the 27-cell adjacency walk).
+  static const int _gridOffset = 1 << 20;
+  static const int _gridMax = (1 << 21) - 1;
+}
+
+/// Mean distance from each of the first [count] points to its nearest
+/// [PlaneFitOptions.outlierRemovalNeighbors] neighbours (within the
+/// 27-cell block of the exclusion grid) lies above the cloud's
+/// mean + [PlaneFitOptions.outlierRemovalStdFactor]·σ fence → the point
+/// is a scattered noise outlier. Classic statistical outlier removal,
+/// fence and all; the guard keeps sparse-but-real surfaces (the measured
+/// 400–1500 pts/m² range) intact — their neighbour distances ARE the
+/// cloud's typical spacing, the outliers sit whole scenes away from
+/// anything. Returns null (remove nothing) below
+/// [_outlierRemovalMinPoints] or with a degenerate neighbour budget.
+Uint8List? _statisticalOutlierMask(
+  Float32List positions,
+  int count,
+  PlaneFitOptions o, {
+  /// Vertices the mesh's own triangles reference. A triangle-connected
+  /// vertex is surface BY CONSTRUCTION — the mesh vouches for it — and a
+  /// purely positional fence must never thin it: a sparse but real
+  /// surface (measured: a 6 pts/m² triangulated wall beside a dense
+  /// floor) sits far above any global spacing fence, and removing its
+  /// vertices silently kills feature-point steering for exactly the
+  /// sparse-mesh walls that steering exists for. Isolated vertices (mesh
+  /// junk, scan noise) carry no triangle and stay subject to the fence.
+  /// Positions-only clouds (the live fitter's meshes) pass null and get
+  /// the full positional test.
+  Uint8List? meshConnected,
+}) {
+  final k = o.outlierRemovalNeighbors < 1 ? 1 : o.outlierRemovalNeighbors;
+  if (count < math.max(_outlierRemovalMinPoints, k + 1)) return null;
+  final cell = math.max(
+    o.voxelSizeMeters * _exclusionCellVoxels,
+    _exclusionMinCellMeters,
+  );
+  final grid = _PointGrid(positions, count, cell);
+  final dist = Float64List(count);
+  // The k smallest squared neighbour distances, insertion-sorted (k ≤ 16
+  // in practice — a fixed small buffer beats any general structure).
+  final near = Float64List(k);
+  for (var v = 0; v < count; v++) {
+    final px = positions[v * 3];
+    final py = positions[v * 3 + 1];
+    final pz = positions[v * 3 + 2];
+    if (!(px.isFinite && py.isFinite && pz.isFinite)) {
+      // No cell, no neighbours: judged isolated, which the fence then
+      // removes — the honest bucket for a vertex that no plane could
+      // hold anyway.
+      dist[v] = _outlierIsolatedDistance;
+      continue;
+    }
+    final bx = (px / cell).floor();
+    final by = (py / cell).floor();
+    final bz = (pz / cell).floor();
+    var filled = 0;
+    var others = 0;
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dz = -1; dz <= 1; dz++) {
+          final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
+          if (list == null) continue;
+          for (final u in list) {
+            if (u == v) continue;
+            others++;
+            final qx = positions[u * 3] - px;
+            final qy = positions[u * 3 + 1] - py;
+            final qz = positions[u * 3 + 2] - pz;
+            final d2 = qx * qx + qy * qy + qz * qz;
+            var slot = filled;
+            if (filled < k) {
+              filled++;
+            } else {
+              if (d2 >= near[k - 1]) continue;
+              slot = k - 1;
+            }
+            while (slot > 0 && near[slot - 1] > d2) {
+              near[slot] = near[slot - 1];
+              slot--;
+            }
+            near[slot] = d2;
+          }
+        }
+      }
+    }
+    if (others == 0 || filled == 0) {
+      dist[v] = _outlierIsolatedDistance;
+      continue;
+    }
+    var sum = 0.0;
+    for (var i = 0; i < filled; i++) {
+      sum += near[i];
+    }
+    final dd = math.sqrt(sum / filled);
+    dist[v] = dd.isFinite ? dd : _outlierIsolatedDistance;
+  }
+  var mean = 0.0;
+  for (var v = 0; v < count; v++) {
+    mean += dist[v];
+  }
+  mean /= count;
+  var variance = 0.0;
+  for (var v = 0; v < count; v++) {
+    final d = dist[v] - mean;
+    variance += d * d;
+  }
+  final std = math.sqrt(variance / count);
+  if (!std.isFinite || !mean.isFinite) return null;
+  // The fence's spread term is floored at a fraction of the MEDIAN
+  // neighbour distance: on a noiseless uniform grid (the deterministic
+  // unit-test scenes) σ collapses towards zero and the plain mean +
+  // factor·σ fence sat BELOW the boundary vertices' slightly larger
+  // neighbour distances, trimming every grid's perimeter (measured: the
+  // 240 edge points of a plain 61×61 grid). The median anchors the
+  // floor to the cloud's actual spacing — uniform sampling can never
+  // sit above it, while genuinely isolated points sit whole multiples
+  // of the median away and are still caught. Unvalidated until
+  // device-tested.
+  final spread = Float64List.fromList(dist);
+  spread.sort();
+  final median = spread[count ~/ 2];
+  final fence = mean +
+      math.max(
+        o.outlierRemovalStdFactor * std,
+        _outlierFenceMedianFloorFraction * median,
+      );
+  final mask = Uint8List(count);
+  for (var v = 0; v < count; v++) {
+    if (dist[v] > fence && (meshConnected == null || meshConnected[v] == 0)) {
+      mask[v] = 1;
+    }
+  }
+  return mask;
+}
+
+/// Cell key from already-computed cell coordinates (the negative-offset
+/// shift must match [_PointGrid.keyOf]).
+int _packCoords(int bx, int by, int bz) {
+  const offset = 1 << 20;
+  const max = (1 << 21) - 1;
+  final x = (bx + offset).clamp(0, max).toInt();
+  final y = (by + offset).clamp(0, max).toInt();
+  final z = (bz + offset).clamp(0, max).toInt();
+  return (x << 42) | (y << 21) | z;
+}
+
+/// Points on a pipe-like cylinder, kept out of the planes. The detector
+/// marks locally CURVED cells, groups them into connected components and
+/// fits each component as a cylinder:
+///
+///   1. MARK — cells whose 27-cell neighbourhood's position covariance
+///      has λ2 ≤ [_pipeCurvedRatio]·λ3 (a rod's circular cross-section;
+///      any plane slab is ≥ 10× flatter) and that pass the corner filter
+///      ([_isCornerCell]: two tight normal clusters well apart = two
+///      planes meeting, not curvature) are marked.
+///   2. FIT — the marked cells' 26-connected components, largest first
+///      (≤ [_pipeMaxComponents] of them), are fitted directly with
+///      [_fitCylinder]: position-PCA axis, median-centred robust radius,
+///      gated by the shell share, the radius window
+///      ([PlaneFitOptions.pipeRadiusMinMeters,
+///      PlaneFitOptions.pipeRadiusMaxMeters]), radial-normal agreement
+///      and angular coverage. A first pass on the component's cells may
+///      carry attached-plane points; the second pass on the fitted
+///      inliers alone reselects the shell before the gates judge it.
+///      Accepted inliers are masked and the next components are tried,
+///      at most [PlaneFitOptions.pipeMaxCylinders] cylinders.
+///
+/// Returns the mask (1 = pipe point), or null when nothing qualified.
+/// Deterministic; read-only.
+Uint8List? _detectPipeMask({
+  required Float32List positions,
+  required Float32List normals,
+  required Float64List normalLen,
+  required int count,
+  required Uint8List exclude,
+  required double band,
+  required PlaneFitOptions o,
+}) {
+  final cell = math.max(
+    o.voxelSizeMeters * _exclusionCellVoxels,
+    _exclusionMinCellMeters,
+  );
+  final grid = _PointGrid(positions, count, cell);
+
+  var usable = 0;
+  for (var v = 0; v < count; v++) {
+    if (exclude[v] == 0) usable++;
+  }
+  if (usable < 2 * _pipeMinInliers) return null;
+
+  // Curved-cell marks: a pipe's block has a circular cross-section
+  // (λ2 ≈ λ3); every plane, wall corner and L-junction is flat (λ2 ≥ 10·λ3
+  // — λ3 is the surface thickness). Trials anchor only in marked cells, so
+  // plane/corner pairs never spawn trials at all.
+  final markStride = math.max(1, usable ~/ _pipeMarkBudget);
+  final cellMarked = <int>{};
+  var seenMark = 0;
+  for (var v = 0; v < count; v++) {
+    if (exclude[v] != 0) continue;
+    seenMark++;
+    if (seenMark % markStride != 0) continue;
+    final px = positions[v * 3];
+    final py = positions[v * 3 + 1];
+    final pz = positions[v * 3 + 2];
+    final bx = (px / cell).floor();
+    final by = (py / cell).floor();
+    final bz = (pz / cell).floor();
+    var mx = 0.0, my = 0.0, mz = 0.0, m = 0;
+    var sxx = 0.0, sxy = 0.0, sxz = 0.0;
+    var syy = 0.0, syz = 0.0, szz = 0.0;
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dz = -1; dz <= 1; dz++) {
+          final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
+          if (list == null) continue;
+          for (final u in list) {
+            if (exclude[u] != 0) continue;
+            final qx = positions[u * 3];
+            final qy = positions[u * 3 + 1];
+            final qz = positions[u * 3 + 2];
+            mx += qx;
+            my += qy;
+            mz += qz;
+            sxx += qx * qx;
+            sxy += qx * qy;
+            sxz += qx * qz;
+            syy += qy * qy;
+            syz += qy * qz;
+            szz += qz * qz;
+            m++;
+          }
+        }
+      }
+    }
+    if (m < _pipeMarkMinBlockPoints) continue;
+    mx /= m;
+    my /= m;
+    mz /= m;
+    final cxx = sxx / m - mx * mx;
+    final cxy = sxy / m - mx * my;
+    final cxz = sxz / m - mx * mz;
+    final cyy = syy / m - my * my;
+    final cyz = syz / m - my * mz;
+    final czz = szz / m - mz * mz;
+    final (l1, l2, l3) = _eigenvaluesSymmetric3(
+      cxx,
+      cxy,
+      cxz,
+      cyy,
+      cyz,
+      czz,
+    );
+    // Rod: circular cross-section → λ2 ≈ λ3. Plane / L-junction: λ3 is
+    // the surface thickness, λ2 the in-plane spread → λ2 ≥ 10·λ3. λ3 at
+    // exactly 0 (a perfect plane) cannot divide → never marks.
+    if (!(l3 > 1e-12) || l2 > _pipeCurvedRatio * l3) continue;
+    // Corner filter: two tight normal clusters well apart = two planes
+    // meeting. Only channel normals judge; without them the mark stands.
+    if (_isCornerCell(
+      grid,
+      positions,
+      normals,
+      normalLen,
+      exclude,
+      cell,
+      bx,
+      by,
+      bz,
+    )) {
+      continue;
+    }
+    cellMarked.add(
+      grid.keyOf(
+        positions[v * 3],
+        positions[v * 3 + 1],
+        positions[v * 3 + 2],
+      ),
+    );
+  }
+  if (cellMarked.isEmpty) return null;
+  final mask = Uint8List(count);
+  var accepted = 0;
+
+  // Connected components of marked cells (26-neighbourhood): a pipe run
+  // is one long component of curved cells, but neighbouring surfaces can
+  // bridge components (two pipes resting on the floor merge with the
+  // floor strip between them), so a component is SEARCHED, not fitted:
+  // strided seed cells each fit the cylinder locally on their 27-cell
+  // block (axis = block position PCA or block normal-covariance pole),
+  // then the annulus shell grows through the whole component and the
+  // gates judge the grown fit. Accepted inliers are masked and the same
+  // component is retried on the remainder — measured on two-pipes, where
+  // both pipes share one component with the floor.
+  final components = <List<int>>[];
+  final visited = <int>{};
+  for (final key in cellMarked) {
+    if (visited.contains(key)) continue;
+    final comp = <int>[key];
+    visited.add(key);
+    final queue = <int>[key];
+    while (queue.isNotEmpty) {
+      final k = queue.removeLast();
+      final (bx, by, bz) = _unpackCoords(k);
+      for (var dx = -1; dx <= 1; dx++) {
+        for (var dy = -1; dy <= 1; dy++) {
+          for (var dz = -1; dz <= 1; dz++) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
+            final nk = _packCoords(bx + dx, by + dy, bz + dz);
+            if (!cellMarked.contains(nk) || visited.contains(nk)) continue;
+            visited.add(nk);
+            comp.add(nk);
+            queue.add(nk);
+          }
+        }
+      }
+    }
+    components.add(comp);
+  }
+  final sizes = [for (final c in components) c.length];
+  final order = [for (var i = 0; i < components.length; i++) i]
+    ..sort((a, b) => sizes[b] - sizes[a]);
+  final fitTolerance = math.max(band, _pipeMinFitToleranceMeters);
+  for (var rank = 0;
+      rank < components.length &&
+          rank < _pipeMaxComponents &&
+          accepted < o.pipeMaxCylinders;
+      rank++) {
+    final comp = components[order[rank]];
+    while (accepted < o.pipeMaxCylinders) {
+      final members = <int>[];
+      for (final key in comp) {
+        for (final u in grid.cells[key] ?? const <int>[]) {
+          if (exclude[u] == 0 && mask[u] == 0) members.add(u);
+        }
+      }
+      if (members.length < _pipeMinInliers) break;
+      final seedStride = math.max(1, comp.length ~/ _pipeSeedsPerComponent);
+      _CylinderFit? best;
+      for (var s = 0; s < comp.length; s += seedStride) {
+        final (bx, by, bz) = _unpackCoords(comp[s]);
+        // Seed block: the 27 cells around the seed cell. Its position
+        // PCA gives the local pipe axis (the block is elongated along
+        // the run); its channel normals' covariance pole gives the same
+        // axis for curved surfaces even where the block carries
+        // attached-plane points.
+        final block = <int>[];
+        var nrmxx = 0.0, nrmxy = 0.0, nrmxz = 0.0;
+        var nrmyy = 0.0, nrmyz = 0.0, nrmzz = 0.0;
+        var nNorm = 0;
+        var mx = 0.0, my = 0.0, mz = 0.0;
+        for (var dx = -1; dx <= 1; dx++) {
+          for (var dy = -1; dy <= 1; dy++) {
+            for (var dz = -1; dz <= 1; dz++) {
+              final list =
+                  grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
+              if (list == null) continue;
+              for (final u in list) {
+                if (exclude[u] != 0 || mask[u] != 0) continue;
+                block.add(u);
+                mx += positions[u * 3];
+                my += positions[u * 3 + 1];
+                mz += positions[u * 3 + 2];
+                final len = normalLen[u];
+                if (len > _normalLengthEpsilon) {
+                  final nx = normals[u * 3] / len;
+                  final ny = normals[u * 3 + 1] / len;
+                  final nz = normals[u * 3 + 2] / len;
+                  nrmxx += nx * nx;
+                  nrmxy += nx * ny;
+                  nrmxz += nx * nz;
+                  nrmyy += ny * ny;
+                  nrmyz += ny * nz;
+                  nrmzz += nz * nz;
+                  nNorm++;
+                }
+              }
+            }
+          }
+        }
+        if (block.length < _pipeMarkMinBlockPoints) continue;
+        mx /= block.length;
+        my /= block.length;
+        mz /= block.length;
+        var pxx = 0.0, pxy = 0.0, pxz = 0.0, pyy = 0.0, pyz = 0.0, pzz = 0.0;
+        for (final u in block) {
+          final dx = positions[u * 3] - mx;
+          final dy = positions[u * 3 + 1] - my;
+          final dz = positions[u * 3 + 2] - mz;
+          pxx += dx * dx;
+          pxy += dx * dy;
+          pxz += dx * dz;
+          pyy += dy * dy;
+          pyz += dy * dz;
+          pzz += dz * dz;
+        }
+        for (final axis in [
+          _largestEigenvector(pxx, pxy, pxz, pyy, pyz, pzz),
+          if (nNorm >= _pipeCornerMinNormals)
+            _smallestEigenvector(
+              nrmxx,
+              nrmxy,
+              nrmxz,
+              nrmyy,
+              nrmyz,
+              nrmzz,
+            ),
+        ]) {
+          if (axis.length2 <= 0) continue;
+          // Local fit on the seed block (centroid init — the seed block
+          // mean is close to the pipe axis for a block dominated by the
+          // pipe), then grow the annulus through the whole component.
+          var fit = _fitCylinder(
+            positions,
+            normals,
+            normalLen,
+            block,
+            fitTolerance,
+            o,
+            axis: axis,
+          );
+          for (var grow = 0; grow < _pipeGrowPasses; grow++) {
+            final shell = <int>[];
+            for (final u in members) {
+              final rd = _radialDistance(positions, u, fit.centre, fit.axis);
+              if ((rd - fit.radius).abs() <= fitTolerance) shell.add(u);
+            }
+            if (shell.length <= fit.inliers.length) break;
+            final grown = _fitCylinder(
+              positions,
+              normals,
+              normalLen,
+              shell,
+              fitTolerance,
+              o,
+              axis: fit.axis,
+              // Anchor at the previous centre and radius: the shell was
+              // collected around them, and an unconstrained refit
+              // re-initialises at the member centroid — for a mixed
+              // component that centroid sits between pipe and floor and
+              // the fit drifts onto a larger annulus (measured on
+              // two-pipes), or the radius walks outward pass by pass
+              // (measured on deep-wide: 0.17 → 0.20 → 0.24 → 0.27).
+              seedCentre: fit.centre,
+              radiusHint: fit.radius,
+            );
+            // Growth may only improve a valid fit: a grown fit that
+            // fails the gates never replaces the fit it grew from
+            // (measured basic c9: an invalid grown fit discarded a
+            // valid seed fit and the pipe was lost entirely).
+            if (!grown.valid || grown.inliers.length <= fit.inliers.length) {
+              break;
+            }
+            fit = grown;
+          }
+          if (fit.valid &&
+              fit.inliers.length >= _pipeMinInliers &&
+              (best == null || fit.inliers.length > best.inliers.length)) {
+            best = fit;
+          }
+        }
+      }
+      if (best == null) break;
+      for (final u in best.inliers) {
+        mask[u] = 1;
+      }
+      accepted++;
+    }
+  }
+  return accepted > 0 ? mask : null;
+}
+
+/// True when the cell at block coordinates (bx, by, bz) holds two tight,
+/// well-separated normal clusters — two planes meeting at a corner, not a
+/// pipe. The cell's channel normals are split by the sign of their dot
+/// with the dominant normal-covariance direction; a corner's two clusters
+/// each hug their mean within [_pipeCornerSplitDotMin] and the means sit
+/// ≥ [_pipeCornerClusterAngleMinDeg] apart. A pipe's normals sweep
+/// continuously, so some normal always sits far from both means. Cells
+/// with fewer than [_pipeCornerMinNormals] channel normals are judged
+/// only by the curvature mark (the mark stands).
+bool _isCornerCell(
+  _PointGrid grid,
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  Uint8List exclude,
+  double cell,
+  int bx,
+  int by,
+  int bz,
+) {
+  final ns = <Vector3>[];
+  for (var dx = -1; dx <= 1; dx++) {
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dz = -1; dz <= 1; dz++) {
+        final list = grid.cells[_packCoords(bx + dx, by + dy, bz + dz)];
+        if (list == null) continue;
+        for (final u in list) {
+          if (exclude[u] != 0) continue;
+          final len = normalLen[u];
+          if (!(len > _normalLengthEpsilon)) continue;
+          ns.add(
+            Vector3(
+              normals[u * 3] / len,
+              normals[u * 3 + 1] / len,
+              normals[u * 3 + 2] / len,
+            ),
+          );
+        }
+      }
+    }
+  }
+  if (ns.length < _pipeCornerMinNormals) return false;
+  double sxx = 0, sxy = 0, sxz = 0, syy = 0, syz = 0, szz = 0;
+  for (final n in ns) {
+    sxx += n.x * n.x;
+    sxy += n.x * n.y;
+    sxz += n.x * n.z;
+    syy += n.y * n.y;
+    syz += n.y * n.z;
+    szz += n.z * n.z;
+  }
+  final e = _largestEigenvector(sxx, sxy, sxz, syy, syz, szz);
+  if (e.length2 <= 0) return false;
+  double m1x = 0, m1y = 0, m1z = 0, m2x = 0, m2y = 0, m2z = 0;
+  var n1 = 0, n2 = 0;
+  for (final n in ns) {
+    if (n.dot(e) >= 0) {
+      m1x += n.x;
+      m1y += n.y;
+      m1z += n.z;
+      n1++;
+    } else {
+      m2x += n.x;
+      m2y += n.y;
+      m2z += n.z;
+      n2++;
+    }
+  }
+  if (n1 == 0 || n2 == 0) return false;
+  final l1 = math.sqrt(m1x * m1x + m1y * m1y + m1z * m1z);
+  final l2 = math.sqrt(m2x * m2x + m2y * m2y + m2z * m2z);
+  if (!(l1 > 0) || !(l2 > 0)) return false;
+  final c1x = m1x / l1, c1y = m1y / l1, c1z = m1z / l1;
+  final c2x = m2x / l2, c2y = m2y / l2, c2z = m2z / l2;
+  final sep = c1x * c2x + c1y * c2y + c1z * c2z;
+  if (math.acos(sep.clamp(-1.0, 1.0)) <
+      _pipeCornerClusterAngleMinDeg * math.pi / 180) {
+    return false;
+  }
+  for (final n in ns) {
+    final dot = n.dot(e) >= 0
+        ? n.x * c1x + n.y * c1y + n.z * c1z
+        : n.x * c2x + n.y * c2y + n.z * c2z;
+    if (dot.abs() < _pipeCornerSplitDotMin) return false;
+  }
+  return true;
+}
+
+(int, int, int) _unpackCoords(int key) {
+  const offset = 1 << 20;
+  return (
+    (key >> 42) - offset,
+    ((key >> 21) & ((1 << 21) - 1)) - offset,
+    (key & ((1 << 21) - 1)) - offset,
+  );
+}
+
+/// Distance of point [m] from the axis line through [centre] with
+/// direction [axis].
+double _radialDistance(
+  Float32List positions,
+  int m,
+  Vector3 centre,
+  Vector3 axis,
+) {
+  final dx = positions[m * 3] - centre.x;
+  final dy = positions[m * 3 + 1] - centre.y;
+  final dz = positions[m * 3 + 2] - centre.z;
+  final along = dx * axis.x + dy * axis.y + dz * axis.z;
+  final rx = dx - along * axis.x;
+  final ry = dy - along * axis.y;
+  final rz = dz - along * axis.z;
+  return math.sqrt(rx * rx + ry * ry + rz * rz);
+}
+
+/// The fraction of [_pipeAngularCoverageBins] equal angular bins the
+/// [angles] (radians in (−π, π]) occupy — at least one angle per bin.
+double _angularBinShare(List<double> angles) {
+  final bins = Uint8List(_pipeAngularCoverageBins);
+  for (final a in angles) {
+    final b =
+        (((a + math.pi) / (2 * math.pi)) * _pipeAngularCoverageBins).floor();
+    if (b >= 0 && b < _pipeAngularCoverageBins) bins[b] = 1;
+  }
+  var occupied = 0;
+  for (final b in bins) {
+    occupied += b;
+  }
+  return occupied / _pipeAngularCoverageBins;
+}
+
+/// Centre-refinement passes for the cylinder fit. Unvalidated until
+/// device-tested.
+const int _pipeCentrePasses = 4;
+
+/// Centre shift (metres) below which the refinement stops early.
+/// Unvalidated until device-tested.
+const double _pipeCentreShiftEpsilon = 1e-4;
+
+/// The eigenvalues of a symmetric 3 × 3 in descending order — cyclic
+/// Jacobi, deterministic sweep order, the same solver
+/// [_smallestEigenvector] runs.
+(double, double, double) _eigenvaluesSymmetric3(
+  double sxx,
+  double sxy,
+  double sxz,
+  double syy,
+  double syz,
+  double szz,
+) {
+  final a = [
+    [sxx, sxy, sxz],
+    [sxy, syy, syz],
+    [sxz, syz, szz],
+  ];
+  for (var sweep = 0; sweep < _maxJacobiSweeps; sweep++) {
+    final off = math.sqrt(
+      a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2],
+    );
+    if (!off.isFinite || off <= _jacobiEpsilon) break;
+    for (final (p, q) in [(0, 1), (0, 2), (1, 2)]) {
+      final apq = a[p][q];
+      if (apq.abs() <= _jacobiEpsilon) continue;
+      final tau = (a[q][q] - a[p][p]) / (2 * apq);
+      final t = _sign(tau) / (tau.abs() + math.sqrt(1 + tau * tau));
+      final c = 1 / math.sqrt(1 + t * t);
+      final s = t * c;
+      for (var k = 0; k < 3; k++) {
+        final akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - s * akq;
+        a[k][q] = s * akp + c * akq;
+      }
+      for (var k = 0; k < 3; k++) {
+        final apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - s * aqk;
+        a[q][k] = s * apk + c * aqk;
+      }
+    }
+  }
+  final e0 = a[0][0], e1 = a[1][1], e2 = a[2][2];
+  final maxE = math.max(e0, math.max(e1, e2));
+  final minE = math.min(e0, math.min(e1, e2));
+  return (maxE, e0 + e1 + e2 - maxE - minE, minE);
+}
+
+/// Unit eigenvector of the LARGEST eigenvalue of the symmetric matrix
+/// [[sxx, sxy, sxz], [sxy, syy, syz], [sxz, syz, szz]] — cyclic Jacobi,
+/// deterministic sweep order. Zero vector when the solve fails.
+Vector3 _largestEigenvector(
+  double sxx,
+  double sxy,
+  double sxz,
+  double syy,
+  double syz,
+  double szz,
+) {
+  final a = [
+    [sxx, sxy, sxz],
+    [sxy, syy, syz],
+    [sxz, syz, szz],
+  ];
+  final v = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+  ];
+  for (var sweep = 0; sweep < _maxJacobiSweeps; sweep++) {
+    final off = math.sqrt(
+      a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2],
+    );
+    if (!off.isFinite || off <= _jacobiEpsilon) break;
+    for (final (p, q) in [(0, 1), (0, 2), (1, 2)]) {
+      final apq = a[p][q];
+      if (apq.abs() <= _jacobiEpsilon) continue;
+      final tau = (a[q][q] - a[p][p]) / (2 * apq);
+      final t = _sign(tau) / (tau.abs() + math.sqrt(1 + tau * tau));
+      final c = 1 / math.sqrt(1 + t * t);
+      final s = t * c;
+      for (var k = 0; k < 3; k++) {
+        final akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - s * akq;
+        a[k][q] = s * akp + c * akq;
+      }
+      for (var k = 0; k < 3; k++) {
+        final apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - s * aqk;
+        a[q][k] = s * apk + c * aqk;
+      }
+      for (var k = 0; k < 3; k++) {
+        final vkp = v[k][p], vkq = v[k][q];
+        v[k][p] = c * vkp - s * vkq;
+        v[k][q] = s * vkp + c * vkq;
+      }
+    }
+  }
+  var best = 0;
+  if (a[1][1] > a[best][best]) best = 1;
+  if (a[2][2] > a[best][best]) best = 2;
+  final n = Vector3(v[0][best], v[1][best], v[2][best]);
+  final len = n.length;
+  if (!len.isFinite || len <= 0) return Vector3.zero();
+  n.scale(1 / len);
+  return n;
+}
+
+/// One validated cylinder over [members] (indices into [positions]):
+/// axis = largest eigenvector of the members' position covariance, centre
+/// and radius from a Kåsa circle fit on the plane ⊥ the axis, inliers =
+/// points within [tolerance] of the shell whose normal agrees radially.
+/// [valid] is the three-gate verdict (shell share, radius window, normal
+/// agreement). Deterministic; read-only.
+class _CylinderFit {
+  _CylinderFit({
+    required this.axis,
+    required this.centre,
+    required this.radius,
+    required this.inliers,
+    required this.valid,
+  });
+
+  final Vector3 axis;
+  final Vector3 centre;
+  final double radius;
+  final List<int> inliers;
+  final bool valid;
+}
+
+_CylinderFit _fitCylinder(
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  List<int> members,
+  double tolerance,
+  PlaneFitOptions o, {
+  Vector3? axis,
+  Vector3? seedCentre,
+  double? radiusHint,
+}) {
+  if (members.isEmpty) {
+    return _CylinderFit(
+      axis: Vector3.zero(),
+      centre: Vector3.zero(),
+      radius: 0,
+      inliers: const [],
+      valid: false,
+    );
+  }
+  var cx = 0.0, cy = 0.0, cz = 0.0;
+  for (final m in members) {
+    cx += positions[m * 3];
+    cy += positions[m * 3 + 1];
+    cz += positions[m * 3 + 2];
+  }
+  cx /= members.length;
+  cy /= members.length;
+  cz /= members.length;
+  final Vector3 axisDir;
+  if (axis != null) {
+    axisDir = axis.normalized();
+  } else {
+    var sxx = 0.0, sxy = 0.0, sxz = 0.0;
+    var syy = 0.0, syz = 0.0, szz = 0.0;
+    for (final m in members) {
+      final dx = positions[m * 3] - cx;
+      final dy = positions[m * 3 + 1] - cy;
+      final dz = positions[m * 3 + 2] - cz;
+      sxx += dx * dx;
+      sxy += dx * dy;
+      sxz += dx * dz;
+      syy += dy * dy;
+      syz += dy * dz;
+      szz += dz * dz;
+    }
+    axisDir = _largestEigenvector(sxx, sxy, sxz, syy, syz, szz);
+  }
+  if (axisDir.length2 <= 0) {
+    return _CylinderFit(
+      axis: axisDir,
+      centre: Vector3(cx, cy, cz),
+      radius: 0,
+      inliers: const [],
+      valid: false,
+    );
+  }
+  // In-plane basis ⊥ the axis.
+  final t1 = Vector3(1.0, 0.0, 0.0);
+  if (axisDir.x.abs() > 0.9) {
+    t1
+      ..x = 0.0
+      ..y = 1.0;
+  }
+  final t2 = axisDir.cross(t1).normalized();
+  t1
+    ..setFrom(t2.cross(axisDir))
+    ..normalize();
+  if (t2.length2 <= 0 || t1.length2 <= 0) {
+    return _CylinderFit(
+      axis: axisDir,
+      centre: Vector3(cx, cy, cz),
+      radius: 0,
+      inliers: const [],
+      valid: false,
+    );
+  }
+
+  // Robust centre + radius: the algebraic Kåsa circle fit is unusable
+  // here — on the deep-wide pipe (an annulus whose radial distance varies
+  // 0.021 → 0.056 by sector — a squashed pipe) it displaced the centre by
+  // 1.7× the true radius and doubled the radius, collapsing the radial-
+  // normal gate on PURE pipe points. Instead iterate a median-centred
+  // geometric fit from the member centroid (or [seedCentre]): radius =
+  // median radial distance, centre shift = mean (radial − R) over shell
+  // inliers. The median resists the sector-width spread; the shift is
+  // ⊥ the axis.
+  final centre = seedCentre == null
+      ? Vector3(cx, cy, cz)
+      : Vector3(seedCentre.x, seedCentre.y, seedCentre.z);
+  final maxCentreShift = seedCentre == null
+      ? double.infinity
+      : _pipeCentreClampMeters;
+  var radius = 0.0;
+  var prevShift = double.infinity;
+  for (var pass = 0; pass < _pipeCentrePasses; pass++) {
+    final rds = Float64List(members.length);
+    final agreeIdx = <int>[];
+    for (var i = 0; i < members.length; i++) {
+      final m = members[i];
+      final dx = positions[m * 3] - centre.x;
+      final dy = positions[m * 3 + 1] - centre.y;
+      final dz = positions[m * 3 + 2] - centre.z;
+      final along = dx * axisDir.x + dy * axisDir.y + dz * axisDir.z;
+      final rx = dx - along * axisDir.x;
+      final ry = dy - along * axisDir.y;
+      final rz = dz - along * axisDir.z;
+      final rd = math.sqrt(rx * rx + ry * ry + rz * rz);
+      rds[i] = rd;
+      final len = normalLen[m];
+      if (len > _normalLengthEpsilon && rd > 0) {
+        final dot = (normals[m * 3] * rx +
+                normals[m * 3 + 1] * ry +
+                normals[m * 3 + 2] * rz) /
+            (len * rd);
+        if (dot.abs() >= _pipeNormalDotMin) agreeIdx.add(i);
+      }
+    }
+    // Mode over the RADIALLY-AGREEING subset when it is substantial: the
+    // floor strip under a pipe agrees radially (its normal is vertical,
+    // the radial direction straight down) and is radially denser than the
+    // pipe annulus, hijacking an unconstrained mode to the floor (it
+    // refits to R ≥ 0.10 and dies on the radius window, so the pipe is
+    // never accepted). The agreeing subset concentrates on the annuli —
+    // the pipe's arc out-densifies the floor band.
+    List<double> modeBase;
+    final agreeShareOfMembers = agreeIdx.length / members.length;
+    if (agreeIdx.length >= _pipeMinInliers && agreeShareOfMembers >= 0.25) {
+      modeBase = [for (final i in agreeIdx) rds[i]];
+    } else {
+      modeBase = rds;
+    }
+    modeBase.sort();
+    final sorted = Float64List.fromList(modeBase);
+    // Densest annulus, not the median: the sliding window of width
+    // 2·[_pipeModeWindowMeters] holding the most members sets the radius.
+    // On a mixture (two parallel pipes of different radii + the floor
+    // strip under them — measured on two-pipes) the median lands BETWEEN
+    // the annuli (R 0.10-0.13, refused by the radius window) while the
+    // mode snaps to the denser pipe's annulus. [radiusHint] (growth
+    // passes) restricts the search to ± one window of the previous
+    // radius: an unconstrained growth refit walks the radius outward
+    // pass by pass (measured deep-wide c8: 0.17 → 0.20 → 0.24 → 0.27 —
+    // the 0.12-wide shell always contains a denser outer sliver), while
+    // the hinted search can only refine the previous annulus.
+    var lo = 0;
+    var modeCount = 0;
+    var modeRadius = sorted[sorted.length ~/ 2];
+    var start = 0;
+    if (radiusHint != null) {
+      final minR = radiusHint - _pipeModeWindowMeters;
+      while (start < sorted.length && sorted[start] < minR) {
+        start++;
+      }
+    }
+    for (var i = start; i < sorted.length; i++) {
+      if (radiusHint != null && sorted[i] - radiusHint > _pipeModeWindowMeters) {
+        break;
+      }
+      if (i > 0 && sorted[i] == sorted[i - 1]) continue;
+      final hi = sorted[i] + 2 * _pipeModeWindowMeters;
+      var j = lo;
+      if (j < i) j = i;
+      while (j < sorted.length && sorted[j] <= hi) {
+        j++;
+      }
+      lo = j;
+      final cnt = j - i;
+      if (cnt > modeCount) {
+        modeCount = cnt;
+        modeRadius = sorted[i] + _pipeModeWindowMeters;
+      }
+    }
+    final med = modeRadius;
+    var sx = 0.0, sy = 0.0, sz = 0.0;
+    var nIn = 0;
+    for (var i = 0; i < members.length; i++) {
+      final d = rds[i] - med;
+      if (d.abs() > tolerance) continue;
+      final m = members[i];
+      final dx = positions[m * 3] - centre.x;
+      final dy = positions[m * 3 + 1] - centre.y;
+      final dz = positions[m * 3 + 2] - centre.z;
+      final along = dx * axisDir.x + dy * axisDir.y + dz * axisDir.z;
+      final rx = dx - along * axisDir.x;
+      final ry = dy - along * axisDir.y;
+      final rz = dz - along * axisDir.z;
+      final rd = math.sqrt(rx * rx + ry * ry + rz * rz);
+      if (rd <= 0) continue;
+      final w = d / rd;
+      sx += rx * w;
+      sy += ry * w;
+      sz += rz * w;
+      nIn++;
+    }
+    radius = med;
+    if (nIn == 0) break;
+    final shift = math.sqrt(sx * sx + sy * sy + sz * sz) / nIn;
+    centre
+      ..x += sx / nIn
+      ..y += sy / nIn
+      ..z += sz / nIn;
+    if (seedCentre != null) {
+      // The centre of a pipe lies within its radius of every surface
+      // point, and the seed point sits on the surface: clamp the
+      // iterated centre to the seed neighbourhood so the fit cannot
+      // wander onto a larger competing annulus (measured on two-pipes:
+      // an unconstrained growth refit re-initialised at the mixed
+      // centroid, drifted between pipe and floor and converged at
+      // R 0.147 — past the radius window — while the anchored fit stays
+      // at R ≈ 0.05).
+      final dx = centre.x - seedCentre.x;
+      final dy = centre.y - seedCentre.y;
+      final dz = centre.z - seedCentre.z;
+      final d = math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d > maxCentreShift) {
+        final f = maxCentreShift / d;
+        centre
+          ..x = seedCentre.x + dx * f
+          ..y = seedCentre.y + dy * f
+          ..z = seedCentre.z + dz * f;
+      }
+    }
+    if (shift < _pipeCentreShiftEpsilon || shift > prevShift) break;
+    prevShift = shift;
+  }
+
+  // Shell inliers + radial-normal agreement.
+  final inliers = <int>[];
+  var agree = 0;
+  final angles = <double>[];
+  final normalAngles = <double>[];
+  for (var i = 0; i < members.length; i++) {
+    final m = members[i];
+    final dx = positions[m * 3] - centre.x;
+    final dy = positions[m * 3 + 1] - centre.y;
+    final dz = positions[m * 3 + 2] - centre.z;
+    final along = dx * axisDir.x + dy * axisDir.y + dz * axisDir.z;
+    final rx = dx - along * axisDir.x;
+    final ry = dy - along * axisDir.y;
+    final rz = dz - along * axisDir.z;
+    final dist = math.sqrt(rx * rx + ry * ry + rz * rz);
+    if ((dist - radius).abs() > tolerance) continue;
+    inliers.add(m);
+    angles.add(
+      math.atan2(
+        dx * t2.x + dy * t2.y + dz * t2.z,
+        dx * t1.x + dy * t1.y + dz * t1.z,
+      ),
+    );
+    final len = normalLen[m];
+    if (len > _normalLengthEpsilon) {
+      final nx = normals[m * 3] / len;
+      final ny = normals[m * 3 + 1] / len;
+      final nz = normals[m * 3 + 2] / len;
+      if (dist > 0) {
+        final dot = (nx * rx + ny * ry + nz * rz) / dist;
+        if (dot.abs() >= _pipeNormalDotMin) agree++;
+      }
+      // The normal's direction ⊥ the axis: a pipe's normals sweep the
+      // same angular arc as its surface, a flat strip's normals sit in
+      // one or two constant directions however their POINTS spread
+      // around the axis (see [_pipeMinNormalCoverage]).
+      final pn = nx * axisDir.x + ny * axisDir.y + nz * axisDir.z;
+      final gx = nx - pn * axisDir.x;
+      final gy = ny - pn * axisDir.y;
+      final gz = nz - pn * axisDir.z;
+      final gl = math.sqrt(gx * gx + gy * gy + gz * gz);
+      if (gl > 1e-6) {
+        normalAngles.add(
+          math.atan2(
+            gx * t2.x + gy * t2.y + gz * t2.z,
+            gx * t1.x + gy * t1.y + gz * t1.z,
+          ),
+        );
+      }
+    }
+  }
+  // Angular coverage of the inliers around the axis: the fraction of
+  // [_pipeAngularCoverageBins] equal bins holding at least one inlier. A
+  // pipe's arc wraps the axis; a flat strip's shell points spread across
+  // the strip's rectangle and can cover most bins (measured pipe-free
+  // seam strips: 0.67) — the NORMAL coverage below is what separates
+  // them.
+  var coverage = 0.0;
+  var normalCoverage = 0.0;
+  if (angles.length >= 2) {
+    coverage = _angularBinShare(angles);
+  }
+  if (normalAngles.length >= 2) {
+    normalCoverage = _angularBinShare(normalAngles);
+  }
+  if (inliers.isEmpty) {
+    return _CylinderFit(
+      axis: axisDir,
+      centre: centre,
+      radius: radius,
+      inliers: inliers,
+      valid: false,
+    );
+  }
+  final shellShare = inliers.length / members.length;
+  final agreeShare = agree / inliers.length;
+  // Robust radius for the acceptance window: the algebraic Kåsa radius
+  // inflates on partial arcs (a clean 31%-arc pipe shell refits to 2× the
+  // true radius), the median radial distance does not. Measured deep-wide:
+  // true pipe inlier median ≈ 0.045-0.055, corner-blend cylinders ≥ 0.09.
+  final dists = Float64List(inliers.length);
+  for (var i = 0; i < inliers.length; i++) {
+    final m = inliers[i];
+    final dx = positions[m * 3] - centre.x;
+    final dy = positions[m * 3 + 1] - centre.y;
+    final dz = positions[m * 3 + 2] - centre.z;
+    final along = dx * axisDir.x + dy * axisDir.y + dz * axisDir.z;
+    dists[i] = math.sqrt(
+      (dx - along * axisDir.x) * (dx - along * axisDir.x) +
+          (dy - along * axisDir.y) * (dy - along * axisDir.y) +
+          (dz - along * axisDir.z) * (dz - along * axisDir.z),
+    );
+  }
+  dists.sort();
+  final radiusRobust = dists.isEmpty
+      ? radius
+      : (dists.length.isOdd
+          ? dists[dists.length ~/ 2]
+          : (dists[dists.length ~/ 2 - 1] + dists[dists.length ~/ 2]) / 2);
+  final valid = shellShare >= _pipeMinClusterInlierFraction &&
+      radiusRobust >= o.pipeRadiusMinMeters &&
+      radiusRobust <= o.pipeRadiusMaxMeters &&
+      agreeShare >= _pipeNormalAgreeFraction &&
+      coverage >= _pipeMinAngularCoverage &&
+      normalCoverage >= _pipeMinNormalCoverage;
+  return _CylinderFit(
+    axis: axisDir,
+    centre: centre,
+    radius: radius,
+    inliers: inliers,
+    valid: valid,
+  );
+}
+
 // ── seeds ────────────────────────────────────────────────────────────────────
 
 class _Seed {
@@ -1057,12 +2454,14 @@ List<_Seed> _seedsFromPointSamples(
   Float32List normals,
   Float64List normalLen,
   double band,
-  PlaneFitOptions o,
-) {
+  PlaneFitOptions o, {
+  Uint8List? exclude,
+}) {
   final samples = _NormalSamples();
   for (var v = 0; v < normalLen.length; v++) {
     final len = normalLen[v];
     if (!(len > _normalLengthEpsilon)) continue;
+    if (exclude != null && exclude[v] != 0) continue;
     samples.add(
       positions[v * 3],
       positions[v * 3 + 1],
@@ -1151,8 +2550,9 @@ _NormalSamples _unclaimedNormalSamples(
   Float64List normalLen,
   Uint8List claimed,
   List<_Region> regions,
-  double band,
-) {
+  double band, {
+  Uint8List? exclude,
+}) {
   final samples = _NormalSamples();
   final planes = [
     for (final r in regions)
@@ -1160,6 +2560,7 @@ _NormalSamples _unclaimedNormalSamples(
   ];
   for (var v = 0; v < normalLen.length; v++) {
     if (claimed[v] != 0) continue;
+    if (exclude != null && exclude[v] != 0) continue;
     final len = normalLen[v];
     if (!(len > _normalLengthEpsilon)) continue;
     final px = positions[v * 3];
@@ -1284,9 +2685,10 @@ List<_Seed> _seedsFromSamples(
   final binCount = 6 * grid * grid;
   final sum = Float64List(binCount * 4); // per bin: nx, ny, nz, offset
   final tally = Uint32List(binCount);
-  // Per-bin signed offsets (unit normal · position) for the surface split
-  // below.
-  final offsets = List<List<double>>.generate(binCount, (_) => <double>[]);
+  // Per-sample signed offset (unit normal · position) and sample index per
+  // bin, so each cluster can re-derive its OWN axis afterwards.
+  final offsets = Float64List(sampleCount);
+  final members = List<List<int>>.generate(binCount, (_) => <int>[]);
   final pos = samples.positions;
   final nrm = samples.normals;
   for (var t = 0; t < sampleCount; t++) {
@@ -1302,7 +2704,8 @@ List<_Seed> _seedsFromSamples(
         ? sampleOffsets[t]
         : nx * pos[t * 3] + ny * pos[t * 3 + 1] + nz * pos[t * 3 + 2];
     sum[bin * 4 + 3] += off;
-    offsets[bin].add(off);
+    offsets[t] = off;
+    members[bin].add(t);
   }
 
   final candidates = <int>[];
@@ -1319,26 +2722,57 @@ List<_Seed> _seedsFromSamples(
   for (final bin in candidates) {
     if (kept.length >= _maxHistogramSeeds) break;
     final count = tally[bin];
-    var nx = sum[bin * 4] / count;
-    var ny = sum[bin * 4 + 1] / count;
-    var nz = sum[bin * 4 + 2] / count;
-    final len = math.sqrt(nx * nx + ny * ny + nz * nz);
+    // Bin-mean normal — the axis the offsets were planified against and
+    // the fallback when a cluster is too small to carry its own.
+    var bx = sum[bin * 4] / count;
+    var by = sum[bin * 4 + 1] / count;
+    var bz = sum[bin * 4 + 2] / count;
+    final len = math.sqrt(bx * bx + by * by + bz * bz);
     if (!len.isFinite || len <= _seedNormalEpsilon) continue;
-    nx /= len;
-    ny /= len;
-    nz /= len;
+    bx /= len;
+    by /= len;
+    bz /= len;
     // Split the bin's signed offsets into surfaces: one noisy plane's own
     // spread stays within a couple of distance bands, distinct parallel
     // surfaces lie further apart. Ascending scan → deterministic clusters.
-    final offs = offsets[bin]..sort();
+    final order = members[bin]..sort((a, b) {
+      final c = offsets[a].compareTo(offsets[b]);
+      return c != 0 ? c : a.compareTo(b);
+    });
     var start = 0;
-    for (var i = 1; i <= offs.length; i++) {
-      if (i < offs.length && offs[i] - offs[i - 1] <= gap) continue;
+    for (var i = 1; i <= order.length; i++) {
+      if (i < order.length &&
+          offsets[order[i]] - offsets[order[i - 1]] <= gap) {
+        continue;
+      }
       final clusterCount = i - start;
       if (clusterCount >= minCount && kept.length < _maxHistogramSeeds) {
+        // Seed from the CLUSTER's own samples, not the bin mean: a bin
+        // gathers every similarly-tilted surface, and a flat floor that
+        // shares its bin with a drift-tilted ground inherited the ground's
+        // tilt (1.6° on the measured deep-wide scene) — over a 22 m floor
+        // that tilts the seed's offsets by ±0.31 m and the band keeps only
+        // the central stripe (28% coverage). The cluster's mean normal is
+        // the surface's own axis, its offsets measured against it read the
+        // surface's true plane.
+        var cx = 0.0, cy = 0.0, cz = 0.0;
+        for (var k = start; k < i; k++) {
+          final t = order[k];
+          cx += nrm[t * 3];
+          cy += nrm[t * 3 + 1];
+          cz += nrm[t * 3 + 2];
+        }
+        var nx = bx, ny = by, nz = bz;
+        final clen = math.sqrt(cx * cx + cy * cy + cz * cz);
+        if (clen.isFinite && clen > _seedNormalEpsilon) {
+          nx = cx / clen;
+          ny = cy / clen;
+          nz = cz / clen;
+        }
         var d = 0.0;
         for (var k = start; k < i; k++) {
-          d += offs[k];
+          final t = order[k];
+          d += nx * pos[t * 3] + ny * pos[t * 3 + 1] + nz * pos[t * 3 + 2];
         }
         d /= clusterCount;
         var duplicate = false;
@@ -1537,6 +2971,117 @@ List<int> _growRefineLoop(
     final stable = !moved && _sameOwner(owner, regrown);
     owner = regrown;
     if (stable) break;
+  }
+  // Boundary polish: the nearest-seed rule hands a vertex that lies on
+  // TWO seed planes (the shared edge of two meeting surfaces) to whichever
+  // seed is nearer by float noise, and the loop above must not re-open
+  // that choice — moving it would shrink one region and trip the
+  // anti-shrink guard, freezing a boundary that runs one column INSIDE
+  // the neighbour surface (measured on the folded-10° wall pair: the
+  // shared column joined the flat wall, the drifted wall's outline began
+  // 0.05 m in, and the duplicate-wall merge's outline-AABB gate failed by
+  // one grid step). One deterministic pass after the loop settles: a
+  // vertex whose two best seed distances agree within
+  // [_assignTieBandFraction] of the band joins the seed whose axis its
+  // own normal agrees with — the surface it actually lies on. Feature
+  // points and normal-less vertices keep the nearest rule; blocked
+  // vertices are never touched.
+  return _polishTieBoundary(
+    owner,
+    seeds,
+    positions,
+    normals,
+    normalLen,
+    band,
+    o,
+    blocked: blocked,
+    featureMask: featureMask,
+    featureBand: featureBand,
+  );
+}
+
+/// The one-pass boundary tie resolution behind [_growRefineLoop]'s final
+/// polish: for each assignable vertex, among the seeds that pass the band
+/// and normal gates, those within `band · [_assignTieBandFraction]` of the
+/// nearest are one tie; the vertex joins the tie member with the highest
+/// sign-invariant axis agreement. With a single candidate the vertex keeps
+/// the plain nearest-seed result, so the pass only ever moves shared-edge
+/// vertices — never bulk-reattaches a region.
+List<int> _polishTieBoundary(
+  List<int> owner,
+  List<_Seed> seeds,
+  Float32List positions,
+  Float32List normals,
+  Float64List normalLen,
+  double band,
+  PlaneFitOptions o, {
+  Uint8List? blocked,
+  Uint8List? featureMask,
+  double featureBand = 0,
+}) {
+  if (seeds.length < 2) return owner;
+  final tie = band * _assignTieBandFraction;
+  final vertexCount = normalLen.length;
+  for (var v = 0; v < vertexCount; v++) {
+    if (blocked != null && blocked[v] != 0) continue;
+    // Polish belongs to REGION MEMBERS only: an unassigned vertex (owner
+    // −1) sits outside every band by decision of the nearest-seed rule,
+    // and assigning it here would silently bulk-attach strays to
+    // whichever seed sorts first (measured on the patch-on-floor scene:
+    // 169 band-less vertices joined the floor region this way, dissolved
+    // the duplicate level, and the demotion rule had nothing left to
+    // demote).
+    final current = owner[v];
+    if (current < 0 || current >= seeds.length) continue;
+    final isFeature =
+        featureMask != null && featureBand > 0 && featureMask[v] != 0;
+    final vl = normalLen[v];
+    if (isFeature || vl <= _normalLengthEpsilon) continue;
+    final px = positions[v * 3];
+    final py = positions[v * 3 + 1];
+    final pz = positions[v * 3 + 2];
+    final vx = normals[v * 3];
+    final vy = normals[v * 3 + 1];
+    final vz = normals[v * 3 + 2];
+    var nearest = double.infinity;
+    for (var s = 0; s < seeds.length; s++) {
+      final n = seeds[s].normal;
+      final a = (n.x * px + n.y * py + n.z * pz - seeds[s].d).abs();
+      if (a > band) continue;
+      final dot = ((vx * n.x + vy * n.y + vz * n.z) / vl).abs();
+      if (dot < o.normalDotThreshold) continue;
+      if (a < nearest) nearest = a;
+    }
+    // No candidate reached: keep the assignment untouched.
+    if (nearest.isInfinite) continue;
+    // The incumbent seed wins every tie it can still reach: only a tie
+    // member with a STRICTLY higher axis agreement takes the vertex. Two
+    // coplanar seeds — a small patch resting on a floor, or the twin
+    // seeds a noisy plane refines into — tie at dot ≈ 1 everywhere, and
+    // float dust must not arbitrate between them.
+    var bestSeed = current;
+    var bestDot = -1.0;
+    final ownN = seeds[current].normal;
+    final ownA = (ownN.x * px + ownN.y * py + ownN.z * pz - seeds[current].d)
+        .abs();
+    if (ownA <= nearest + tie) {
+      bestDot = ((vx * ownN.x + vy * ownN.y + vz * ownN.z) / vl).abs();
+    } else {
+      bestSeed = -1;
+    }
+    for (var s = 0; s < seeds.length; s++) {
+      if (s == bestSeed) continue;
+      final n = seeds[s].normal;
+      final a = (n.x * px + n.y * py + n.z * pz - seeds[s].d).abs();
+      if (a > nearest + tie) continue;
+      final dot = ((vx * n.x + vy * n.y + vz * n.z) / vl).abs();
+      if (dot < o.normalDotThreshold) continue;
+      if (dot > bestDot + _assignTieAxisMargin) {
+        bestDot = dot;
+        bestSeed = s;
+      }
+    }
+    if (bestSeed >= 0 && bestSeed != owner[v]) owner[v] = bestSeed;
   }
   return owner;
 }

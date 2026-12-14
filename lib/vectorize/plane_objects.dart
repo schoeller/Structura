@@ -503,6 +503,47 @@ class PlaneFitOptions {
   /// grid of normal bins. Unvalidated until device-tested.
   static const int defaultHistogramBins = 24;
 
+  /// Statistical outlier removal runs before any fitting: a point whose
+  /// mean distance to its nearest neighbours sits above the cloud's
+  /// mean + [defaultOutlierRemovalStdFactor] standard deviations is
+  /// excluded from seeding, assignment and the unclaimed accounting
+  /// ([PlaneFitResult.removedOutlierCount] reports the count). Off would
+  /// leave scattered noise points to seed phantom surfaces. Unvalidated
+  /// until device-tested.
+  static const bool defaultStatisticalOutlierRemoval = true;
+
+  /// Neighbours per point in the outlier statistic. Ten balances the
+  /// fence height on 400–1500 pts/m² surfaces against the cost of the
+  /// neighbourhood walk. Unvalidated until device-tested.
+  static const int defaultOutlierRemovalNeighbors = 10;
+
+  /// The outlier fence in standard deviations above the mean neighbour
+  /// distance. Two kept every measured synthetic surface (400–1500
+  /// pts/m²) intact while removing the scattered noise points.
+  /// Unvalidated until device-tested.
+  static const double defaultOutlierRemovalStdFactor = 2.0;
+
+  /// Pipe-like cylinders are detected before seeding and kept out of the
+  /// planes ([PlaneFitResult.pipePointCount] reports the count) — a
+  /// trench pipe's curved run otherwise seeds phantom walls. Unvalidated
+  /// until device-tested.
+  static const bool defaultDetectPipes = true;
+
+  /// Accepted cylinder radii, metres. Below the minimum the "cylinder" is
+  /// a rough surface patch; above the maximum it is drift-bent sheet.
+  /// The 0.10 maximum is measured: on the deep-wide synthetic it must
+  /// admit the true pipe (R mean 0.040, p95 0.063) while rejecting the
+  /// wall/floor corner-blend strips whose best-fit cylinders sit at
+  /// R ≥ 0.115 — every false acceptance in tuning was at R ≥ 0.115.
+  /// Unvalidated until device-tested.
+  static const double defaultPipeRadiusMinMeters = 0.02;
+  static const double defaultPipeRadiusMaxMeters = 0.10;
+
+  /// Cylinders accepted per fit. A trench section may carry several
+  /// pipes; the cap bounds the cost of the search. Unvalidated until
+  /// device-tested.
+  static const int defaultPipeMaxCylinders = 4;
+
   double normalDotThreshold = defaultNormalDotThreshold;
   double distanceBandVoxels = defaultDistanceBandVoxels;
   double distanceBandMinMeters = defaultDistanceBandMinMeters;
@@ -518,6 +559,13 @@ class PlaneFitOptions {
   double rippleMinPeriodMeters = defaultRippleMinPeriodMeters;
   double rippleMaxPeriodMeters = defaultRippleMaxPeriodMeters;
   int histogramBins = defaultHistogramBins;
+  bool statisticalOutlierRemoval = defaultStatisticalOutlierRemoval;
+  int outlierRemovalNeighbors = defaultOutlierRemovalNeighbors;
+  double outlierRemovalStdFactor = defaultOutlierRemovalStdFactor;
+  bool detectPipes = defaultDetectPipes;
+  double pipeRadiusMinMeters = defaultPipeRadiusMinMeters;
+  double pipeRadiusMaxMeters = defaultPipeRadiusMaxMeters;
+  int pipeMaxCylinders = defaultPipeMaxCylinders;
 }
 
 /// The output of one plane-fitting pass over a scan mesh.
@@ -528,6 +576,8 @@ class PlaneFitResult {
     required this.unclaimedPointCount,
     required this.voxelSizeMeters,
     this.inconsistentSurfaces = 0,
+    this.removedOutlierCount = 0,
+    this.pipePointCount = 0,
   });
 
   /// Fitted objects, ordered by descending inlier count then id.
@@ -537,7 +587,12 @@ class PlaneFitResult {
   final int pointCount;
 
   /// Vertices claimed by NO surviving object — including those whose regions
-  /// fell below the minimum region size and were dropped.
+  /// fell below the minimum region size and were dropped. Points excluded
+  /// BEFORE the fit (statistically removed outliers, detected pipe points)
+  /// are NOT counted here: they never took part, and their counts are
+  /// reported beside this one. The honest identity is
+  /// pointCount = claimed + unclaimedPointCount + removedOutlierCount +
+  /// pipePointCount.
   final int unclaimedPointCount;
 
   /// The effective voxel size the distance band was derived from (metres).
@@ -551,6 +606,19 @@ class PlaneFitResult {
   /// A report may state the count; the demoted objects stay in [objects].
   final int inconsistentSurfaces;
 
+  /// Mesh vertices the statistical outlier removal excluded before the
+  /// fit (scattered noise points whose neighbour distances sit far above
+  /// the cloud's typical spacing). Reported separately so the unclaimed
+  /// accounting stays honest: these points never took part in the fit.
+  final int removedOutlierCount;
+
+  /// Mesh vertices the pipe detector excluded before the fit — points on
+  /// a pipe-like cylinder that must not seed or join planes. No cylinder
+  /// object is fitted for them yet (the points are kept out, not
+  /// modelled); they are reported here and stay out of the unclaimed
+  /// count.
+  final int pipePointCount;
+
   /// `schemaVersion` 1: objects may gain classes/kinds/fields in later
   /// versions; parsers tolerate unknowns and never throw.
   Map<String, dynamic> toJson() => {
@@ -560,6 +628,9 @@ class PlaneFitResult {
         'voxelSizeMeters': _finite(voxelSizeMeters),
         if (inconsistentSurfaces > 0)
           'inconsistentSurfaces': inconsistentSurfaces,
+        if (removedOutlierCount > 0)
+          'removedOutlierCount': removedOutlierCount,
+        if (pipePointCount > 0) 'pipePointCount': pipePointCount,
         'objects': [
           for (final o in objects) o.toJson(),
         ],
@@ -589,6 +660,8 @@ class PlaneFitResult {
       unclaimedPointCount: _int(json['unclaimedPointCount']),
       voxelSizeMeters: _num(json['voxelSizeMeters']),
       inconsistentSurfaces: _int(json['inconsistentSurfaces']),
+      removedOutlierCount: _int(json['removedOutlierCount']),
+      pipePointCount: _int(json['pipePointCount']),
     );
   }
 }
