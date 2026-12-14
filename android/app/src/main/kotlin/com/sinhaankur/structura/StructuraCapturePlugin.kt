@@ -69,6 +69,10 @@ object FlatWallsSettings {
         missingConfidenceWeight = settings.missingConfidenceWeight,
         rejectStalePoseDepthPairs = settings.rejectStalePoseDepthPairs,
         liveSnapshotFrames = settings.liveSnapshotFrames,
+        distanceWeightEnabled = settings.distanceWeightEnabled,
+        distanceWeightStartMeters = settings.distanceWeightStartMeters,
+        distanceWeightEndMeters = settings.distanceWeightEndMeters,
+        distanceWeightFloor = settings.distanceWeightFloor,
         integrationMode = IntegrationMode.VOXEL_CENTER,
     )
   }
@@ -125,6 +129,10 @@ internal object StartSettings {
             missingConfidenceWeight = preset.missingConfidenceWeight,
             rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
             liveSnapshotFrames = preset.liveSnapshotFrames,
+            distanceWeightEnabled = preset.distanceWeightEnabled,
+            distanceWeightStartMeters = preset.distanceWeightStartMeters,
+            distanceWeightEndMeters = preset.distanceWeightEndMeters,
+            distanceWeightFloor = preset.distanceWeightFloor,
             integrationMode = preset.integrationMode,
         ))
   }
@@ -193,6 +201,10 @@ internal object ProgressEventBuilder {
       voxelCapReached: Boolean,
       spatial: SpatialCoverage,
       cameraYawDeg: Double,
+      // Mini-map payloads, defaulted empty for tests; the plugin always
+      // passes the worker-published volatiles.
+      walkPathXZ: DoubleArray = DoubleArray(0),
+      gridExtentMeters: DoubleArray = DoubleArray(0),
       liveExtras: Map<String, Any>? = null,
   ): Map<String, Any?> {
     val c = counters
@@ -237,6 +249,11 @@ internal object ProgressEventBuilder {
         "trackingLostTransitions" to stats.trackingLostTransitions,
         "sessionDepthMs" to stats.depthMs,
         "freshDepthFrames" to stats.freshDepthFrames,
+        // Mini-map data — the walked path (XZ pairs, world metres, origin at
+        // the session start, 5 cm cadence) and the fused grid's bounds
+        // (world metres). Empty arrays while there is nothing to draw.
+        "walkPathXZ" to walkPathXZ.toList(),
+        "gridExtentMeters" to gridExtentMeters.toList(),
     )
     if (liveExtras != null) map.putAll(liveExtras)
     return map
@@ -1589,6 +1606,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
         fusion.counters, fusion.sessionStats,
         fusion.lastVoxelFill, fusion.lastVoxelCapReached,
         fusion.lastSpatialCoverage, fusion.lastCameraYawDeg,
+        fusion.lastWalkPathXZ, fusion.lastGridExtentMeters,
         liveExtras))
   }
 

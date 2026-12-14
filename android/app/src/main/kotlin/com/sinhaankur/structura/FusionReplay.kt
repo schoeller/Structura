@@ -24,6 +24,10 @@ class ReplayOverrides(
     val confidenceMode: ConfidenceMode? = null,
     val confidenceSoftExponent: Float? = null,
     val confidenceSoftFloor: Float? = null,
+    val distanceWeightEnabled: Boolean? = null,
+    val distanceWeightStartMeters: Float? = null,
+    val distanceWeightEndMeters: Float? = null,
+    val distanceWeightFloor: Float? = null,
     val rejectStalePoseDepthPairs: Boolean? = null,
     val liveSnapshotFrames: Int? = null,
 ) {
@@ -35,6 +39,8 @@ class ReplayOverrides(
             edgeThresholdRelative != null || edgeThresholdMinMeters != null ||
             missingConfidenceWeight != null || confidenceMode != null ||
             confidenceSoftExponent != null || confidenceSoftFloor != null ||
+            distanceWeightEnabled != null || distanceWeightStartMeters != null ||
+            distanceWeightEndMeters != null || distanceWeightFloor != null ||
             rejectStalePoseDepthPairs != null || liveSnapshotFrames != null
 
     /** The recording's settings with every explicitly-set override applied. */
@@ -57,6 +63,10 @@ class ReplayOverrides(
         confidenceMode = confidenceMode ?: s.confidenceMode,
         confidenceSoftExponent = confidenceSoftExponent ?: s.confidenceSoftExponent,
         confidenceSoftFloor = confidenceSoftFloor ?: s.confidenceSoftFloor,
+        distanceWeightEnabled = distanceWeightEnabled ?: s.distanceWeightEnabled,
+        distanceWeightStartMeters = distanceWeightStartMeters ?: s.distanceWeightStartMeters,
+        distanceWeightEndMeters = distanceWeightEndMeters ?: s.distanceWeightEndMeters,
+        distanceWeightFloor = distanceWeightFloor ?: s.distanceWeightFloor,
         rejectStalePoseDepthPairs = rejectStalePoseDepthPairs ?: s.rejectStalePoseDepthPairs,
         integrationMode = integrationMode ?: s.integrationMode,
         liveSnapshotFrames = liveSnapshotFrames ?: s.liveSnapshotFrames,
@@ -88,6 +98,10 @@ class ReplayOverrides(
         confidenceMode?.let { put("confidenceMode", "\"$it\"") }
         confidenceSoftExponent?.let { put("confidenceSoftExponent", "$it") }
         confidenceSoftFloor?.let { put("confidenceSoftFloor", "$it") }
+        distanceWeightEnabled?.let { put("distanceWeightEnabled", "$it") }
+        distanceWeightStartMeters?.let { put("distanceWeightStartMeters", "$it") }
+        distanceWeightEndMeters?.let { put("distanceWeightEndMeters", "$it") }
+        distanceWeightFloor?.let { put("distanceWeightFloor", "$it") }
         rejectStalePoseDepthPairs?.let { put("rejectStalePoseDepthPairs", "$it") }
         liveSnapshotFrames?.let { put("liveSnapshotFrames", "$it") }
         b.append("}")

@@ -91,10 +91,11 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
 object Recording {
     const val MAGIC = 0x53545231
     const val FOOTER = MAGIC xor 0x45
-    const val VERSION = 4
+    const val VERSION = 5
     const val VERSION_2 = 2
     const val VERSION_3 = 3
     const val VERSION_4 = 4
+    const val VERSION_5 = 5
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
@@ -240,7 +241,7 @@ class RecordingWriter(
         if (settingsWritten || frames != 0) throw IOException("recording settings already written")
         try {
             val modeUtf8 = settings.modeLabel.toByteArray(Charsets.UTF_8)
-            val fields = ByteBuffer.allocate(modeUtf8.size + 69).order(ByteOrder.LITTLE_ENDIAN)
+            val fields = ByteBuffer.allocate(modeUtf8.size + 82).order(ByteOrder.LITTLE_ENDIAN)
             fields.putInt(modeUtf8.size)
             fields.put(modeUtf8)
             fields.putFloat(settings.voxelSizeMeters)
@@ -267,6 +268,12 @@ class RecordingWriter(
             fields.put((if (settings.confidenceMode == ConfidenceMode.SOFT) 1 else 0).toByte())
             fields.putFloat(settings.confidenceSoftExponent)
             fields.putFloat(settings.confidenceSoftFloor)
+            // VERSION 5: the distance weight, so a replay discounts far depth
+            // exactly as the capture did instead of today's defaults.
+            fields.put((if (settings.distanceWeightEnabled) 1 else 0).toByte())
+            fields.putFloat(settings.distanceWeightStartMeters)
+            fields.putFloat(settings.distanceWeightEndMeters)
+            fields.putFloat(settings.distanceWeightFloor)
             val arr = fields.array()
             // Settings have only a length word; unlike frame blocks, no reserved word.
             out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(arr.size).array())
@@ -579,8 +586,9 @@ object RecordingReader {
             val magic = r.i32()
             if (magic != Recording.MAGIC) throw RecordingException("bad magic")
             val version = r.i32()
-            if (version != Recording.VERSION && version != Recording.VERSION_3 &&
-                version != Recording.VERSION_2 && version != Recording.LEGACY_VERSION
+            if (version != Recording.VERSION && version != Recording.VERSION_4 &&
+                version != Recording.VERSION_3 && version != Recording.VERSION_2 &&
+                version != Recording.LEGACY_VERSION
             ) {
                 throw RecordingException("unsupported version: $version")
             }
@@ -622,6 +630,19 @@ object RecordingReader {
                 else defaults.confidenceMode
             val confidenceSoftExponent = if (v4) s.f32() else defaults.confidenceSoftExponent
             val confidenceSoftFloor = if (v4) s.f32() else defaults.confidenceSoftFloor
+            // VERSION 5 appends the distance weight; every older recording
+            // reads it as the shared default (enabled — a v4 recording was
+            // captured before the weight existed, and the replay of its
+            // pixels is the ablation bench, see ReplayOverrides).
+            val v5 = version >= Recording.VERSION_5
+            val distanceWeightEnabled = if (v5) s.bytes(1)[0] == 1.toByte()
+                else defaults.distanceWeightEnabled
+            val distanceWeightStartMeters = if (v5) s.f32()
+                else defaults.distanceWeightStartMeters
+            val distanceWeightEndMeters = if (v5) s.f32()
+                else defaults.distanceWeightEndMeters
+            val distanceWeightFloor = if (v5) s.f32()
+                else defaults.distanceWeightFloor
             settings = CaptureSettings(
                 modeLabel = mode, voxelSizeMeters = voxel, minDepthMeters = minD,
                 maxDepthMeters = maxD, maxWeight = maxW, hardVoxelCap = cap,
@@ -638,6 +659,10 @@ object RecordingReader {
                 confidenceMode = confidenceMode,
                 confidenceSoftExponent = confidenceSoftExponent,
                 confidenceSoftFloor = confidenceSoftFloor,
+                distanceWeightEnabled = distanceWeightEnabled,
+                distanceWeightStartMeters = distanceWeightStartMeters,
+                distanceWeightEndMeters = distanceWeightEndMeters,
+                distanceWeightFloor = distanceWeightFloor,
             )
         }
 
