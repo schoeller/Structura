@@ -224,6 +224,9 @@ class ScanFusion(
             lastPackMs = 0f
             lastVoxelFill = 0.0
             lastVoxelCapReached = false
+            walkPath.clear()
+            lastWalkPathXZ = DoubleArray(0)
+            lastGridExtentMeters = DoubleArray(0)
             // The grid is empty again: publish an EMPTY snapshot to the
             // surface-preview listener, so the renderer drops the previous
             // scan's drawn points — a new `start` can keep the same ARCore
@@ -456,6 +459,7 @@ class ScanFusion(
             }
             grid.integrate(packet)
             lastForwardXZ = SpatialCoverageMath.cameraForward(packet.pose)
+            noteCameraPosition(packet.pose)
             val ms = grid.lastIntegrateMs
             avgIntegrateMs = if (avgIntegrateMs == 0f) ms else avgIntegrateMs + 0.2f * (ms - avgIntegrateMs)
             if (ms > maxIntegrateMs) maxIntegrateMs = ms
@@ -498,6 +502,36 @@ class ScanFusion(
     @Volatile var lastVoxelCapReached: Boolean = false
         private set
 
+    /**
+     * Walked path for the scan screen's mini-map, published by the worker in
+     * [maybeEmitProgress] via [WalkPath]: flat [x0, z0, x1, z1, …] world
+     * metres. A point is kept when the camera moved more than
+     * [WalkPath.stepMeters] from the last kept one; the world frame's origin
+     * is the session start (ARCore's world origin), Y is up, so XZ is the
+     * top-down plane. Replaced wholesale, so a volatile read always sees one
+     * coherent snapshot. Empty until the first integrated frame.
+     */
+    @Volatile var lastWalkPathXZ: DoubleArray = DoubleArray(0)
+        private set
+
+    /**
+     * Fused-grid bounds for the mini-map's scanned-area rectangle, published
+     * by the worker in [maybeEmitProgress] from [TsdfGrid.extentMeters]:
+     * flat [minX, minY, minZ, maxX, maxY, maxZ] world metres (the map draws
+     * the XZ pair). Empty while the grid holds no voxels.
+     */
+    @Volatile var lastGridExtentMeters: DoubleArray = DoubleArray(0)
+        private set
+
+    /** Worker-confined path accumulator behind [lastWalkPathXZ]. */
+    private val walkPath = WalkPath()
+
+    /** Worker-only: maybe append the camera's ground position to the path. */
+    private fun noteCameraPosition(pose: FramePose) {
+        walkPath.note(pose.tx, pose.tz)
+    }
+
+
     /** World-space forward of the most recently integrated packet's camera,
      *  captured in [process] right after integration (the packet's buffers are
      *  released before [maybeEmitProgress] runs, so the pose must be copied
@@ -522,6 +556,10 @@ class ScanFusion(
         // the main thread whenever it does emit).
         lastVoxelFill = voxelFillRatio(n, grid.settings.hardVoxelCap)
         lastVoxelCapReached = grid.capReached
+        // Mini-map data: the walked path snapshot (copied — the accumulator
+        // keeps mutating) and the grid's world-metre bounds.
+        lastWalkPathXZ = walkPath.snapshot()
+        lastGridExtentMeters = grid.extentMeters() ?: DoubleArray(0)
         val l = listener ?: return
         // Spatial coverage is computed HERE on the worker (the grid is
         // thread-confined) from a cheap band sample — never Surface-Nets — and
@@ -673,6 +711,9 @@ class ScanFusion(
             lastPackMs = 0f
             lastVoxelFill = 0.0
             lastVoxelCapReached = false
+            walkPath.clear()
+            lastWalkPathXZ = DoubleArray(0)
+            lastGridExtentMeters = DoubleArray(0)
         }
     }
 
@@ -733,4 +774,68 @@ class ScanFusion(
             if (hardVoxelCap <= 0) 0.0
             else (voxelCount.toDouble() / hardVoxelCap).coerceIn(0.0, 1.0)
     }
+}
+
+/**
+ * The walked-path accumulator behind [ScanFusion.lastWalkPathXZ] — the
+ * scan screen's mini-map input. Confined to the fusion worker: [note] runs
+ * per integrated frame, [snapshot] copies for publication.
+ *
+ * Cadence: a point is kept only when the camera's ground position moved more
+ * than [stepMeters] (5 cm, the Scan3D convention) from the last KEPT point —
+ * standing still or micro-jittering adds nothing. Memory bound: at
+ * [maxPoints] kept points the path is decimated wholesale (every other point
+ * dropped, the newest always kept, so the line stays connected to the
+ * camera) — a long scan's map only gets coarser, never unbounded.
+ */
+internal class WalkPath(
+    val stepMeters: Double = 0.05,
+    val maxPoints: Int = 1200,
+) {
+    private val pts = ArrayList<Double>(256)
+    private var lastX = Double.NaN
+    private var lastZ = Double.NaN
+
+    /** Maybe keep the camera ground position ([x], [z], world metres). */
+    fun note(x: Float, z: Float) {
+        val xd = x.toDouble()
+        val zd = z.toDouble()
+        if (!lastX.isNaN()) {
+            val dx = xd - lastX
+            val dz = zd - lastZ
+            if (dx * dx + dz * dz <= stepMeters * stepMeters) return
+        }
+        pts.add(xd)
+        pts.add(zd)
+        lastX = xd
+        lastZ = zd
+        if (pts.size >= maxPoints * 2) decimate()
+    }
+
+    /** Every other point dropped, the newest always kept. */
+    private fun decimate() {
+        val kept = ArrayList<Double>(pts.size / 2 + 2)
+        var i = 0
+        val last = pts.size - 2
+        while (i < last) {
+            kept.add(pts[i])
+            kept.add(pts[i + 1])
+            i += 4
+        }
+        kept.add(pts[last])
+        kept.add(pts[last + 1])
+        pts.clear()
+        pts.addAll(kept)
+    }
+
+    fun clear() {
+        pts.clear()
+        lastX = Double.NaN
+        lastZ = Double.NaN
+    }
+
+    /** Coherent copy for the volatile publication. */
+    fun snapshot(): DoubleArray = pts.toDoubleArray()
+
+    val pointCount: Int get() = pts.size / 2
 }

@@ -342,6 +342,27 @@ class CaptureSettings(
      */
     val confidenceSoftFloor: Float = 0.05f,
     /**
+     * Distance weight for far depth (Android): pixels past
+     * [distanceWeightStartMeters] weigh LINEARLY less, reaching
+     * [distanceWeightFloor] at [distanceWeightEndMeters] and keeping the
+     * floor beyond — far surfaces count less but are never cut off, so a
+     * large room keeps its far walls (at reduced trust) where a hard cutoff
+     * would delete them. Measured evidence (three STR1 recordings on this
+     * machine, scripts/str1_noise_by_distance.py, MEASUREMENT-SUMMARY.txt):
+     * the dominant-plane depth residual is FLAT ≈0.8–0.9 cm at every
+     * distance, while the reported confidence collapses (≈1.0 near → ≈0.4
+     * at 3–4 m → ≈0.06 past 6 m, normalised) and the valid-pixel share
+     * falls to ≈1% past 6 m — the curve follows that collapse plus the
+     * Scan3D precedent (their claim: Android depth noisy past ≈3 m, dropped
+     * past 4 m). The fusion OUTCOME of the weight is not device-validated.
+     * [distanceWeightEnabled] = false (or end ≤ start) restores the old
+     * behaviour exactly.
+     */
+    val distanceWeightEnabled: Boolean = true,
+    val distanceWeightStartMeters: Float = 3f,
+    val distanceWeightEndMeters: Float = 6f,
+    val distanceWeightFloor: Float = 0.25f,
+    /**
      * Skip a frame whose depth image timestamp is far from its camera pose
      * timestamp: pairing the CURRENT pose with an OLD depth image smears the
      * geometry along the camera path. The gap limit is 2× the measured
@@ -377,12 +398,36 @@ class CaptureSettings(
             "confidenceSoftExponent must be in (0, 4]"
         }
         require(confidenceSoftFloor in 0f..1f) { "confidenceSoftFloor out of range" }
+        require(distanceWeightStartMeters > 0f) {
+            "distanceWeightStartMeters must be positive"
+        }
+        require(distanceWeightEndMeters >= distanceWeightStartMeters) {
+            "distanceWeightEndMeters must be >= distanceWeightStartMeters"
+        }
+        require(distanceWeightFloor in 0f..1f) { "distanceWeightFloor out of range" }
         require(liveSnapshotFrames >= 1) { "liveSnapshotFrames must be >= 1" }
     }
 
     /** Distance-scaled depth-edge threshold at depth [z] (metres). */
     fun edgeThresholdMeters(z: Float): Float =
         maxOf(edgeThresholdMinMeters, edgeThresholdRelative * z)
+
+    /**
+     * Distance weight factor at depth [z] (metres): 1 at or inside
+     * [distanceWeightStartMeters], linear down to [distanceWeightFloor] at
+     * [distanceWeightEndMeters], flat floor beyond. Exactly 1 everywhere
+     * when the feature is off or the band is degenerate (end ≤ start), so
+     * callers may multiply unconditionally.
+     */
+    fun distanceWeightScale(z: Float): Float {
+        if (!distanceWeightEnabled ||
+            distanceWeightEndMeters <= distanceWeightStartMeters) return 1f
+        if (z <= distanceWeightStartMeters) return 1f
+        if (z >= distanceWeightEndMeters) return distanceWeightFloor
+        val t = (z - distanceWeightStartMeters) /
+            (distanceWeightEndMeters - distanceWeightStartMeters)
+        return 1f + (distanceWeightFloor - 1f) * t
+    }
 
     companion object {
         /**
@@ -479,6 +524,10 @@ class CaptureSettings(
         b.append(",\"confidenceMode\":\"$confidenceMode\"")
         b.append(",\"confidenceSoftExponent\":$confidenceSoftExponent")
         b.append(",\"confidenceSoftFloor\":$confidenceSoftFloor")
+        b.append(",\"distanceWeightEnabled\":$distanceWeightEnabled")
+        b.append(",\"distanceWeightStartMeters\":$distanceWeightStartMeters")
+        b.append(",\"distanceWeightEndMeters\":$distanceWeightEndMeters")
+        b.append(",\"distanceWeightFloor\":$distanceWeightFloor")
         b.append(",\"rejectStalePoseDepthPairs\":$rejectStalePoseDepthPairs")
         b.append(",\"integrationMode\":\"$integrationMode\"")
         b.append(",\"liveSnapshotFrames\":$liveSnapshotFrames")
@@ -1062,12 +1111,18 @@ class IntegrationStats {
      *  the diagnostics view of how many observations the soft weight actually
      *  discounted (they would have been REJECTED under HARD mode's cutoff). */
     var softWeighted = 0L
+    /** Pixels whose weight the distance weight discounted (factor < 1) —
+     *  the diagnostics view of how much far depth the distance weight
+     *  actually touched (a large room shows a steady stream; a small one,
+     *  almost none). */
+    var distanceWeighted = 0L
 
     fun reset() {
         observations = 0; voxelsNew = 0; voxelsRefined = 0; capHits = 0
         rejectedRange = 0; rejectedConfidence = 0; rejectedOutside = 0
         rejectedOverTruncation = 0; projectiveObservations = 0
         softWeighted = 0
+        distanceWeighted = 0
     }
 
     fun toJson(): String =
@@ -1077,7 +1132,8 @@ class IntegrationStats {
             "\"rejectedOutside\":$rejectedOutside," +
             "\"rejectedOverTruncation\":$rejectedOverTruncation," +
             "\"projectiveObservations\":$projectiveObservations," +
-            "\"softWeighted\":$softWeighted}"
+            "\"softWeighted\":$softWeighted," +
+            "\"distanceWeighted\":$distanceWeighted}"
 }
 
 // ── TSDF grid ────────────────────────────────────────────────────────────────
@@ -1131,6 +1187,20 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             }
         }
         return intArrayOf(minXI, minYI, minZI, maxXI, maxYI, maxZI)
+    }
+
+    /**
+     * Voxel-grid bounds in WORLD METRES as (minX, minY, minZ, maxX, maxY,
+     * maxZ) — the lattice corners of [boundsIndices] scaled by the voxel
+     * size; null while the grid holds no voxels. Read-only view for the scan
+     * screen's mini-map; no fusion behaviour reads it.
+     */
+    fun extentMeters(): DoubleArray? {
+        val b = boundsIndices() ?: return null
+        val vs = settings.voxelSizeMeters.toDouble()
+        return doubleArrayOf(
+            b[0] * vs, b[1] * vs, b[2] * vs,
+            (b[3] + 1) * vs, (b[4] + 1) * vs, (b[5] + 1) * vs)
     }
 
     fun reset() {
@@ -1380,11 +1450,15 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
             }
         }
         // The observation's final weight: incidence/edge quality discounted
-        // by the confidence scale — exactly 1.0 unless this packet had no
-        // confidence image while confidence handling is configured
-        // (missingConfidenceWeight) or the mode is SOFT (the confidence
-        // ratio, floored). HARD mode with the image present keeps scale 1.0.
-        val wFinal = wInc * confWeightScale
+        // by the confidence scale and by the distance weight — exactly 1.0
+        // unless this packet had no confidence image while confidence
+        // handling is configured (missingConfidenceWeight), the mode is SOFT
+        // (the confidence ratio, floored), or the pixel is past the
+        // distance-weight start (linear falloff to the floor). HARD mode
+        // with the image present inside the start distance keeps scale 1.0.
+        val distanceScale = s.distanceWeightScale(z)
+        if (distanceScale < 1f) integrationStats.distanceWeighted++
+        val wFinal = wInc * confWeightScale * distanceScale
         return PixelObservation(dx, dy, z, wFinal, r, g, b, haveColour)
     }
 
