@@ -192,13 +192,17 @@ u32`. flags bit0 = normals, bit1 = colors.
 **STC1 (cloud):** `magic u32 | pCount u32 | flags u32 | positions pCount·3 f32 |
 [colors pCount·4 u8] | [confidence pCount f32]`. flags bit0 = colors, bit1 = conf.
 
-## STR1 v4 recordings and provenance
+## STR1 recordings and provenance
 
-Frame recordings are STR1 **version 4** (per-frame CRC32; v4 appends the seven
-fusion gate settings; v2/v3/legacy layouts still read). The `.meta.json`
+Frame recordings are STR1 **version 5** on Android from the distance-weight
+work onward (per-frame CRC32; v4 appended the seven fusion gate settings; v5
+appends the four distance-weight settings, +13 settings bytes; v2/v3/legacy
+layouts still read, with pre-v5 recordings replaying at the full weight they
+captured). The `.meta.json`
 sidecar carries health and linkage; `scan.json` stores `recordingPath` once
 the recording is linked after Done, and deleting the scan deletes a linked
-recording. iPhone recordings use the same format at up to 10 frames/s
+recording. iPhone recordings use the same format at version 4 and up to 10
+frames/s
 (`test/fixtures/ios_sample.str1` is read by an Android test); replay exists
 only in the Android engine. Geometry provenance is not yet recorded: exports
 do not state whether points come from native depth, fused surfaces or
