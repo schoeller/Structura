@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -99,6 +100,12 @@ const Duration kStallGuidanceAfterNoGrowth = Duration(seconds: 12);
 /// The aim-to-fit prompt: the aim line shown while the live preview has
 /// nothing to recognise (no surface in the aim cylinder, or too few points).
 const String _aimPromptLine = 'Point at a surface to recognise it';
+
+/// The scan-area-full marker label: the pill under the status chip while the
+/// fused voxel grid sits at its hard cap (Android; other builds never send
+/// the cap state, so the marker never shows there). The wording mirrors the
+/// [_voxelFullWarning] guidance line — one state, two surfaces.
+const String _scanAreaFullMarker = 'Scan area full';
 
 /// The warning line for the current grid state: [_voxelFullWarning] once the
 /// cap was hit, [_voxelAlmostFullWarning] from 80% fill, null below the
@@ -620,6 +627,21 @@ class _CaptureScreenState extends State<CaptureScreen>
   double? _voxelFill;
   bool _voxelCapReached = false;
 
+  /// Mini-map data, from the latest event: the walked path (flat XZ world
+  /// metres, 5 cm cadence, origin at the session start) and the fused grid's
+  /// world-metre bounds. Null when the build doesn't send them (iOS, older
+  /// Android) — the map and its toggle then never appear. The map is
+  /// hideable ([_mapOpen]); a hidden map keeps accumulating data.
+  List<double>? _walkPath;
+  List<double>? _gridExtent;
+  bool _mapOpen = true;
+
+  /// Whether the mini-map has anything to draw: at least one path segment.
+  bool get _hasMiniMapData {
+    final p = _walkPath;
+    return p != null && p.length >= 4;
+  }
+
   /// Absolute coverage (I04): the measured cell evidence, fed from every
   /// world-space geometry batch the events deliver (`incrementalMesh`, and
   /// the live-fit snapshots' `livePoints`). Null until the first batch —
@@ -1089,6 +1111,10 @@ class _CaptureScreenState extends State<CaptureScreen>
     _cameraYawDeg = 0;
     _voxelFill = null;
     _voxelCapReached = false;
+    // The dead session's walk and grid footprint must never leak into the
+    // new session's mini-map (the map stays as the user left it: _mapOpen).
+    _walkPath = null;
+    _gridExtent = null;
     // Absolute coverage (I04): the dead session's cell evidence must never
     // leak into this one.
     _coverageGrid.clear();
@@ -1358,6 +1384,16 @@ class _CaptureScreenState extends State<CaptureScreen>
       // iOS / older builds) so the last known state stays honest otherwise.
       if (e.voxelFill != null) _voxelFill = e.voxelFill!;
       if (e.voxelCapReached != null) _voxelCapReached = e.voxelCapReached!;
+      // Mini-map: kept only when reported AND well-formed (a malformed path
+      // must never throw on the event thread; odd-length is not drawable).
+      if (e.walkPathXZ != null &&
+          e.walkPathXZ!.length >= 4 &&
+          e.walkPathXZ!.length.isEven) {
+        _walkPath = e.walkPathXZ!;
+      }
+      if (e.gridExtentMeters != null && e.gridExtentMeters!.length == 6) {
+        _gridExtent = e.gridExtentMeters!;
+      }
       if (e.loopClosed) _loopDrift = e.driftMeters;
       // live acquisition counters — drops and failures are visible, not hidden
       if (e.acquired != null) {
@@ -2877,9 +2913,50 @@ class _CaptureScreenState extends State<CaptureScreen>
                           onPressed: () =>
                               setState(() => _detailsOpen = !_detailsOpen),
                         ),
+                      if (_live && _hasMiniMapData)
+                        _HudIconButton(
+                          icon: _mapOpen ? Icons.map : Icons.map_outlined,
+                          tooltip: _mapOpen ? 'Hide map' : 'Show map',
+                          onPressed: () =>
+                              setState(() => _mapOpen = !_mapOpen),
+                        ),
                     ],
                   ),
                 ),
+                if (_live && _voxelCapReached)
+                  // The scan-area-full marker: the grid is at its hard cap and
+                  // every new surface is being refused (Android only — the
+                  // cap state arrives in the progress event's
+                  // `voxelCapReached`). A visible flag over the camera view,
+                  // not just the bottom guidance line: the user can act while
+                  // the phone points away from the HUD. IgnorePointer: it
+                  // must never eat a touch meant for the camera view.
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: Insets.s),
+                    child: IgnorePointer(
+                      child: _VoxelCapMarker(),
+                    ),
+                  ),
+                if (_live && _mapOpen && _hasMiniMapData)
+                  // The mini-map: a small top-down view of the walked path
+                  // and the fused grid's footprint (XZ world metres, Y up,
+                  // origin at the session start). Right-aligned so it stays
+                  // clear of the status chip; the toggle lives in the row
+                  // above, and builds without map data (iOS, older Android)
+                  // never show either the map or its toggle.
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: Insets.s),
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: Insets.m),
+                        child: _MiniMap(
+                          pathXZ: _walkPath!,
+                          extentMeters: _gridExtent,
+                        ),
+                      ),
+                    ),
+                  ),
                 if (_live && _detailsOpen)
                   Flexible(
                     child: Padding(
@@ -3400,6 +3477,169 @@ class _StatusChip extends StatelessWidget {
           ),
         CaptureStatusKind.error => ('Error', Icons.error_outline, _hudRed),
       };
+}
+
+/// The scan-area-full marker: a red pill with a box icon and
+/// [_scanAreaFullMarker], mirroring [_StatusChip]'s styling so the two read
+/// as the same HUD family. Shown while the fused voxel grid is at its hard
+/// cap — the grid's own state (`voxelCapReached` in the progress event),
+/// never invented on builds that do not report it (iOS, older Android).
+class _VoxelCapMarker extends StatelessWidget {
+  const _VoxelCapMarker();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const ValueKey('scan_area_full_marker'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: _hudRed.withValues(alpha: 0.9)),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.inventory_2, color: _hudRed, size: 16),
+          SizedBox(width: 6),
+          Text(
+            _scanAreaFullMarker,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The mini-map: a small top-down card showing the walked path (blue) and
+/// the fused grid's footprint (white rectangle), drawn from the progress
+/// event's `walkPathXZ` / `gridExtentMeters`. World frame: XZ is the ground
+/// plane (Y up), the origin is the session start, and −Z (the phone's
+/// initial forward) points UP on the map, so the map reads like a floor
+/// plan seen from above with the user starting at its centre heading up.
+/// Data arrives only from builds that publish it (Android); the widget is
+/// never constructed without at least one path segment.
+class _MiniMap extends StatelessWidget {
+  const _MiniMap({required this.pathXZ, this.extentMeters});
+
+  /// Flat [x0, z0, x1, z1, …] world metres, even length ≥ 4.
+  final List<double> pathXZ;
+
+  /// Flat [minX, minY, minZ, maxX, maxY, maxZ] world metres, or null.
+  final List<double>? extentMeters;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const ValueKey('mini_map'),
+      width: 132,
+      height: 132,
+      decoration: ShapeDecoration(
+        color: Colors.black.withValues(alpha: 0.55),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.25)),
+        ),
+      ),
+      child: CustomPaint(painter: _MiniMapPainter(pathXZ, extentMeters)),
+    );
+  }
+}
+
+/// Paints the walked path and the grid footprint, uniformly scaled into the
+/// card with an 8 px margin and centred. Path always; footprint only when
+/// the build sent one.
+class _MiniMapPainter extends CustomPainter {
+  _MiniMapPainter(this.pathXZ, this.extentMeters);
+
+  final List<double> pathXZ;
+  final List<double>? extentMeters;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // World bounds: the path first, widened by the footprint when present.
+    var minX = double.infinity, minZ = double.infinity;
+    var maxX = double.negativeInfinity, maxZ = double.negativeInfinity;
+    for (var i = 0; i + 1 < pathXZ.length; i += 2) {
+      minX = math.min(minX, pathXZ[i]);
+      maxX = math.max(maxX, pathXZ[i]);
+      minZ = math.min(minZ, pathXZ[i + 1]);
+      maxZ = math.max(maxZ, pathXZ[i + 1]);
+    }
+    if (extentMeters != null && extentMeters!.length == 6) {
+      minX = math.min(minX, extentMeters![0]);
+      minZ = math.min(minZ, extentMeters![2]);
+      maxX = math.max(maxX, extentMeters![3]);
+      maxZ = math.max(maxZ, extentMeters![5]);
+    }
+    const margin = 8.0;
+    final spanX = (maxX - minX).abs().clamp(1e-6, double.infinity);
+    final spanZ = (maxZ - minZ).abs().clamp(1e-6, double.infinity);
+    final scale = math.min(
+      (size.width - 2 * margin) / spanX,
+      (size.height - 2 * margin) / spanZ,
+    );
+    // Uniform scale, content centred; −Z up means screen y grows with +Z.
+    Offset map(double x, double z) => Offset(
+          (x - minX) * scale +
+              (size.width - spanX * scale) / 2,
+          (z - minZ) * scale +
+              (size.height - spanZ * scale) / 2,
+        );
+
+    if (extentMeters != null && extentMeters!.length == 6) {
+      final rect = Rect.fromPoints(
+        map(extentMeters![0], extentMeters![2]),
+        map(extentMeters![3], extentMeters![5]),
+      );
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..color = Colors.white.withValues(alpha: 0.5),
+      );
+    }
+    // The walked path (a two-point path strokes fine as moveTo+lineTo).
+    final line = Path()
+      ..moveTo(map(pathXZ[0], pathXZ[1]).dx, map(pathXZ[0], pathXZ[1]).dy);
+    for (var i = 2; i + 1 < pathXZ.length; i += 2) {
+      final p = map(pathXZ[i], pathXZ[i + 1]);
+      line.lineTo(p.dx, p.dy);
+    }
+    canvas.drawPath(
+      line,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = 2
+        ..color = _hudBlue,
+    );
+    // Where the walk started (white) and where the camera is now (green).
+    canvas.drawCircle(
+      map(pathXZ[0], pathXZ[1]),
+      3,
+      Paint()..color = Colors.white.withValues(alpha: 0.9),
+    );
+    canvas.drawCircle(
+      map(pathXZ[pathXZ.length - 2], pathXZ[pathXZ.length - 1]),
+      3.5,
+      Paint()..color = _hudGreen,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_MiniMapPainter old) =>
+      old.pathXZ.length != pathXZ.length ||
+      old.extentMeters?.length != extentMeters?.length ||
+      !listEquals(old.pathXZ, pathXZ) ||
+      !listEquals(old.extentMeters, extentMeters);
 }
 
 /// The collapsible technical section: applied config, the RAW native status
