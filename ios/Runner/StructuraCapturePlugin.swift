@@ -28,6 +28,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private var meshAnchors: [UUID: ARMeshAnchor] = [:]
   private var frameCount = 0
 
+  /// The most recent `session(_:didUpdate:)` frame's `isTrackingNormally`
+  /// verdict — the GEOMETRY gate the anchor callbacks (which carry no frame)
+  /// consult: anchors received while tracking is `.limited` are refused, so
+  /// the scan never contains geometry posed by tracking ARKit itself
+  /// distrusts (Android parity — ArDepthRenderer.copyDepth refuses to copy
+  /// depth unless `TrackingState.TRACKING`, for the same reason). ARSession
+  /// delegate callbacks arrive serialized on the session's delegate queue,
+  /// so the write in the frame callback and the reads here need no lock.
+  private var lastFrameTrackingNormal = false
+
   /// Mirror of the ARSession's real running state: true from start/run until
   /// pause/interruption/teardown. Honest gate behind the Dart `resume()`
   /// probe (Android mirrors the same thing with its GL-thread acks).
@@ -579,8 +589,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
     // ── live vectorize: raw feature points (Android FeaturePointCloud parity)
     // Accumulate per-identifier histories from ARKit's rawFeaturePoints —
-    // flag ON only, so a flag-off session does no extra work at all.
-    if liveVectorize, let cloud = frame.rawFeaturePoints {
+    // flag ON only, so a flag-off session does no extra work at all — AND
+    // .normal-tracking only (Android parity: the feature cloud is fed
+    // `if (tracking)` in ArDepthRenderer). A .limited frame's feature points
+    // carry world poses ARKit itself distrusts; accumulating them would put
+    // drifted points into the live fit's high-trust input.
+    if liveVectorize, isTrackingNormally(frame.camera),
+       let cloud = frame.rawFeaturePoints {
       featurePoints.add(identifiers: cloud.identifiers, points: cloud.points)
     }
 
@@ -599,6 +614,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // for Android's fresh-depth signal: such a frame (while tracked) is the
     // geometry contribution the point cloud + mesh anchors feed on.
     let tracking = isTrackingNormally(frame.camera)
+    // The anchor callbacks below carry no frame argument: they consult THIS
+    // verdict as their geometry gate (see lastFrameTrackingNormal).
+    lastFrameTrackingNormal = tracking
     // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+; on iOS 13.4–13.x
     // treat the frame as "no depth this frame" (stats degrade gracefully).
     var depthSeen = false
@@ -616,12 +634,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // reveals surfaces a distance-only rule never photographs. This is what
     // lets finish() color the whole space, not just the final view. The spacing
     // is mode-dependent (object scans stride finer).
+    // Keyframes are REFUSED while tracking is not .normal (Android parity —
+    // no recorded geometry carries a limited pose): a keyframe pins BOTH a
+    // world pose and a colour image; under .limited the pose is drifted, and
+    // finish()'s colour pass would paint that drift onto well-posed points.
     let camPos = SIMD3<Float>(frame.camera.transform.columns.3.x,
                               frame.camera.transform.columns.3.y,
                               frame.camera.transform.columns.3.z)
     let fwd4 = frame.camera.transform * SIMD4<Float>(0, 0, -1, 0)
     let camFwd = SIMD3<Float>(fwd4.x, fwd4.y, fwd4.z)
-    if shouldCaptureKeyframe(at: camPos, forward: camFwd) {
+    if tracking, shouldCaptureKeyframe(at: camPos, forward: camFwd) {
       captureKeyframe(frame: frame, at: camPos, forward: camFwd)
     }
 
@@ -652,7 +674,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // only when start ran with liveVectorize AND tracking is normal — the
     // existing keys above are never changed by any of this.
     var liveSnapshot: (floats: [Float], normals: [Float], count: Int)?
-    if liveSurfacePreviewEnabled {
+    if liveSurfacePreviewEnabled && tracking {
+      // Android parity (ArDepthRenderer: `if (tracking) drawWorldPoints`):
+      // the preview freezes while tracking is not .normal. The snapshot's
+      // positions are anchor-clean already (the anchor gate above), but the
+      // FRESH COLOUR pass projects through THIS frame's camera — a .limited
+      // pose would colour well-posed points from the wrong pixels.
       liveSnapshot = makeLivePointsSnapshot()
       if let s = liveSnapshot, s.count > 0 {
         // The positions snapshot is applied through the colour pass, computed
@@ -759,6 +786,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+    // The geometry gate (lastFrameTrackingNormal, Android parity — copyDepth's
+    // TRACKING-only rule): mesh/plane anchors delivered during a .limited
+    // stretch are refused, so no scan geometry is ever posed by tracking
+    // ARKit distrusts. Removals stay unconditional (the dict must stay
+    // honest about what ARKit has taken away).
+    guard lastFrameTrackingNormal else { return }
     for a in anchors {
       if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m }
       if let p = a as? ARPlaneAnchor { planeAnchors[p.identifier] = p }
@@ -766,6 +799,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+    // Same gate as didAdd: an updated anchor keeps its LAST .normal-tracked
+    // shape — a limited frame must not overwrite well-posed geometry.
+    guard lastFrameTrackingNormal else { return }
     for a in anchors {
       if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m }
       if let p = a as? ARPlaneAnchor { planeAnchors[p.identifier] = p }
