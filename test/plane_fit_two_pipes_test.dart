@@ -140,11 +140,13 @@ void main() {
       stepsV: 80,
     );
     final groundVerts = b.vertexCount;
-    // Radii and spacing from the measured two-pipes scene (R 0.040 and
-    // R 0.056); centres 0.12 m apart so the arcs of the two half-pipes
-    // come within one voxel of each other and the component cannot
-    // split — the failure this test guards is the MERGED search, not
-    // two independent pipes (those the detector always found).
+    // A thinner, tighter analogue of the measured two-pipes scene (pipes
+    // of R 0.055 and R 0.08, axes 0.53 m apart, joined through the floor
+    // strip between them): here R 0.040 and R 0.056 with centres 0.12 m
+    // apart, so the arcs of the two half-pipes come within one voxel of
+    // each other and the component cannot split — the failure this test
+    // guards is the MERGED search, not two independent pipes (those the
+    // detector always found).
     b.pipe(zC: 2.00, r: 0.040, sign: 1, jitter: 0.004);
     b.pipe(zC: 2.12, r: 0.056, sign: -1, jitter: 0.004);
     final pipeVerts = b.vertexCount - groundVerts;
