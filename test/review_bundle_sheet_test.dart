@@ -70,6 +70,7 @@ void main() {
     ThemeData? theme,
     double textScale = 1.0,
     Size? screenSize,
+    double keyboardInset = 0,
   }) async {
     final host = _Host();
     if (screenSize != null) {
@@ -81,8 +82,10 @@ void main() {
       MaterialApp(
         theme: theme ?? lightTheme,
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context)
-              .copyWith(textScaler: TextScaler.linear(textScale)),
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(textScale),
+            viewInsets: EdgeInsets.only(bottom: keyboardInset),
+          ),
           child: child!,
         ),
         home: Scaffold(
@@ -258,6 +261,53 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Choose folder and save'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'with the keyboard up, the save action stays visible above the '
+      'inset (the sheet pads itself by viewInsets.bottom)', (tester) async {
+    const screen = Size(390, 844); // iPhone 15 Pro-ish
+    const inset = 336.0; // keyboard height
+    final host = await pumpHost(
+      tester,
+      screenSize: screen,
+      keyboardInset: inset,
+    );
+    await openSheet(tester, host, makeScan(calibrated: true));
+
+    await tester.ensureVisible(find.text('Choose folder and save'));
+    await tester.pumpAndSettle();
+
+    final rect = tester.getRect(find.text('Choose folder and save'));
+    expect(rect.bottom, lessThanOrEqualTo(screen.height - inset));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'tapping outside the notes field drops the focus, so the '
+      'keyboard closes', (tester) async {
+    final host = await pumpHost(tester);
+    await openSheet(tester, host, makeScan(calibrated: true));
+
+    final field = find.byType(TextField);
+    await tester.enterText(field, 'far wall is doubled');
+    await tester.pumpAndSettle();
+    // The field's focus node is created internally; grab it while focused.
+    final node = FocusManager.instance.primaryFocus!;
+    expect(node.hasFocus, isTrue);
+
+    // Tap elsewhere inside the sheet (the title) — unfocused, not closed.
+    await tester.tap(find.text('Export review bundle'));
+    await tester.pumpAndSettle();
+    expect(node.hasFocus, isFalse);
+    expect(find.text('Export review bundle'), findsOneWidget);
+    expect(find.text('Choose folder and save'), findsOneWidget);
+
+    // The typed notes survive the blur and still reach the draft.
+    await tester.ensureVisible(find.text('Choose folder and save'));
+    await tester.tap(find.text('Choose folder and save'));
+    await tester.pumpAndSettle();
+    expect(host.draft!.notes, 'far wall is doubled');
   });
 }
 

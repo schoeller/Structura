@@ -138,6 +138,8 @@ class _ReviewBundleSheetState extends State<ReviewBundleSheet> {
 
   @override
   void dispose() {
+    // Swipe-down (or barrier) dismissal must not leave the keyboard up.
+    FocusManager.instance.primaryFocus?.unfocus();
     _notes.dispose();
     super.dispose();
   }
@@ -162,140 +164,150 @@ class _ReviewBundleSheetState extends State<ReviewBundleSheet> {
     final hasGeo = widget.scan.geo != null;
     final hasReference = widget.scan.calibration != null;
 
-    return SafeArea(
-      child: ConstrainedBox(
-        // Tall content (big text, small screens) scrolls instead of clipping.
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.85,
-        ),
-        child: SingleChildScrollView(
-          padding:
-              const EdgeInsets.fromLTRB(Insets.l, Insets.m, Insets.l, Insets.l),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      child: Text(
-                        'Export review bundle',
-                        style: tt.titleLarge
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ),
-                  // Close affordance: pops null — nothing is exported.
-                  IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    tooltip: 'Close',
-                    icon: const Icon(Icons.close),
-                  ),
-                ],
-              ),
-              Text(
-                'Saves a zip with the scan, its report, diagnostics and your '
-                'notes to a folder you choose. Camera recordings are never '
-                'included.',
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-              const SizedBox(height: Insets.s),
-
-              // Optional notes, bundled verbatim.
-              TextField(
-                controller: _notes,
-                minLines: 3,
-                maxLines: 5,
-                keyboardType: TextInputType.multiline,
-                decoration: const InputDecoration(
-                  labelText: 'Notes (optional)',
-                  hintText: "What went wrong or what should be different? "
-                      "e.g. 'far wall is doubled', 'floor tilts'",
-                ),
-              ),
-              const SizedBox(height: Insets.xs),
-
-              // Opt-in GPS position — only a real choice when the scan has
-              // one; otherwise the honest "No location recorded".
-              SwitchListTile(
-                value: _includeLocation,
-                onChanged:
-                    hasGeo ? (v) => setState(() => _includeLocation = v) : null,
-                contentPadding: EdgeInsets.zero,
-                secondary: Icon(
-                  hasGeo ? Icons.location_on : Icons.location_off_outlined,
-                ),
-                title: const Text('Include GPS location'),
-                subtitle: Text(
-                  hasGeo
-                      ? "Adds the scan's GPS position to the bundle"
-                      : 'No location recorded',
-                  style: TextStyle(color: cs.onSurfaceVariant),
-                ),
-              ),
-
-              // No reference measurement yet → point at the viewer's measure
-              // mode (ruler icon → two taps → true length) instead of staying
-              // quiet about the missing scale anchor.
-              if (!hasReference) ...[
+    // Follow the keyboard: pad the sheet by the keyboard inset so the notes
+    // field and the actions stay above it (otherwise the keyboard covers the
+    // save button on iPhones). Tall content still scrolls inside what's left.
+    return Padding(
+      padding:
+          EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SafeArea(
+        child: ConstrainedBox(
+          // Tall content (big text, small screens) scrolls instead of clipping.
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding:
+                const EdgeInsets.fromLTRB(Insets.l, Insets.m, Insets.l, Insets.l),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
-                      Icons.square_foot,
-                      size: 18,
-                      color: cs.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 4),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('No reference length yet.'),
-                          const SizedBox(height: 2),
-                          Text(
-                            'In the viewer, tap the ruler icon, tap two '
-                            'points on a span of known length, and enter '
-                            'that true length — the scan\'s scale is '
-                            'calibrated to match.',
-                            style: tt.bodySmall
-                                ?.copyWith(color: cs.onSurfaceVariant),
-                          ),
-                        ],
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          'Export review bundle',
+                          style: tt.titleLarge
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
                       ),
+                    ),
+                    // Close affordance: pops null — nothing is exported.
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close),
                     ),
                   ],
                 ),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton.icon(
-                    onPressed: _measureInViewer,
-                    icon: const Icon(Icons.square_foot, size: 18),
-                    label: const Text('Measure in viewer'),
+                Text(
+                  'Saves a zip with the scan, its report, diagnostics and your '
+                  'notes to a folder you choose. Camera recordings are never '
+                  'included.',
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: Insets.s),
+
+                // Optional notes, bundled verbatim.
+                TextField(
+                  controller: _notes,
+                  minLines: 3,
+                  maxLines: 5,
+                  keyboardType: TextInputType.multiline,
+                  // Tap anywhere outside the field drops the keyboard.
+                  onTapOutside: (_) =>
+                      FocusManager.instance.primaryFocus?.unfocus(),
+                  decoration: const InputDecoration(
+                    labelText: 'Notes (optional)',
+                    hintText: "What went wrong or what should be different? "
+                        "e.g. 'far wall is doubled', 'floor tilts'",
+                  ),
+                ),
+                const SizedBox(height: Insets.xs),
+
+                // Opt-in GPS position — only a real choice when the scan has
+                // one; otherwise the honest "No location recorded".
+                SwitchListTile(
+                  value: _includeLocation,
+                  onChanged:
+                      hasGeo ? (v) => setState(() => _includeLocation = v) : null,
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(
+                    hasGeo ? Icons.location_on : Icons.location_off_outlined,
+                  ),
+                  title: const Text('Include GPS location'),
+                  subtitle: Text(
+                    hasGeo
+                        ? "Adds the scan's GPS position to the bundle"
+                        : 'No location recorded',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ),
+
+                // No reference measurement yet → point at the viewer's measure
+                // mode (ruler icon → two taps → true length) instead of staying
+                // quiet about the missing scale anchor.
+                if (!hasReference) ...[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.square_foot,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('No reference length yet.'),
+                            const SizedBox(height: 2),
+                            Text(
+                              'In the viewer, tap the ruler icon, tap two '
+                              'points on a span of known length, and enter '
+                              'that true length — the scan\'s scale is '
+                              'calibrated to match.',
+                              style: tt.bodySmall
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: _measureInViewer,
+                      icon: const Icon(Icons.square_foot, size: 18),
+                      label: const Text('Measure in viewer'),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: Insets.xs),
+
+                // Primary action — pops the draft; the caller builds the zip
+                // and hands it to the folder picker. A plain (non-icon) button
+                // with centered text so a long label wraps instead of
+                // overflowing at large text scales.
+                FilledButton(
+                  onPressed: () => Navigator.of(context).pop(
+                    ReviewBundleDraft(
+                      notes: _notes.text,
+                      includeLocation: _includeLocation,
+                    ),
+                  ),
+                  child: const Text(
+                    'Choose folder and save',
+                    textAlign: TextAlign.center,
                   ),
                 ),
               ],
-              const SizedBox(height: Insets.xs),
-
-              // Primary action — pops the draft; the caller builds the zip
-              // and hands it to the folder picker. A plain (non-icon) button
-              // with centered text so a long label wraps instead of
-              // overflowing at large text scales.
-              FilledButton(
-                onPressed: () => Navigator.of(context).pop(
-                  ReviewBundleDraft(
-                    notes: _notes.text,
-                    includeLocation: _includeLocation,
-                  ),
-                ),
-                child: const Text(
-                  'Choose folder and save',
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
