@@ -11,15 +11,21 @@ import org.junit.Test
  * discount on a far wall (the same wall fused with the weight on and off —
  * every voxel weighs exactly the factor less).
  *
- * The numbers (full weight to 3 m, linear to a 0.25 floor at 6 m) follow the
- * measured confidence collapse on three STR1 recordings
- * (scripts/str1_noise_by_distance.py: normalised mean confidence ≈0.41 at
- * 3–4 m, ≈0.19 at 4–5 m, ≈0.06 past 6 m; the residual metric itself is
- * flat) plus Scan3D's claim that Android depth is unreliable past ≈3 m and
- * is dropped past 4 m — Structura discounts instead of dropping.
+ * The shipped defaults (full weight to 4 m, linear to a 0.25 floor at 6 m)
+ * follow the measured confidence collapse on three Android STR1 recordings
+ * measured offline (normalised mean confidence ≈0.41 at 3–4 m, ≈0.19 at
+ * 4–5 m, ≈0.06 past 6 m; the residual metric itself is flat; the measurement
+ * script is kept with the project records, not in the repo) plus Scan3D's
+ * claim that Android depth is unreliable past ≈3 m and is dropped past 4 m —
+ * Structura discounts instead of dropping.
  */
 class DistanceWeightTest {
 
+    /**
+     * The settings under test. The band below is EXPLICIT (3–6 m): the
+     * factor tests pin the shape of the curve, not the shipped defaults
+     * (start 4 m), so they stay valid if the defaults move.
+     */
     private fun s(
         enabled: Boolean = true,
         start: Float = 3f,

@@ -347,8 +347,9 @@ class CaptureSettings(
      * [distanceWeightFloor] at [distanceWeightEndMeters] and keeping the
      * floor beyond — far surfaces count less but are never cut off, so a
      * large room keeps its far walls (at reduced trust) where a hard cutoff
-     * would delete them. Measured evidence (three STR1 recordings on this
-     * machine, scripts/str1_noise_by_distance.py, MEASUREMENT-SUMMARY.txt):
+     * would delete them. Measured evidence (three Android STR1 recordings,
+     * measured offline; the measurement script is kept with the project
+     * records, not in the repo):
      * the dominant-plane depth residual is FLAT ≈0.8–0.9 cm at every
      * distance, while the reported confidence collapses (≈1.0 near → ≈0.4
      * at 3–4 m → ≈0.06 past 6 m, normalised) and the valid-pixel share
@@ -359,7 +360,7 @@ class CaptureSettings(
      * behaviour exactly.
      */
     val distanceWeightEnabled: Boolean = true,
-    val distanceWeightStartMeters: Float = 3f,
+    val distanceWeightStartMeters: Float = 4f,
     val distanceWeightEndMeters: Float = 6f,
     val distanceWeightFloor: Float = 0.25f,
     /**

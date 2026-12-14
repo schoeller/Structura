@@ -11,6 +11,8 @@ import 'package:structura/vectorize/live_fit.dart';
 ///   • `start` sends `liveVectorize` ONLY when the caller passes it, so
 ///     flag-off captures keep the exact wire format (iOS / older native
 ///     builds never see the key);
+///   • the `distanceWeight` start key follows the same rule (sent ONLY when
+///     non-null — it overrides the native weight default for one scan);
 ///   • progress events decode the `live*` keys (`liveSeq`, `livePointCount`,
 ///     `livePoints` as a float32 view, `livePlaneCount`, `livePlanes`) and
 ///     tolerate their absence (iOS / flag OFF → all null, never throw);
@@ -60,6 +62,32 @@ void main() {
       );
       final args = calls.single.arguments! as Map<Object?, Object?>;
       expect(args['liveVectorize'], isFalse);
+    });
+  });
+
+  group('distanceWeight wire contract', () {
+    test('default start sends NO distanceWeight key', () async {
+      await CaptureChannel.instance.start(mode: CaptureMode.room);
+      final args = calls.single.arguments! as Map<Object?, Object?>;
+      expect(args.containsKey('distanceWeight'), isFalse);
+    });
+
+    test('distanceWeight: false travels as false', () async {
+      await CaptureChannel.instance.start(
+        mode: CaptureMode.room,
+        distanceWeight: false,
+      );
+      final args = calls.single.arguments! as Map<Object?, Object?>;
+      expect(args['distanceWeight'], isFalse);
+    });
+
+    test('distanceWeight: true travels as true', () async {
+      await CaptureChannel.instance.start(
+        mode: CaptureMode.room,
+        distanceWeight: true,
+      );
+      final args = calls.single.arguments! as Map<Object?, Object?>;
+      expect(args['distanceWeight'], isTrue);
     });
   });
 

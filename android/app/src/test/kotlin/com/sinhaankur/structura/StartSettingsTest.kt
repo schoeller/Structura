@@ -21,7 +21,9 @@ class StartSettingsTest {
         minDepth: Float? = null,
         maxDepth: Float? = null,
         flatWalls: Boolean? = null,
-    ): CaptureSettings = StartSettings.build(mode, voxelSize, minDepth, maxDepth, flatWalls)
+        distanceWeight: Boolean? = null,
+    ): CaptureSettings = StartSettings.build(
+        mode, voxelSize, minDepth, maxDepth, flatWalls, distanceWeight)
 
     /** Runs block, returning the IllegalArgumentException message; "" if none. */
     private fun invalidMessage(block: () -> Unit): String = try {
@@ -66,6 +68,40 @@ class StartSettingsTest {
         val composed = build(voxelSize = 0.02f, flatWalls = true)
         assertEquals(IntegrationMode.VOXEL_CENTER, composed.integrationMode)
         assertEquals(0.02f, composed.voxelSizeMeters)
+    }
+
+    // ── the distance-weight switch ──────────────────────────────────────────
+
+    @Test
+    fun absentDistanceWeightKeepsThePresetFlag() {
+        val preset = CaptureSettings.forMode("room")
+        assertTrue("the weight ships ON", preset.distanceWeightEnabled)
+        assertEquals(preset.distanceWeightEnabled, build().distanceWeightEnabled)
+        // The band is untouched by an absent switch too.
+        assertEquals(preset.distanceWeightStartMeters, build().distanceWeightStartMeters, 0f)
+    }
+
+    @Test
+    fun distanceWeightFalseOverridesThePresetAndSurvivesFlatWalls() {
+        assertEquals(false, build(distanceWeight = false).distanceWeightEnabled)
+        // The override must hold in the settings the scan starts with — also
+        // through the flat-walls copy (Room + flag composes there).
+        val flat = build(distanceWeight = false, flatWalls = true)
+        assertEquals(false, flat.distanceWeightEnabled)
+        assertEquals(IntegrationMode.VOXEL_CENTER, flat.integrationMode)
+        // The switch moves the flag only: the numeric band stays the preset's.
+        val preset = CaptureSettings.forMode("room")
+        assertEquals(preset.distanceWeightStartMeters,
+            build(distanceWeight = false).distanceWeightStartMeters, 0f)
+        assertEquals(preset.distanceWeightEndMeters,
+            build(distanceWeight = false).distanceWeightEndMeters, 0f)
+        assertEquals(preset.distanceWeightFloor,
+            build(distanceWeight = false).distanceWeightFloor, 0f)
+    }
+
+    @Test
+    fun distanceWeightTrueTravelsAsWell() {
+        assertEquals(true, build(distanceWeight = true).distanceWeightEnabled)
     }
 
     // ── untrusted numbers are rejected with a message (never a crash) ────────

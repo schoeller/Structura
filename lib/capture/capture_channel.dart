@@ -201,7 +201,10 @@ class CaptureChannel {
   /// [flatWalls] opts a Room scan into the experimental flatter-walls
   /// integration (native VOXEL_CENTER); sent ONLY when non-null so existing
   /// callers keep an unchanged wire format, and the native side honours it
-  /// for Room alone. [liveVectorize] opts a Room scan into the experimental
+  /// for Room alone. [distanceWeight] overrides the far-depth distance
+  /// weight's on/off for this scan (the native default is ON; `false`
+  /// integrates every pixel at full weight) — same rule, sent ONLY when
+  /// non-null. [liveVectorize] opts a Room scan into the experimental
   /// live object fitting (Phase 2: native streams decimated point snapshots
   /// ~1 Hz; Dart refits planes live) — same rule, sent ONLY when non-null;
   /// the native side then adds the `live*` keys to progress events.
@@ -213,6 +216,7 @@ class CaptureChannel {
     bool record = false,
     String? recordDir,
     bool? flatWalls,
+    bool? distanceWeight,
     bool? liveVectorize,
   }) {
     if (simulate) return Future<void>.value();
@@ -224,6 +228,7 @@ class CaptureChannel {
       'record': record,
       if (recordDir != null) 'recordDir': recordDir,
       if (flatWalls != null) 'flatWalls': flatWalls,
+      if (distanceWeight != null) 'distanceWeight': distanceWeight,
       if (liveVectorize != null) 'liveVectorize': liveVectorize,
     });
   }
