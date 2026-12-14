@@ -799,6 +799,77 @@ strictly past the preset's depth range mirrored from native settings
 named `coverage` key; old scans show no coverage rows. The live-fit verdict
 is never changed — a contradiction with the shares is reported beside it.
 Coverage colour stays an explicit alternative (R19 unchanged).
+### R31 — Plane-fit improvements batch: pipes, normals, wide floors, outlier fence
+**Branch `fix/trenchtwin-plane-fit`.** Four agreed improvements to
+`fitPlanes`, all measured on ten synthetic trench scenes (harness
+`zz_synth_test.dart`, never committed; numbers in
+`/tmp/opencode/impl-trenchtwin/REPORT.md`).
+
+1. **Pipe exclusion before seeding.** Curved-cell marking (27-cell position
+   covariance λ2/λ3 ≤ `_pipeCurvedRatio` 6.0, corner filter) → 26-connected
+   components → strided seed fits (axis = block-PCA ∨ block-normal
+   eigenvector, centroid-init, then 3 growth passes anchored at the fit
+   centre, clamp 0.12 m, growth may only improve) → normal-sweep coverage
+   gate `_pipeMinNormalCoverage` 0.30 (pipe-free flat strips measure
+   0.04–0.13, a true half-pipe 0.50) → accept ≥ `_pipeMinInliers` 150,
+   mask OR-ed into `exclude`, `PlaneFitResult.pipePointCount` reported.
+   Deep-wide pipe 2765/3732 truth points; two-pipes both pipes found
+   (5282); pipe-free 0. Radius mode-window hijack fixed by seeking the
+   densest window over the RADIALLY-AGREEING subset only (the floor band
+   under a pipe agrees radially and out-densifies the annulus).
+2. **Normals on every path.** No code change needed on the live path — it
+   already recomputes normals (scan_processor.dart:111–116) and
+   `fitPlanes` estimates them when the mesh carries none (live_fit.dart:174
+   builds positions-only). Delivered as a committed regression test
+   (positions-only fits the same planes as channel normals).
+3. **Wide floors fully claimed.** `_seedsFromSamples` seeds each offset
+   cluster with the CLUSTER's own mean normal (was: the histogram-bin
+   mean poisoned the flat floor's offsets). Deep-wide trench floor
+   10253/36439 (28.1%, rms 34.8 mm) → 35809/36439 (98.2%, rms 3.0 mm).
+4. **Statistical outlier removal.** Grid kNN (k=10, 27-cell block)
+   mean-distance fence before fitting, `removedOutlierCount` reported
+   separately, `unclaimedPointCount` stays honest. Catches 80–89% of
+   truth outliers across the ten scenes. Two fences inside the fence: the
+   spread term is floored at 1.0× the MEDIAN neighbour distance
+   (`_outlierFenceMedianFloorFraction`, measured: the plain mean+2σ fence
+   trimmed the 240 perimeter points of a noiseless 61×61 grid), and
+   triangle-connected mesh vertices are exempt (`meshConnected` — the
+   mesh vouches for its own vertices; the 6 pts/m² triangulated wall of
+   the feature-steering test survived no positional fence).
+
+**Two regressions the batch introduced, both fixed and covered by the
+committed suite (1003 tests green; the two failing tests were proven green
+on HEAD by stash before the fix):**
+- Round-0 assignment ignored pre-fit exclusions (`blocked`), so
+  fence-removed/pipe points re-entered regions (354 double-counted points
+  on a plain two-grid scene, breaking `pointCount = claimed + unclaimed +
+  removedOutliers + pipePoints`). Round 0 now passes `blocked: claimed`
+  when exclusions exist.
+- The nearest-seed rule handed shared-edge vertices to whichever plane was
+  nearer by float32 noise, freezing boundaries one column inside the
+  neighbour surface; the duplicate-wall merge's outline AABB then missed
+  by one grid step (folded-10° wall pair). Fixed with a one-pass boundary
+  polish after the grow/refine loop (`_polishTieBoundary`): a region
+  member whose two best seed distances agree within
+  `band · _assignTieBandFraction` (0.01; 0.6 mm at the default band)
+  joins the tie member whose axis its own normal agrees with by more than
+  `_assignTieAxisMargin` (0.002 — below that the dots differ by float
+  dust only and the incumbent stands; coplanar mats on floors and twin
+  seeds of one noisy plane must not arbitrate). The polish never touches
+  unassigned, blocked or feature vertices; measured effect on the ten
+  synthetic scenes: ≤ 2 points per scene.
+
+**New constants (all "unvalidated until device-tested"):**
+`_outlierFenceMedianFloorFraction` 1.0, `_assignTieBandFraction` 0.01,
+`_assignTieAxisMargin` 0.002. Existing pipe/SOR constants unchanged from
+their tuning iterations.
+
+**Known seams (documented, not hidden):** the synthetic-scene fence is
+mesh-blind (positions-only harness input), so its numbers include fence
+removals on true noise only; `unclaimedPointCountFor` (persistence.dart)
+derives unclaimed from `pointCount − Σinliers` and does not yet subtract
+`removedOutlierCount`/`pipePointCount` — the sidecar gap is left to the
+sidecar owner.
 
 ### R32 — Capture: scan-area-full marker, mini-map, far-depth weight from 4 m, iOS limited-tracking gate
 **Branch `feat/scan3d-capture`.** Four capture-side changes taken from the
