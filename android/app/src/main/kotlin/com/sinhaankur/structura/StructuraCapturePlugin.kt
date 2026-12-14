@@ -88,8 +88,12 @@ object FlatWallsSettings {
  * the platform thread mid-start nor tear down the live capture. The three
  * caller-supplied numbers get explicit finite checks first ([CaptureSettings]
  * accepts +Infinity as "positive" — an infinite voxel is exactly the kind of
- * number that must never reach the native integration). Pure and JVM-tested
- * ([StartSettingsTest]); the plugin's `start` calls this first.
+ * number that must never reach the native integration). [distanceWeight]
+ * (null = argument absent — older Dart callers) overrides the preset's
+ * [CaptureSettings.distanceWeightEnabled] for this scan — the weight ships
+ * ON, so `false` is the switch that restores the historical full-weight
+ * integration. Pure and JVM-tested ([StartSettingsTest]); the plugin's
+ * `start` calls this first.
  */
 internal object StartSettings {
   fun build(
@@ -98,6 +102,7 @@ internal object StartSettings {
     minDepth: Float?,
     maxDepth: Float?,
     flatWalls: Boolean?,
+    distanceWeight: Boolean?,
   ): CaptureSettings {
     if (voxelSize != null && !voxelSize.isFinite()) {
       throw IllegalArgumentException("voxelSize must be a finite number")
@@ -129,7 +134,7 @@ internal object StartSettings {
             missingConfidenceWeight = preset.missingConfidenceWeight,
             rejectStalePoseDepthPairs = preset.rejectStalePoseDepthPairs,
             liveSnapshotFrames = preset.liveSnapshotFrames,
-            distanceWeightEnabled = preset.distanceWeightEnabled,
+            distanceWeightEnabled = distanceWeight ?: preset.distanceWeightEnabled,
             distanceWeightStartMeters = preset.distanceWeightStartMeters,
             distanceWeightEndMeters = preset.distanceWeightEndMeters,
             distanceWeightFloor = preset.distanceWeightFloor,
@@ -591,6 +596,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
             (call.argument<Any>("record") as? Boolean) ?: false,
             call.argument<String>("recordDir"),
             call.argument<Boolean>("flatWalls"),
+            (call.argument<Any>("distanceWeight") as? Boolean),
             (call.argument<Any>("liveVectorize") as? Boolean) ?: false)
         // Untrusted start numbers are rejected BEFORE anything is torn down
         // or armed — typed, instead of a require-crash on this thread.
@@ -653,7 +659,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
    * anything absent falls back to the mode preset. [flatWalls] is the opt-in
    * experimental flatter-walls request — honoured for Room alone
    * ([FlatWallsSettings]); a true flag on another mode is logged and ignored.
-   * [liveVectorize] (Phase 2, default false) arms the live plane-fit stream:
+   * [distanceWeight] (null = argument absent — older Dart callers) overrides
+   * the far-depth weight's on/off for this scan ([StartSettings]): it ships
+   * ON, so `false` integrates every pixel at full weight — exactly the
+   * pre-weight behaviour. [liveVectorize] (Phase 2, default false) arms the
+   * live plane-fit stream:
    * every [ScanFusion.liveSnapshotFrames] integrated frames the plugin sends
    * ONE progress event carrying the decimated snapshot points and the
    * currently tracked planes (see [ProgressEventBuilder]/[LiveVectorizeCodec]);
@@ -671,13 +681,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
     record: Boolean,
     recordDir: String?,
     flatWalls: Boolean? = null,
+    distanceWeight: Boolean? = null,
     liveVectorize: Boolean = false,
   ): String? {
     // VALIDATION FIRST: a bad voxelSize/minDepth/maxDepth must answer typed
     // and touch NOTHING — the old order tore down the live capture (and let
     // CaptureSettings' require throw on this thread) before validating.
     val settings = try {
-      StartSettings.build(mode, voxelSize, minDepth, maxDepth, flatWalls)
+      StartSettings.build(mode, voxelSize, minDepth, maxDepth, flatWalls, distanceWeight)
     } catch (e: IllegalArgumentException) {
       return e.message ?: "Invalid capture settings."
     }
