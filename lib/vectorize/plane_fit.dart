@@ -427,10 +427,26 @@ const double _exclusionCellVoxels = 3.0;
 const double _exclusionMinCellMeters = 0.03;
 
 /// Neighbour distance reported for a point whose 27-cell neighbourhood
-/// holds no other point — far above any surface spacing, so the fence
-/// removes it (it would sit unclaimed forever anyway). Unvalidated until
+/// holds no other point — far above any surface spacing. A sentinel is a
+/// removal verdict only while isolation stays rare (see
+/// [_outlierIsolatedMaskMaxFraction]); the sentinel stays out of the
+/// fence's mean, σ and median in every case. Unvalidated until
 /// device-tested.
 const double _outlierIsolatedDistance = 1.0e6;
+
+/// Sentinel-isolated points are masked only while isolation stays below
+/// this share of the cloud. The isolation verdict is grid-relative: the
+/// block reaches 2 cells (6·voxel), so a real surface spaced just past
+/// that reach reads isolated wholesale (measured: the live fitter's
+/// 144-point room floors at 0.18 m spacing against the 0.09 m fence
+/// cell) — masking them is what the pre-fix fence's sentinel inflation
+/// accidentally prevented, and it starved the live fit of its surfaces.
+/// Rare isolation against a well-measured background is genuine junk
+/// (the synthetic scenes' scatter sits near 0.2%). Above the share the
+/// fence judges only the points it can measure and keeps the rest —
+/// fail-safe: kept points seed and claim nothing and land in the
+/// unclaimed account either way. Unvalidated until device-tested.
+const double _outlierIsolatedMaskMaxFraction = 0.2;
 
 /// The outlier fence's spread term never drops below this fraction of the
 /// MEDIAN neighbour distance (see the fence comment in
@@ -1413,17 +1429,40 @@ Uint8List? _statisticalOutlierMask(
     final dd = math.sqrt(sum / filled);
     dist[v] = dd.isFinite ? dd : _outlierIsolatedDistance;
   }
+  // Mean, σ and median run over REAL neighbour distances only — the
+  // sentinel [_outlierIsolatedDistance] of an isolated point is a removal
+  // verdict, not a sample. Fed into the population, one isolated vertex
+  // in 100k drags the fence to kilometres, `outlierRemovalStdFactor`
+  // never acts, and a tight noise cluster a few centimetres off a
+  // surface survives every fence value.
+  var sampled = 0;
   var mean = 0.0;
   for (var v = 0; v < count; v++) {
-    mean += dist[v];
+    final d = dist[v];
+    if (d < _outlierIsolatedDistance) {
+      mean += d;
+      sampled++;
+    }
   }
-  mean /= count;
+  if (sampled == 0) {
+    // No real distance anywhere — every point's 27-cell block holds no
+    // other point. The fence is a relative test with no population left
+    // to fence against, so it abstains: masking the whole cloud would
+    // leave legitimately sparse meshes nothing to fit (the live fitter's
+    // positions-only snapshots carry grids spaced several cells apart —
+    // one point per cell), and isolated points seed and claim nothing
+    // anyway — they land in the unclaimed account either way.
+    return null;
+  }
+  mean /= sampled;
   var variance = 0.0;
   for (var v = 0; v < count; v++) {
-    final d = dist[v] - mean;
-    variance += d * d;
+    final d = dist[v];
+    if (d >= _outlierIsolatedDistance) continue;
+    final e = d - mean;
+    variance += e * e;
   }
-  final std = math.sqrt(variance / count);
+  final std = math.sqrt(variance / sampled);
   if (!std.isFinite || !mean.isFinite) return null;
   // The fence's spread term is floored at a fraction of the MEDIAN
   // neighbour distance: on a noiseless uniform grid (the deterministic
@@ -1435,17 +1474,46 @@ Uint8List? _statisticalOutlierMask(
   // sit above it, while genuinely isolated points sit whole multiples
   // of the median away and are still caught. Unvalidated until
   // device-tested.
-  final spread = Float64List.fromList(dist);
+  final spread = Float64List(sampled);
+  var w = 0;
+  for (var v = 0; v < count; v++) {
+    if (dist[v] < _outlierIsolatedDistance) spread[w++] = dist[v];
+  }
   spread.sort();
-  final median = spread[count ~/ 2];
+  final median = spread[sampled ~/ 2];
   final fence = mean +
       math.max(
         o.outlierRemovalStdFactor * std,
         _outlierFenceMedianFloorFraction * median,
       );
+  // Sentinel points carry no measurable distance, and the isolation
+  // verdict is grid-relative: the block reaches only 2 cells (6·voxel),
+  // so a real surface spaced just past that reach reports the sentinel
+  // for EVERY vertex (measured: the live fitter's 144-point room floors
+  // at 0.18 m spacing read isolated wholesale while the 0.09 m wall
+  // beside them measures fine). When isolation is WIDESPREAD the grid
+  // under-resolves the cloud and the sentinel says nothing about the
+  // points — masking them wholesale is exactly what the pre-fix fence's
+  // sentinel inflation accidentally prevented, and it starved the live
+  // fit of its surfaces. When isolation is RARE (the synthetic scenes'
+  // scatter sits near 0.2%), an isolated point is genuinely detached
+  // junk against a well-measured background.
+  var isolated = 0;
+  for (var v = 0; v < count; v++) {
+    if (dist[v] >= _outlierIsolatedDistance) isolated++;
+  }
+  final maskSentinels = isolated / count <= _outlierIsolatedMaskMaxFraction;
   final mask = Uint8List(count);
   for (var v = 0; v < count; v++) {
-    if (dist[v] > fence && (meshConnected == null || meshConnected[v] == 0)) {
+    if (meshConnected != null && meshConnected[v] != 0) continue;
+    final d = dist[v];
+    // A sentinel never compares against the fence — a real fence sits
+    // orders of magnitude below the sentinel, so the comparison would
+    // mask every isolated point regardless of the gate above. Whether
+    // isolation is a verdict is [maskSentinels]' call alone.
+    if (d >= _outlierIsolatedDistance) {
+      if (maskSentinels) mask[v] = 1;
+    } else if (d > fence) {
       mask[v] = 1;
     }
   }
