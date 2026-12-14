@@ -580,4 +580,188 @@ void main() {
       expect(maxThickCeilingGapMeters, 0.35);
     });
   });
+
+  // The mid-height reference (the exact ground/ceiling tilt rules' position
+  // split) reads the TRIMMED vertical bounds
+  // ([PlaneFitOptions.midHeightTrimFraction]), not the raw ones. Evidence:
+  // a real iPhone corridor scan (v0.15.11 fit, 76,827 points) whose mesh
+  // also holds a stair volume through an opening — ≈5% of vertices in a
+  // ≈1.5 × 1 m footprint rising to y = 4.34 m — pushed the raw midpoint to
+  // 1.47 m, ABOVE the corridor's real 1.14–1.25 m ceiling: both large
+  // down-facing ceiling surfaces classed ground and the one-level rule
+  // demoted them `unclassifiedPlane` as phantom floors (the phone's own
+  // primitives.json shows the same two objects unclassified). The BANDS
+  // and the drift-wall quarters keep the RAW bounds: a thin tail must not
+  // shrink the bands a drift-bent ceiling fragment relies on.
+  group('mid-height trim (tall localized structure above the room)', () {
+    test('a ceiling below the RAW mid-height still classes ceiling when a '
+        'tall column rises beside the room', () {
+      final b = Builder();
+      // Floor y = −1.4, ceiling y = 1.35 (x −2..2, z −1.5..1.5, 5 cm grid).
+      b.grid(
+        origin: [-2, -1.4, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      b.grid(
+        origin: [-2, 1.35, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      // The stair column: a 1 m-wide vertical strip (x 2.2..3.2,
+      // z −0.5..0.5) from the floor to y = 4.25 — ≈11% of the vertices,
+      // the raw bounds' top. RAW mid = 1.425 (above the ceiling — the
+      // defect); the 1% trim cuts the column's top five 5 cm rows down
+      // to ≈3.95, so the trimmed mid ≈ 1.28 sits BELOW the ceiling.
+      b.grid(
+        origin: [2.2, -1.4, -0.5],
+        uAxis: [0, 0, 0.05],
+        vAxis: [0, 0.05, 0],
+        stepsU: 20,
+        stepsV: 112,
+      );
+      const rawMid = (-1.4 + 4.25) / 2;
+      expect(
+        rawMid,
+        greaterThan(1.35),
+        reason: 'premise: the raw '
+            'mid-height sits above the ceiling — the defect being fixed',
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'tall-column');
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(
+        ceilings,
+        hasLength(1),
+        reason: 'the room\'s 1.35 m ceiling '
+            'must class ceiling even though the raw mid-height (1.5 m) is '
+            'above it — the trimmed reference reads the mesh\'s body',
+      );
+      expect(
+        ceilings.single.frame.centroid.y,
+        closeTo(1.35, 0.15),
+      );
+      expect(
+        tiltFromHorizontal(ceilings.single.normal),
+        lessThanOrEqualTo(25),
+      );
+      // Before the fix the ceiling classed ground below the raw mid and
+      // the one-level rule demoted it — an inconsistent surface.
+      expect(r.inconsistentSurfaces, 0);
+      // The floor is still the floor.
+      final grounds =
+          r.objects.where((o) => o.cls == VectorClass.ground).toList();
+      expect(grounds, hasLength(1));
+      expect(grounds.single.frame.centroid.y, lessThan(-1.0));
+    });
+
+    test('a table top stays out of the ceiling class even beside a tall '
+        'column', () {
+      final b = Builder();
+      // Floor y = 0, ceiling y = 2.6.
+      b.grid(
+        origin: [-2, 0, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      b.grid(
+        origin: [-2, 2.6, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      // A 1 × 2 m table top at 0.75 m — horizontal, mid-room, NOT the
+      // room's top surface.
+      b.grid(
+        origin: [-0.5, 0.75, -1],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 20,
+        stepsV: 40,
+      );
+      // The tall column, as above, topping at y = 5.2.
+      b.grid(
+        origin: [2.2, 0, -0.5],
+        uAxis: [0, 0, 0.05],
+        vAxis: [0, 0.05, 0],
+        stepsU: 20,
+        stepsV: 104,
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'table-and-column');
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(
+        ceilings,
+        hasLength(1),
+        reason: 'the trim must not drop the '
+            'mid-height below the room so far that the 2.6 m ceiling '
+            'misses its class — exactly one ceiling, the room\'s',
+      );
+      expect(
+        ceilings.single.frame.centroid.y,
+        closeTo(2.6, 0.15),
+      );
+      // The table (0.75 m, > one 0.5 m level step above the floor) is a
+      // phantom level at most — never a ceiling.
+      final table = r.objects
+          .where((o) => (o.frame.centroid.y - 0.75).abs() < 0.2)
+          .toList();
+      expect(table, hasLength(1));
+      expect(table.single.cls, isNot(VectorClass.ceiling));
+    });
+
+    test('a beam underside 0.3 m below the ceiling never shows up as a '
+        'second ceiling — it merges into the ceiling as thickness', () {
+      final b = Builder();
+      b.grid(
+        origin: [-2, 0, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      b.grid(
+        origin: [-2, 2.6, -1.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 80,
+        stepsV: 60,
+      );
+      // A 2 × 1 m beam underside at 2.3 m — inside the ceiling's
+      // footprint, 0.3 m below its plane.
+      b.grid(
+        origin: [-1, 2.3, -0.5],
+        uAxis: [0.05, 0, 0],
+        vAxis: [0, 0, 0.05],
+        stepsU: 40,
+        stepsV: 20,
+      );
+      final r = fitPlanes(b.mesh(), const [], scanId: 'beam-underside');
+      final ceilings =
+          r.objects.where((o) => o.cls == VectorClass.ceiling).toList();
+      expect(
+        ceilings,
+        hasLength(1),
+        reason: 'the beam underside is part '
+            'of the ceiling structure (within the 0.35 m ceiling thick '
+            'gap, outline inside the ceiling\'s) — ONE ceiling object '
+            'carries it as thickness, never a second ceiling',
+      );
+      expect(ceilings.single.thicknessMeters, isNotNull);
+      expect(ceilings.single.thicknessMeters!, greaterThan(0.2));
+      expect(r.inconsistentSurfaces, 0);
+      // The floor survives.
+      expect(
+        r.objects.where((o) => o.cls == VectorClass.ground),
+        hasLength(1),
+      );
+    });
+  });
 }
