@@ -140,9 +140,10 @@ Feature highlights without a single version:
   edge quality demands it
 - ✅ **Far-depth distance weight (Android)** — depth beyond 4 m counts less
   in the fusion (full weight to 4 m, floored at 0.25 from 6 m), ON by
-  default, with a switch in the capture setup sheet (Android only, every
-  mode; OFF sends `distanceWeight: false`, ON sends nothing). NOT
-  validated on a device
+  default, with a switch in the capture setup sheet (Android only, Room
+  and Outdoor — hidden for Object, whose preset caps depth at 2.5 m while
+  the band starts at 4 m; OFF sends `distanceWeight: false`, ON sends
+  nothing). NOT validated on a device
 - ✅ **Measure tool** — tap-two-points distance; bounding-box readout
   in-viewport. Shipped in v0.2.1
 - ✅ **Scan library** — persistence (`lib/storage/scan_store.dart`: scan.json +
