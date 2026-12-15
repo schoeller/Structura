@@ -114,6 +114,18 @@ const String captureFlatWallsSubtitle =
     'Uses a slower scan-engine method that gives straighter walls. May drop '
     'frames on slower phones.';
 
+/// The Android far-depth distance weight switch (DECISIONS.md R32), shown on
+/// Android in EVERY mode: the weight discounts depth beyond 4 m in the
+/// Android fusion, so it is not bound to one mode. Default ON — the native
+/// default; OFF is the exact pre-weight integration (every pixel at full
+/// weight). NOT validated on a device. The choice is never reset when the
+/// mode changes, and ON sends nothing on the start call, so captures made
+/// with the default keep the exact wire format of before.
+const String captureDistanceWeightTitle = 'Less weight for depth beyond 4 m';
+const String captureDistanceWeightSubtitle =
+    'On by default. Off counts every pixel at full weight, as before '
+    'version 0.15.12. Not validated on a device.';
+
 /// The opt-in experimental live object fitting switch (Phase 2), shown ONLY
 /// while Room is selected on Android or iOS — the two platforms whose native
 /// capture views embed the same `structura/ar_view` surface and stream the
@@ -200,6 +212,11 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   bool _record = false;
   bool _flatWalls = false;
   bool _liveVectorize = false;
+
+  /// The Android far-depth distance weight: default ON (the native default,
+  /// so a capture made without touching the switch is unchanged). Not reset
+  /// when the mode changes — the weight applies to every Android capture.
+  bool _distanceWeight = true;
 
   /// Per-app stored (ScanStore settings) colour-neutralisation estimate —
   /// default OFF; only new scans captured while it is on are corrected.
@@ -293,6 +310,13 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
   bool get _flatWallsAvailable =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
+  /// The far-depth weight lives in the ANDROID fusion (DECISIONS.md R32) —
+  /// the switch exists only there, for EVERY mode (never web, never iOS).
+  /// Same platform rule as the flatter-walls switch; unlike it, the choice
+  /// is never reset when the mode changes.
+  bool get _distanceWeightAvailable =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   /// The live-fitting switch is available wherever the native side streams
   /// the live snapshot keys the fit consumes (`liveSeq`, `livePoints`, …):
   /// Android AND iOS embed the same `structura/ar_view` view type with the
@@ -369,7 +393,9 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                             // The flatter-walls and live-fitting switches
                             // are Room-only: leaving Room resets both, so a
                             // stale opt-in can never ride into an
-                            // Object/Outdoor scan.
+                            // Object/Outdoor scan. The far-depth weight is
+                            // deliberately NOT reset: it is not bound to a
+                            // mode (see its tile below).
                             if (mode != CaptureMode.room) {
                               _flatWalls = false;
                               _liveVectorize = false;
@@ -612,6 +638,25 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                     ),
                   ),
 
+                // e2b. The Android far-depth weight — EVERY mode on Android,
+                // and never reset by a mode change (the weight discounts
+                // depth beyond 4 m in the Android fusion, whatever is being
+                // scanned). Default ON; ON sends nothing on the start call
+                // (the exact wire of every earlier capture), OFF sends
+                // distanceWeight: false.
+                if (_distanceWeightAvailable)
+                  SwitchListTile(
+                    value: _distanceWeight,
+                    onChanged: (v) => setState(() => _distanceWeight = v),
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.line_weight),
+                    title: const Text(captureDistanceWeightTitle),
+                    subtitle: Text(
+                      captureDistanceWeightSubtitle,
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                  ),
+
                 // e3. Opt-in experimental live object fitting (Phase 2) —
                 // ONLY while Room is selected on Android or iOS: both native
                 // capture views stream the live point snapshots the fit
@@ -641,6 +686,7 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                       record: _record,
                       flatWalls: _flatWalls,
                       liveVectorize: _liveVectorize,
+                      distanceWeight: _distanceWeight,
                     ),
                   ),
                   icon: const Icon(Icons.view_in_ar_outlined),

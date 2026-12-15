@@ -21,6 +21,7 @@ class CapturePreset {
     this.record = false,
     this.flatWalls = false,
     this.liveVectorize = false,
+    this.distanceWeight = true,
   });
 
   /// Room (wide depth range, coarser voxels), Object (close range, finer) or
@@ -44,6 +45,15 @@ class CapturePreset {
   /// (DECISIONS.md D5). Default OFF, so default captures are unchanged.
   final bool liveVectorize;
 
+  /// The Android far-depth distance weight (DECISIONS.md R32): depth beyond
+  /// 4 m counts less in the Android fusion, full weight to 4 m, floored at
+  /// 0.25 from 6 m. Default ON — the native default and every capture made
+  /// before v0.15.12. OFF is the exact pre-weight integration: every pixel
+  /// counted at full weight. NOT validated on a device. The screen sends
+  /// the choice only when it is OFF (ON sends nothing on the start call),
+  /// so a default capture keeps the exact wire format of before.
+  final bool distanceWeight;
+
   /// Honest, capability-free label for the preset itself.
   String get label => captureModeLabel(mode);
 
@@ -53,13 +63,16 @@ class CapturePreset {
       other.mode == mode &&
       other.record == record &&
       other.flatWalls == flatWalls &&
-      other.liveVectorize == liveVectorize;
+      other.liveVectorize == liveVectorize &&
+      other.distanceWeight == distanceWeight;
 
   @override
-  int get hashCode => Object.hash(mode, record, flatWalls, liveVectorize);
+  int get hashCode =>
+      Object.hash(mode, record, flatWalls, liveVectorize, distanceWeight);
 
   @override
   String toString() => 'CapturePreset($label, record: $record)'
       '${flatWalls ? ', flatWalls: true' : ''}'
-      '${liveVectorize ? ', liveVectorize: true' : ''}';
+      '${liveVectorize ? ', liveVectorize: true' : ''}'
+      '${distanceWeight ? '' : ', distanceWeight: false'}';
 }

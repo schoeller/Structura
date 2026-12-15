@@ -91,6 +91,11 @@ void main() {
 
     await tester.tap(find.text('Object'));
     await tester.pumpAndSettle();
+    // The Android-only far-depth weight switch (visible in every mode)
+    // pushes Start Scan below the default 800×600 fold — same scroll
+    // discipline as the first test.
+    await tester.ensureVisible(find.text('Start Scan'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Start Scan'));
     await tester.pumpAndSettle();
 
@@ -845,6 +850,165 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(host.result, const CapturePreset(mode: CaptureMode.room));
+    });
+  });
+
+  // ── Android far-depth weight switch: every mode, Android only ────────────
+
+  testWidgets(
+      'the far-depth weight switch is shown on Android in every mode, ON '
+      'when the sheet opens', (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      bool tileValue() => tester
+          .widget<SwitchListTile>(
+            find.ancestor(
+              of: find.text(captureDistanceWeightTitle),
+              matching: find.byType(SwitchListTile),
+            ),
+          )
+          .value;
+
+      // Room is the default: the switch is there, ON, with its honest
+      // caveat (not validated on a device).
+      expect(find.text(captureDistanceWeightTitle), findsOneWidget);
+      expect(find.text(captureDistanceWeightSubtitle), findsOneWidget);
+      expect(tileValue(), isTrue);
+
+      // NOT Room-only: the weight lives in the Android fusion, so the
+      // switch survives every mode change.
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureDistanceWeightTitle), findsOneWidget);
+      expect(tileValue(), isTrue);
+
+      await tester.tap(find.text('Outdoor'));
+      await tester.pumpAndSettle();
+      expect(find.text(captureDistanceWeightTitle), findsOneWidget);
+      expect(tileValue(), isTrue);
+    });
+  });
+
+  testWidgets(
+      'toggling the far-depth weight switch flips preset.distanceWeight',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      final weightTile = find.ancestor(
+        of: find.text(captureDistanceWeightTitle),
+        matching: find.byType(SwitchListTile),
+      );
+      expect(tester.widget<SwitchListTile>(weightTile).value, isTrue);
+
+      // The weight tile is the last one in the sheet: at the default
+      // 800×600 it opens below the fold — bring it into view before
+      // tapping (same discipline as the Start Scan taps).
+      await tester.ensureVisible(find.text(captureDistanceWeightTitle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(captureDistanceWeightTitle));
+      await tester.pump();
+      expect(tester.widget<SwitchListTile>(weightTile).value, isFalse);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      // OFF is the only state that reaches the start call; ON (the
+      // default) sends nothing, so it is not distinguishable here.
+      expect(host.result?.distanceWeight, isFalse);
+      expect(
+        host.result,
+        const CapturePreset(
+          mode: CaptureMode.room,
+          distanceWeight: false,
+        ),
+      );
+    });
+  });
+
+  testWidgets(
+      'a mode change leaves the far-depth weight choice alone',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.android, () async {
+      final host = await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.depthFromMotion),
+      );
+
+      final weightTile = find.ancestor(
+        of: find.text(captureDistanceWeightTitle),
+        matching: find.byType(SwitchListTile),
+      );
+
+      // Turn the default OFF while Room is selected. The tile is the last
+      // one in the sheet: below the fold at the default 800×600 — bring it
+      // into view before tapping.
+      await tester.ensureVisible(find.text(captureDistanceWeightTitle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(captureDistanceWeightTitle));
+      await tester.pump();
+      expect(tester.widget<SwitchListTile>(weightTile).value, isFalse);
+
+      // …leave Room and come back: still OFF. Unlike the Room-only
+      // experimental switches, the weight is never reset — it is not
+      // bound to a mode. The sheet is scrolled down to the tile — bring
+      // the chips back into view before tapping them.
+      await tester.ensureVisible(find.text('Object'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Object'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Room'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Room'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<SwitchListTile>(weightTile).value, isFalse);
+
+      await tester.ensureVisible(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start Scan'));
+      await tester.pumpAndSettle();
+
+      expect(host.result?.distanceWeight, isFalse);
+    });
+  });
+
+  testWidgets('the far-depth weight switch does not exist on iOS',
+      (tester) async {
+    await withTargetPlatform(TargetPlatform.iOS, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.lidar),
+      );
+
+      expect(find.text(captureDistanceWeightTitle), findsNothing);
+      expect(find.text(captureDistanceWeightSubtitle), findsNothing);
+    });
+  });
+
+  testWidgets(
+      'the far-depth weight switch does not exist off Android (the web '
+      'guard shares the same branch)', (tester) async {
+    // kIsWeb is a compile-time constant a desktop test run cannot fake, so
+    // the web half of the `!kIsWeb &&` guard is pinned here with a
+    // non-Android desktop platform: the same false branch the web guard
+    // forces. Same coverage discipline as the flatter-walls switch.
+    await withTargetPlatform(TargetPlatform.linux, () async {
+      await pumpSheet(
+        tester,
+        querySupport: () async => support(CaptureQuality.unknown),
+      );
+
+      expect(find.text(captureDistanceWeightTitle), findsNothing);
+      expect(find.text(captureDistanceWeightSubtitle), findsNothing);
     });
   });
 }
