@@ -47,9 +47,10 @@ class CapturePreset {
 
   /// The Android far-depth distance weight (DECISIONS.md R32): depth beyond
   /// 4 m counts less in the Android fusion, full weight to 4 m, floored at
-  /// 0.25 from 6 m. Default ON — the native default and every capture made
-  /// before v0.15.12. OFF is the exact pre-weight integration: every pixel
-  /// counted at full weight. NOT validated on a device. The screen sends
+  /// 0.25 from 6 m. ON is the native default; OFF is what every capture
+  /// made before the weight existed did — the exact pre-weight
+  /// integration: every pixel counted at full weight. NOT validated on a
+  /// device. The screen sends
   /// the choice only when it is OFF (ON sends nothing on the start call),
   /// so a default capture keeps the exact wire format of before.
   final bool distanceWeight;

@@ -1765,17 +1765,27 @@ void main() {
   });
 
   testWidgets(
-      'a double tap on Start (chooser) runs exactly one native start',
-      (tester) async {
+      'a double tap on Start (chooser) runs exactly one native start — no '
+      'distanceWeight key, also after a Retry', (tester) async {
     CaptureChannel.instance.simulate = false;
     final calls = <String, int>{};
+    final startArgs = <Map<Object?, Object?>>[];
     const captureMethod = MethodChannel('structura/capture');
     const eventsChannel = EventChannel('structura/capture/events');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(captureMethod, (call) async {
       calls[call.method] = (calls[call.method] ?? 0) + 1;
-      if (call.method == 'resume') return false;
-      return null;
+      switch (call.method) {
+        case 'start':
+          startArgs.add(call.arguments! as Map<Object?, Object?>);
+        case 'pause':
+          // The first pause throws → the error panel with Retry, so the
+          // retried generation's start arguments can be pinned too.
+          throw PlatformException(code: 'pauseFailed', message: 'boom');
+        case 'resume':
+          return false;
+      }
+      return null; // cancel succeeds
     });
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockStreamHandler(
@@ -1842,6 +1852,34 @@ void main() {
     }
     expect(find.text('Recording'), findsOneWidget);
     expect(calls['start'], 1);
+
+    // A scan started WITHOUT a preset carries no distanceWeight key: the
+    // field default is ON (the native default), which sends nothing — the
+    // exact wire format of a capture made before the switch existed.
+    expect(startArgs.single.containsKey('distanceWeight'), isFalse);
+
+    // The first pause throws → the error panel; Retry starts a fresh
+    // generation from the same untouched state: still no distanceWeight key.
+    await tester.tap(find.text('Pause'));
+    for (var i = 0;
+        i < 8 && find.text('Capture failed').evaluate().isEmpty;
+        i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(find.text('Capture failed'), findsOneWidget);
+    await tester.tap(find.text('Retry'));
+    for (var i = 0;
+        i < 16 && find.text('Recording').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Recording'), findsOneWidget);
+    expect(calls['start'], 2);
+    expect(startArgs.length, 2);
+    expect(startArgs.last.containsKey('distanceWeight'), isFalse);
 
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 100)); // flush stream tick
