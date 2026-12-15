@@ -105,6 +105,30 @@ Version history, chronological. The validation state is stated per release
   four compiled and tested on the desktop; none run on a phone. The floor
   rule was checked by hand against that one scan and not seen working in
   a fit reproduced here.
+
+- ✅ **v0.15.12** — nine changes in six pull requests (#47–#52). Three fixes for
+  the owner's phone test of v0.15.11 (iPhone 15 Pro): (1) the review
+  bundle sheet keeps its notes field and save button above the keyboard
+  and closes it on an outside tap. (2) Measuring by tapping the 3D view
+  picks among mesh points, and the viewer fits a phone screen: lists
+  scroll, the 3D view keeps half the height, larger text and buttons.
+  (3) The fit tells ground from ceiling by a mid-height with 1 % of the
+  points trimmed at each end, so a real ceiling stays a ceiling (I07;
+  found on Corridor_2C). Five on the capture side: (4) a scan-area-full
+  marker and a walk-path mini-map on the scan screen (Android only).
+  (5) Less weight for Android depth beyond 4 m, down to a quarter at
+  6 m — on by default (the owner's decision of 2026-12-15), **not
+  validated on a device**: no scan was taken with it, none replayed as a
+  fusion result. (9) A switch in the capture setup sheet turns the
+  far-depth weight off for one Room or Outdoor scan on Android; off
+  counts every pixel at full weight. (6) No geometry from ARKit frames
+  with limited tracking (iPhone). (7) Android recordings of version 5;
+  older ones replay as captured. (8) The plane fit: pipe points
+  are set aside before fitting, a wide floor is claimed in full, isolated
+  points are removed before the fit (I07; shown on ten synthetic scenes
+  and four real scans on the desktop). The fit is slower than before:
+  1.3 to 3.3 times the time on every input measured. All compiled and
+  tested on the desktop; none run on a phone.
 Feature highlights without a single version:
 
 - ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the
@@ -187,7 +211,7 @@ phone qualification and measurement first, visualisation research last.
 6. 🟡 **I06 — Point-cloud provenance and confidence** (origin statement merged in v0.15.10, desktop-tested; the rest of the item is open): preserve source
    metadata, keep raw STC1 diagnostic-only, export the whole processed cloud
    by default, represent absent confidence as absent.
-7. 🟡 **I07 — Plane fitting and export gating** (code merged in v0.15.10, desktop-tested on one real scan; not run on a phone; the rest of the item is open): merge coplanar duplicates,
+7. 🟡 **I07 — Plane fitting and export gating** (code merged in v0.15.10; the mid-height rule, pipe exclusion, full floors and the outlier fence merged in v0.15.12, desktop-tested on synthetic scenes and four real scans, slower than before; not run on a phone; the rest of the item is open): merge coplanar duplicates,
    detect incompatible gravity classes, non-convex outlines; DXF/IFC default
    to firm planes, doubtful only on request on a separate layer.
 8. 🟡 **I08 — Open-format interoperability** (PTS export and one LAS 1.4 correction merged in v0.15.11, read back with open-source readers; LAZ and tests with commercial readers are open): add PTS and LAZ, standardise

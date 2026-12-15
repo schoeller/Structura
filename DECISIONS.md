@@ -1374,3 +1374,11 @@ layout; comments that cited files outside the repo.
 **Open:** the weight is still not validated on a device, with no outcome
 measurement. iPhone recordings pick up the weight only when their writer
 moves to version 5; the mini-map is Android only.
+
+**Owner's decision of 2026-12-15**: the far-depth weight stays ON by
+default. It is not validated on a device — no scan was taken with it and
+none was replayed as a fusion result; the band follows the order, its
+numbers follow a measurement of ARCore's reported confidence by distance
+above. The weight gets a switch in the app, ordered the same day; it is
+in v0.15.12 as item 5 of R32, hidden for Object scans (their preset caps
+depth at 2.5 m, while the band starts at 4 m).
