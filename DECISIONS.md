@@ -865,6 +865,14 @@ of the four ran on a phone.
    `.limited` stretch leaves no permanent hole; the flag is reset when a
    session starts, is interrupted or is torn down. `sessionStats.onFrame`
    stays ungated (the honest per-state measurement).
+5. **The far-depth weight switch in the capture setup sheet.** The owner's
+   decision of 2026-12-15: a switch in the capture setup sheet, Android
+   only, shown for Room and Outdoor (hidden for Object — that preset caps
+   depth at 2.5 m while the band starts at 4 m, so the switch can change
+   nothing in an Object scan). Default ON; OFF sends `distanceWeight:
+   false` on the start call, ON sends nothing; the choice is never reset
+   by a mode change. Tests: `test/capture_setup_sheet_test.dart`,
+   `test/capture_screen_test.dart`.
 
 **Found by review, fixed before the merge:** three JVM tests compared at
 more precision than their Float inputs carry; the replay of old
@@ -872,9 +880,6 @@ recordings; the band start; the two holes in the iOS gate (a refused
 anchor was never reconciled, the flag was never reset); the marker
 layout; comments that cited files outside the repo.
 
-**Open:** the owner decided on 2026-12-15 that the weight stays ON by
-default and gets a visible switch in the capture setup sheet — Android
-only, ON by default; OFF sends `distanceWeight: false` on the start call,
-ON sends nothing. The weight is still not validated on a device, with no
-outcome measurement. iPhone recordings pick up the weight only when their
-writer moves to version 5; the mini-map is Android only.
+**Open:** the weight is still not validated on a device, with no outcome
+measurement. iPhone recordings pick up the weight only when their writer
+moves to version 5; the mini-map is Android only.
