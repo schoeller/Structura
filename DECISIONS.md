@@ -872,6 +872,9 @@ recordings; the band start; the two holes in the iOS gate (a refused
 anchor was never reconciled, the flag was never reset); the marker
 layout; comments that cited files outside the repo.
 
-**Open:** the weight has no user interface and no outcome measurement;
-iPhone recordings pick up the weight only when their writer moves to
-version 5; the mini-map is Android only.
+**Open:** the owner decided on 2026-12-15 that the weight stays ON by
+default and gets a visible switch in the capture setup sheet — Android
+only, ON by default; OFF sends `distanceWeight: false` on the start call,
+ON sends nothing. The weight is still not validated on a device, with no
+outcome measurement. iPhone recordings pick up the weight only when their
+writer moves to version 5; the mini-map is Android only.
