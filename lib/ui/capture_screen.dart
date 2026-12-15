@@ -851,6 +851,14 @@ class _CaptureScreenState extends State<CaptureScreen>
   /// sheet (Room + Android only) and carried into the native `start` call.
   /// The inline chooser (no preset) never sets it — default OFF there.
   bool _flatWalls = false;
+
+  /// The Android far-depth distance weight, decided on the setup sheet
+  /// (Android only, every mode). Default ON — and ON sends NOTHING on the
+  /// start call, so captures made without the sheet keep the exact wire
+  /// format of before; only an explicit OFF travels as `distanceWeight:
+  /// false` (the exact pre-weight integration). The inline chooser (no
+  /// preset) never sets it — the native ON stays.
+  bool _distanceWeight = true;
   ProcessStage? _processStage;
   ProcessMetrics? _processMetrics;
   ScanGeo? _scanGeo;
@@ -1034,6 +1042,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       _record = preset.record;
       _flatWalls = preset.flatWalls;
       _liveVectorize = preset.liveVectorize;
+      _distanceWeight = preset.distanceWeight;
       await _startCapture();
     } else {
       _dispatch(CaptureAction.choose);
@@ -1199,6 +1208,11 @@ class _CaptureScreenState extends State<CaptureScreen>
         // wire format (the native side adds the live* keys to progress
         // events when it sees the flag).
         liveVectorize: _liveVectorize ? true : null,
+        // The Android far-depth weight: ON is the native default, so ON
+        // sends NOTHING (the exact wire of every capture made before the
+        // switch existed); an explicit OFF travels as `distanceWeight:
+        // false` — the exact pre-weight integration (DECISIONS.md R32).
+        distanceWeight: _distanceWeight ? null : false,
       );
     } catch (e) {
       if (!mounted) return;

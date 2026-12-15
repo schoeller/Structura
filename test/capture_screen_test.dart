@@ -2664,6 +2664,35 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink()); // dispose the screen
     await tester.pump(const Duration(milliseconds: 200)); // flush stream tick
   });
+
+  testWidgets(
+      'the far-depth weight ON (the default preset) sends NO '
+      'distanceWeight key on start', (tester) async {
+    final startArgs = <Map<Object?, Object?>>[];
+    mockRealCheckpointChannel(startArgs: startArgs);
+    await pumpRecording(tester);
+
+    // ON is the native default: nothing travels, so captures made with the
+    // default preset keep the exact wire format of before the switch.
+    expect(startArgs.single.containsKey('distanceWeight'), isFalse,
+        reason: 'default captures keep the exact wire format',);
+  });
+
+  testWidgets(
+      'the far-depth weight switched OFF sends distanceWeight: false on '
+      'start', (tester) async {
+    final startArgs = <Map<Object?, Object?>>[];
+    mockRealCheckpointChannel(startArgs: startArgs);
+    await pumpRecording(
+      tester,
+      preset: const CapturePreset(
+        mode: CaptureMode.room,
+        distanceWeight: false,
+      ),
+    );
+
+    expect(startArgs.single['distanceWeight'], isFalse);
+  });
 }
 
 /// Runs [body] with the debug target platform pinned to [platform], ALWAYS
