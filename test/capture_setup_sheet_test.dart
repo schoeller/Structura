@@ -91,9 +91,9 @@ void main() {
 
     await tester.tap(find.text('Object'));
     await tester.pumpAndSettle();
-    // The Android-only far-depth weight switch (visible in every mode)
-    // pushes Start Scan below the default 800×600 fold — same scroll
-    // discipline as the first test.
+    // The Android-only far-depth weight switch pushes Start Scan below the
+    // default 800×600 fold when it is shown (in Object the tile is hidden)
+    // — same scroll discipline as the first test.
     await tester.ensureVisible(find.text('Start Scan'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Start Scan'));
@@ -853,11 +853,12 @@ void main() {
     });
   });
 
-  // ── Android far-depth weight switch: every mode, Android only ────────────
+  // ── Android far-depth weight switch: Room and Outdoor, Android only ──────
 
   testWidgets(
-      'the far-depth weight switch is shown on Android in every mode, ON '
-      'when the sheet opens', (tester) async {
+      'the far-depth weight switch is shown on Android for Room and '
+      'Outdoor (hidden for Object), ON when the sheet opens',
+      (tester) async {
     await withTargetPlatform(TargetPlatform.android, () async {
       await pumpSheet(
         tester,
@@ -879,16 +880,19 @@ void main() {
       expect(find.text(captureDistanceWeightSubtitle), findsOneWidget);
       expect(tileValue(), isTrue);
 
-      // NOT Room-only: the weight lives in the Android fusion, so the
-      // switch survives every mode change.
+      // Object hides the tile: that preset caps depth at 2.5 m and the
+      // weight band starts at 4 m, so the switch can change nothing in an
+      // Object scan.
       await tester.tap(find.text('Object'));
       await tester.pumpAndSettle();
-      expect(find.text(captureDistanceWeightTitle), findsOneWidget);
-      expect(tileValue(), isTrue);
+      expect(find.text(captureDistanceWeightTitle), findsNothing);
+      expect(find.text(captureDistanceWeightSubtitle), findsNothing);
 
+      // Outdoor shows it again, still ON.
       await tester.tap(find.text('Outdoor'));
       await tester.pumpAndSettle();
       expect(find.text(captureDistanceWeightTitle), findsOneWidget);
+      expect(find.text(captureDistanceWeightSubtitle), findsOneWidget);
       expect(tileValue(), isTrue);
     });
   });
@@ -958,14 +962,17 @@ void main() {
       await tester.pump();
       expect(tester.widget<SwitchListTile>(weightTile).value, isFalse);
 
-      // …leave Room and come back: still OFF. Unlike the Room-only
-      // experimental switches, the weight is never reset — it is not
-      // bound to a mode. The sheet is scrolled down to the tile — bring
-      // the chips back into view before tapping them.
+      // …leave Room (Object hides the tile) and come back: still OFF.
+      // Unlike the Room-only experimental switches, the weight is never
+      // reset — the choice survives a mode change, so it is what the
+      // popped preset carries. The sheet is scrolled down to the tile —
+      // bring the chips back into view before tapping them.
       await tester.ensureVisible(find.text('Object'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Object'));
       await tester.pumpAndSettle();
+      expect(find.text(captureDistanceWeightTitle), findsNothing);
+
       await tester.ensureVisible(find.text('Room'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Room'));
@@ -997,10 +1004,11 @@ void main() {
   testWidgets(
       'the far-depth weight switch does not exist off Android (the web '
       'guard shares the same branch)', (tester) async {
-    // kIsWeb is a compile-time constant a desktop test run cannot fake, so
-    // the web half of the `!kIsWeb &&` guard is pinned here with a
-    // non-Android desktop platform: the same false branch the web guard
-    // forces. Same coverage discipline as the flatter-walls switch.
+    // kIsWeb is a compile-time constant a VM test cannot exercise, so this
+    // pins only the `defaultTargetPlatform == android` half of the
+    // `!kIsWeb &&` guard, with a non-Android desktop platform forcing the
+    // same false branch; the `!kIsWeb` conjunct is untested by
+    // construction. Same coverage discipline as the flatter-walls switch.
     await withTargetPlatform(TargetPlatform.linux, () async {
       await pumpSheet(
         tester,

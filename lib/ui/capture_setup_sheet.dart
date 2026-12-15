@@ -123,8 +123,8 @@ const String captureFlatWallsSubtitle =
 /// with the default keep the exact wire format of before.
 const String captureDistanceWeightTitle = 'Less weight for depth beyond 4 m';
 const String captureDistanceWeightSubtitle =
-    'On by default. Off counts every pixel at full weight, as before '
-    'version 0.15.12. Not validated on a device.';
+    'On by default. Off counts every pixel at full weight, as in earlier '
+    'versions. Not validated on a device.';
 
 /// The opt-in experimental live object fitting switch (Phase 2), shown ONLY
 /// while Room is selected on Android or iOS — the two platforms whose native
@@ -311,9 +311,10 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   /// The far-depth weight lives in the ANDROID fusion (DECISIONS.md R32) —
-  /// the switch exists only there, for EVERY mode (never web, never iOS).
-  /// Same platform rule as the flatter-walls switch; unlike it, the choice
-  /// is never reset when the mode changes.
+  /// the switch exists only there, and only for Room and Outdoor (never
+  /// web, never iOS, never Object). Same platform rule as the
+  /// flatter-walls switch; unlike it, the choice is never reset when the
+  /// mode changes.
   bool get _distanceWeightAvailable =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -638,13 +639,17 @@ class _CaptureSetupSheetState extends State<CaptureSetupSheet> {
                     ),
                   ),
 
-                // e2b. The Android far-depth weight — EVERY mode on Android,
-                // and never reset by a mode change (the weight discounts
-                // depth beyond 4 m in the Android fusion, whatever is being
-                // scanned). Default ON; ON sends nothing on the start call
-                // (the exact wire of every earlier capture), OFF sends
+                // e2b. The Android far-depth weight — Room and Outdoor on
+                // Android, and never reset by a mode change (the weight
+                // discounts depth beyond 4 m in the Android fusion).
+                // Hidden for Object: that preset caps depth at 2.5 m and
+                // the weight band starts at 4 m, so the switch can change
+                // nothing in an Object scan (the choice made in Room is
+                // kept while the user looks at Object and comes back).
+                // Default ON; ON sends nothing on the start call (the
+                // exact wire of every earlier capture), OFF sends
                 // distanceWeight: false.
-                if (_distanceWeightAvailable)
+                if (_distanceWeightAvailable && _mode != CaptureMode.object)
                   SwitchListTile(
                     value: _distanceWeight,
                     onChanged: (v) => setState(() => _distanceWeight = v),
