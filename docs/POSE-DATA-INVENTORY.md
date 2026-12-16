@@ -15,11 +15,11 @@ All paths relative to repo root. "(seen)" = line read directly; "(inferred)" = d
 | 2. Depth frames | Transient only (`lastFrame` reused at finish for point cloud) | Yes — full sceneDepth map, Float32 m → DEPTH16 mm, every pixel, every recorded frame (≤10 fps) | No (recording only) | StructuraCapturePlugin.swift:1021-1051, 1284; FrameRecorder.swift:364-372 | seen |
 | 3. Confidence image | Only last frame's, read at finish for STC1 confidence | No — recording always writes "absent" (`confidence: nil`) | Per-point confidence floats in the STC1 cloud blob | StructuraCapturePlugin.swift:1580, 1623-1635, 1169; FrameRecorder.swift:228-231 | seen |
 | 4. Tracked feature points (`rawFeaturePoints`) | Yes, but only when `liveVectorize` flag ON: ≤100 FIFO samples/id, ≤8192 exported | No | No — only throttled event keys `liveFeaturePoints`; reset at teardown | StructuraCapturePlugin.swift:536-538, 917-925, 1340; FeaturePoints.swift:46-58 | seen |
-| 5. Camera image (YUV) | Keyframes deep-copy full-res Y+CbCr planes, ≤24 × ~4 MB | Yes — nearest-neighbour subsample, luma ~640 wide, tight planes | No | StructuraCapturePlugin.swift:179-182, 1053-1101 | seen |
+| 5. Camera image (YUV) | Keyframes keep a 640-wide colour grid + depth map, ≤144 × ~0.66 MB (v0.15.12: full-res Y+CbCr planes, ≤24 × ~4 MB) | Yes — nearest-neighbour subsample, luma ~640 wide, tight planes | No | StructuraCapturePlugin.swift:179-182, 1053-1101 | seen |
 | 6. Mesh | `ARMeshAnchor` dict kept whole scan | No | Yes — fused to STM1 at finish | StructuraCapturePlugin.swift:28, 690-708, 1460-1521 | seen |
 | 7. Replay of recording | — | Writer only; no on-device reader | **not found** (searched all ios/Runner/*.swift for `replay`/`RecordingReader`; header names the Kotlin JVM reader) | FrameRecorder.swift:5-15; ios/Runner/frame_recorder_harness/main.swift:13 | seen |
 | 8. Loop-closure measurement | **not found** | **not found** | **not found** (searched ios/Runner for `loop`/`Loop`/`drift`) | — | seen (absence) |
-| 9. Keyframe-like storage | Yes — distance-sampled ring: ≥0.35/0.2/0.5 m (mode), max 24, full-res color + pose | No | Colors baked into STM1 mesh at finish | StructuraCapturePlugin.swift:172-185, 675-688, 1460-1488 | seen |
+| 9. Keyframe-like storage | Yes — distance-sampled ring: ≥0.35/0.2/0.5 m (mode), max 144 since v0.15.13 (24 before), 640-wide color + depth map + pose | No | Colors baked into STM1 mesh at finish | StructuraCapturePlugin.swift:172-185, 675-688, 1460-1488 | seen |
 
 ## Android (ARCore, `android/.../structura/`)
 

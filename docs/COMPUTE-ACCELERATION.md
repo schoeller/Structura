@@ -102,10 +102,11 @@ paths, 19.1 ms batched (5.4×), wire 20.5 ms; 200 k triangles 368.2 ms, 73.1 ms
 
 iPhone: nothing measured; the app has never run there. From the code
 [estimate]: the mesh copy is a per-vertex strided copy plus one block copy on
-the main thread (memory copies); colouring at finish makes one ARKit
-`projectPoint` call per vertex and per keyframe, up to 24 (serial platform
-calls); every 0.35 m of travel copies both camera planes, several MB, on the
-main thread.
+the main thread (memory copies); colouring at finish makes one pinhole
+projection per vertex and per stored view, up to 144 since v0.15.13 (plain
+arithmetic; v0.15.12 made one ARKit `projectPoint` call each, up to 24); every
+0.35 m of travel copies a 640-wide colour grid and the depth map, about
+0.66 MB, on the main thread.
 
 Findings on the way:
 

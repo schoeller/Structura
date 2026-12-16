@@ -474,7 +474,10 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
   ends of a 360° scan is measured on Android only; an iPhone scan carries no
   loop measurement.
 - **iPhone — keyframes.** The camera images used for vertex colour are kept
-  within a memory budget (at most 24 keyframes); older ones are dropped.
+  within a memory budget (at most 144 keyframes since v0.15.13, each a 640-wide
+  colour grid plus its depth map; v0.15.12 kept 24 full-resolution copies). Over
+  the cap the view with the closest neighbour is dropped, not the oldest. The
+  live preview consults the newest 48; the export reads all.
 - **iPhone — mesh encoding.** The mesh is encoded off the main thread, and
   the width of its triangle index follows the index width ARKit reports
   (`bytesPerIndex`).

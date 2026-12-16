@@ -69,7 +69,7 @@ STM1 at finish and emits the same `live*` keys from tracked feature points.
 |---|---|---|
 | Mesh | ARKit mesh consolidation | Structura TSDF + Surface-Nets |
 | Native point cloud | last camera frame only | vertex set of the whole fused scan |
-| Vertex colour | keyframe ring (≤ 24), BT.601 projected samples | YUV sampled per point in fusion |
+| Vertex colour | keyframe ring (≤ 144, the least useful view evicted), landscape pinhole projection with a depth-consistency gate, best 4 views blended (v0.15.13, compiled by CI only), BT.601 | YUV sampled per point in fusion |
 | Live fitting | tracked feature points | decimated snapshot |
 | Loop seam | not measured | `LoopClosureTracker` |
 | Frame recording | STR1 since v0.15.4, ≤ 10 frames/s, not replayable on the phone | STR1, replay in the Android engine |

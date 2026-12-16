@@ -136,7 +136,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private(set) var showCameraEnabled = false
   /// Serial background queue for the live surface preview's COLOUR pass:
   /// 20,000 points projected against the current frame's reduced sampler plus
-  /// up to 24 keyframe samplers is far over one frame's budget on main. The
+  /// up to `liveKeyframeLookback` stored views is far over one frame's budget
+  /// on main. The
   /// pass is pure (immutable ColorSampler / ReducedFrameSampler instances +
   /// value-type arrays) so it runs here, and only its RESULT hops back to
   /// main.
@@ -155,6 +156,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// LiveVectorizeCodec.livePointBudget): thinned by taking every k-th
   /// point, k = ceil(total / budget).
   private let livePointBudget = 20_000
+  /// How many of the NEWEST stored views one live colour pass may consult per
+  /// point. The export reads the whole ring (`maxKeyframes`); the preview is
+  /// rebuilt about 6×/s over up to [livePointBudget] points, so its cost is
+  /// held at twice v0.15.12's (24 views) instead of growing with the ring. A
+  /// surface that no recent view saw keeps its colour in the export only.
+  private let liveKeyframeLookback = 48
   /// At most this many tracked planes ride one live event (Android
   /// LiveVectorizeCodec.maxLivePlanes).
   private let maxLivePlanes = 16
@@ -211,10 +218,19 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// keyframe — the rotation half of the capture rule, always set together
   /// with `lastKeyframePosition`.
   private var lastKeyframeForward: SIMD3<Float>?
-  /// Count cap of the keyframe ring. Each retained keyframe owns a deep
-  /// copy of the frame's Y + CbCr planes (about 4 MB at 1920×1440), so the
-  /// ring holds at most about 96 MB — bounded, not growing with the scan.
-  private let maxKeyframes = 24
+  /// Count cap of the keyframe ring. Each stored view owns a 640-wide colour
+  /// grid and a copy of the frame's LiDAR depth map (about 0.66 MB together;
+  /// v0.15.12 kept the full 1920×1440 planes, about 4 MB), so the ring holds
+  /// at most about 95 MB — the budget the old ring of 24 full copies had, for
+  /// six times the views. Bounded, not growing with the scan. When the ring is
+  /// over the cap the MOST REDUNDANT view gives way
+  /// (`evictMostRedundantKeyframe`), not the oldest: the FIFO ring of 24 held
+  /// only the last 63 s of the owner's 164 s corridor take, and 12 % of that
+  /// scan's saved vertices went out as fallback grey (`DECISIONS.md`, R33).
+  private let maxKeyframes = 144
+  /// How many agreeing views a vertex's colour is averaged over
+  /// (`bestColor`): the count the colour simulation measured as best.
+  private static let colourBlendViews = 4
   /// Set per mode in start(): room 0.35 m, object 0.2 m (finer detail),
   /// outdoor 0.5 m (bigger strides).
   private var keyframeSpacingMeters: Float = 0.35
@@ -788,16 +804,50 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     return acos(dot) >= keyframeTurnDegrees * Float.pi / 180
   }
 
-  /// Snapshot a posed color sampler for this frame, evicting the oldest when full
-  /// so memory stays bounded (a ColorSampler deep-copies the frame's Y + CbCr
-  /// planes — several MB each — and never retains the ARFrame itself).
+  /// Snapshot a posed colour view for this frame (a ColorSampler copies the
+  /// frame's reduced colour grid, depth map, pose and intrinsics out, and never
+  /// retains the ARFrame itself). When the ring is over its cap afterwards, the
+  /// MOST REDUNDANT stored view gives way — `evictMostRedundantKeyframe`.
   private func captureKeyframe(frame: ARFrame, at pos: SIMD3<Float>,
                                forward: SIMD3<Float>) {
     let sampler = ColorSampler(frame: frame, retainPixels: true)
     keyframes.append(sampler)
     lastKeyframePosition = pos
     lastKeyframeForward = forward
-    if keyframes.count > maxKeyframes { keyframes.removeFirst() }
+    if keyframes.count > maxKeyframes { evictMostRedundantKeyframe() }
+  }
+
+  /// Remove the stored view that adds the least to the ring: the one whose
+  /// nearest neighbour is closest under `keyframeDistance`. v0.15.12 removed
+  /// the OLDEST (`removeFirst`), which on a walk back and forth drops exactly
+  /// the views of where the scan began. The newest view is never a candidate —
+  /// it is the reason the ring overflowed; between two equally close views the
+  /// older one goes.
+  private func evictMostRedundantKeyframe() {
+    var worst = 0
+    var worstGap = Float.greatestFiniteMagnitude
+    for i in 0..<(keyframes.count - 1) {
+      var gap = Float.greatestFiniteMagnitude
+      for j in 0..<keyframes.count where j != i {
+        gap = min(gap, keyframeDistance(keyframes[i], keyframes[j]))
+      }
+      if gap < worstGap { worstGap = gap; worst = i }
+    }
+    keyframes.remove(at: worst)
+  }
+
+  /// How far apart two stored views are, for eviction: the travel between the
+  /// camera positions plus their viewing-angle difference at the capture
+  /// rule's own exchange rate (a keyframe per `keyframeSpacingMeters` OR per
+  /// `keyframeTurnDegrees`, so one 30° pan step counts like one 0.35 m step in
+  /// room mode). Position alone would call the views of a pan on the spot —
+  /// twelve of them around one position — redundant with each other and evict
+  /// eleven.
+  private func keyframeDistance(_ a: ColorSampler, _ b: ColorSampler) -> Float {
+    let radiansPerStep = max(keyframeTurnDegrees * Float.pi / 180, 1e-3)
+    let dot = max(-1, min(1, simd_dot(a.forwardWorld, b.forwardWorld)))
+    return simd_distance(a.cameraPositionWorld, b.cameraPositionWorld)
+         + acos(dot) * (keyframeSpacingMeters / radiansPerStep)
   }
 
   func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
@@ -1042,25 +1092,29 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// the ≤ [livePointBudget] cap keeps the message small. Every point is
   /// coloured FIRST from the CURRENT frame ([freshColour], a ReducedFrameSampler
   /// of the newest captured image): when the point projects inside the image,
-  /// lies in front of the camera and faces it, it takes that frame's colour —
-  /// a point appears coloured the moment it is measured, without waiting for
-  /// a keyframe. ONLY when the current frame cannot see it does the best
-  /// stored view win ([bestColor]: best keyframe that saw the point — in
-  /// front, in-frame, facing the camera, nearest — the EXACT scoring finish
-  /// uses, so hidden surfaces keep their export colour), and only otherwise
-  /// the finish fallbacks: white while no keyframe exists yet, neutral grey
-  /// when keyframes exist but none saw the point. Positions and normals are
-  /// read HERE on the main thread (the mesh-anchor buffers are only read
-  /// synchronously on the delegate queue); the per-point colour pass then runs
-  /// on [liveColourQueue] off the hot path — 20,000 × up to 24 keyframe
-  /// projections would eat a frame or two of main. A sequence gate applies
-  /// only the LATEST job's payload.
+  /// lies in front of the camera, faces it and the frame's depth map agrees it
+  /// is the surface seen there, it takes that frame's colour — a point appears
+  /// coloured the moment it is measured, without waiting for a keyframe. ONLY
+  /// when the current frame cannot vouch for it does the best stored view win
+  /// ([bestColor]: the depth-consistent blend finish uses, so hidden surfaces
+  /// keep their export colour), and only otherwise the finish fallbacks: white
+  /// while no keyframe exists yet, neutral grey when keyframes exist but none
+  /// saw the point. Positions and normals are read HERE on the main thread (the
+  /// mesh-anchor buffers are only read synchronously on the delegate queue);
+  /// the per-point colour pass then runs on [liveColourQueue] off the hot
+  /// path — 20,000 points against the current frame and up to
+  /// [liveKeyframeLookback] stored views would eat a frame or two of main. A
+  /// sequence gate applies only the LATEST job's payload.
   private func pushColouredSurfacePoints(positions: [Float], normals: [Float],
                                          count: Int,
                                          freshColour: ReducedFrameSampler?) {
     liveColourJobSeq += 1
     let job = liveColourJobSeq
-    let samplers = keyframes // ColorSampler instances are immutable after init
+    // ColorSampler instances are immutable after init. The pass consults the
+    // newest `liveKeyframeLookback` views only (a cost bound; the export reads
+    // the whole ring).
+    let samplers = keyframes.count > liveKeyframeLookback
+        ? Array(keyframes.suffix(liveKeyframeLookback)) : keyframes
     liveColourQueue.async { [weak self] in
       guard let self = self, self.liveColourJobSeq == job else { return }
       var floats: [Float] = []
@@ -1749,24 +1803,46 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
                       colors: wantColor ? colors : nil, indices: indices)
   }
 
-  /// Pick the color for a world vertex from the best keyframe that saw it. Scores
-  /// each candidate by proximity × facing (a camera looking at the vertex's front,
-  /// from close, wins). Mirrors the Dart VertexColorizer so native + fallback agree.
+  /// Pick the colour for a world vertex from the stored views that saw it —
+  /// the rule of variant D2, the best variant of the colour simulation on the
+  /// owner's corridor take (`DECISIONS.md`, R33):
+  ///
+  /// 1. Every view that sees the vertex (in front of it, inside its image,
+  ///    facing it) casts a vote: the colour it read there, scored facing ÷
+  ///    distance — a camera looking at the vertex's front, from close, wins.
+  /// 2. A vote only counts when the view's own depth map agrees that the
+  ///    vertex is the surface it saw along that ray (`ColorSampler.vote`).
+  ///    Without that test whatever stands in front of the vertex in the image
+  ///    is read in its place; 72.8 % of the saved corridor vertices were
+  ///    coloured through such a contradiction before v0.15.13.
+  /// 3. The `colourBlendViews` best agreeing votes are averaged, weighted by
+  ///    score — one frame's noise no longer becomes the vertex's colour.
+  /// 4. A vertex no view vouches for takes the single best vote it was merely
+  ///    seen by; seen by none, nil (the caller's fallback grey).
   private func bestColor(atWorld p: SIMD3<Float>, normal n: SIMD3<Float>,
                          samplers: [ColorSampler]) -> (UInt8, UInt8, UInt8)? {
-    var bestScore: Float = 0
-    var best: (UInt8, UInt8, UInt8)?
+    var best: [ColorSampler.Vote] = [] // agreeing votes, best first
+    var bestSeen: ColorSampler.Vote?
     for s in samplers {
-      guard let rgb = s.color(atWorld: p) else { continue }
-      let toCam = s.cameraPositionWorld - p
-      let dist = simd_length(toCam)
-      if dist < 1e-4 { continue }
-      let facing = simd_dot(n, toCam / dist)
-      if facing <= 0.05 { continue } // camera sees the back
-      let score = facing / dist
-      if score > bestScore { bestScore = score; best = rgb }
+      guard let v = s.vote(atWorld: p, normal: n) else { continue }
+      if !v.consistent {
+        if v.score > (bestSeen?.score ?? -1) { bestSeen = v }
+        continue
+      }
+      if best.count == Self.colourBlendViews, v.score <= best.last!.score { continue }
+      if best.count == Self.colourBlendViews { best.removeLast() }
+      var i = best.count
+      while i > 0, best[i - 1].score < v.score { i -= 1 }
+      best.insert(v, at: i)
     }
-    return best
+    if best.isEmpty { return bestSeen.map { rgbBytes($0.rgb) } }
+    var sum = SIMD3<Float>.repeating(0)
+    var weight: Float = 0
+    for v in best {
+      sum += v.rgb * v.score
+      weight += v.score
+    }
+    return rgbBytes(sum / weight)
   }
 
   /// STM1 blob: magic, vCount, iCount, flags, positions, normals, [colors], indices.
@@ -1851,9 +1927,13 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         // ARKit confidence: 0 low, 1 medium, 2 high. Keep medium+.
         let confRaw = cRow?[x] ?? 2
         if confRaw < 1 { continue }
-        // pixel → camera-space point (camera looks down -Z)
+        // pixel → camera-space point (camera looks down -Z). Image rows grow
+        // DOWN from the top of the picture while camera +Y points up, so the
+        // row offset enters with a minus. (v0.15.12 used the plus sign and
+        // mirrored this cloud top-bottom; measured: the recorded depth lands
+        // on the saved mesh only with this sign — `DECISIONS.md`, R33.)
         let px = (Float(x) - cx) / fx
-        let py = (Float(y) - cy) / fy
+        let py = (cy - Float(y)) / fy
         let camPt = SIMD4<Float>(px * z, py * z, -z, 1)
         let world = viewToWorld * camPt
         positions.append(world.x); positions.append(world.y); positions.append(world.z)
@@ -1897,181 +1977,195 @@ private func putLe32(_ value: UInt32, into bytes: inout [UInt8], at offset: Int)
   bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
 }
 
-/// Samples a captured camera frame (YCbCr) at a projected world point, returning
-/// an sRGB (r,g,b) triple. Used to color mesh verts + cloud points.
+/// The pinhole model of one posed camera, frozen into plain values so a stored
+/// sampler never references the ARFrame or ARCamera it was built from.
 ///
-/// A ColorSampler can be a KEYFRAME kept for the whole scan: pass `retainPixels:
-/// true` and it DEEP-COPIES the Y + CbCr planes at init (into `Data`) plus the
-/// pose/intrinsics it needs, so it never touches the ARFrame again. This is
-/// essential — ARKit recycles a frame's pixel buffers, so holding an ARFrame
-/// across delegate callbacks would read freed memory / crash. The copy is a
-/// few MB per keyframe (the full Y + CbCr planes — the sampler reads both, so
-/// neither can be dropped), bounded by the keyframe count cap.
+/// Everything works in ARKit's camera frame (+X right, +Y up, −Z forward) and
+/// in the landscape grid `capturedImage` is stored in: a point's column grows
+/// with camera +X, its row with camera −Y (row 0 is the top of the image). It
+/// is the projection the frame recorder's depth→image lookup uses as well.
+///
+/// This deliberately does NOT call `ARCamera.projectPoint(_:orientation:
+/// viewportSize:)`. That method answers in the coordinate space of a view held
+/// in the given interface orientation; the colour path asked it for PORTRAIT
+/// coordinates and used them on the landscape buffer, so until v0.15.13 every
+/// vertex's colour was read from a position transposed by 90° (measured on the
+/// owner's corridor take; `DECISIONS.md`, R33).
 @available(iOS 13.4, *)
-final class ColorSampler {
-  private let width: Int
-  private let height: Int
+struct CameraModel {
+  /// camera-from-world, the inverse of `ARCamera.transform`.
+  private let viewFromWorld: simd_float4x4
+  /// The luma grid the colour is read from, and the intrinsics in ITS pixels.
+  private let imageWidth: Int
+  private let imageHeight: Int
+  private let fx: Float, fy: Float, cx: Float, cy: Float
+  /// The camera's position in world space.
+  let positionWorld: SIMD3<Float>
+  /// The camera's viewing direction (−Z of its transform), unit length.
+  let forwardWorld: SIMD3<Float>
 
-  // Pose + intrinsics captured at init (small, always copied).
-  let cameraPositionWorld: SIMD3<Float>
-  private let projectPoint: (SIMD3<Float>) -> CGPoint?
-
-  // Deep-copied image planes (only when retainPixels). If nil we read live from
-  // the retained frame (transient, single-frame use like the point cloud).
-  private let yPlane: Data?
-  private let cbcrPlane: Data?
-  private let yRowBytes: Int
-  private let cbcrRowBytes: Int
-  private let liveFrame: ARFrame?
-
-  init(frame: ARFrame, retainPixels: Bool = false) {
-    let img = frame.capturedImage
-    self.width = CVPixelBufferGetWidth(img)
-    self.height = CVPixelBufferGetHeight(img)
-    let cam = frame.camera
-    let res = cam.imageResolution
-    self.cameraPositionWorld = SIMD3<Float>(cam.transform.columns.3.x,
-                                            cam.transform.columns.3.y,
-                                            cam.transform.columns.3.z)
-    // Capture the projection as a closure over an immutable copy of camera state,
-    // so keyframes don't reference the ARFrame.
-    let camCopy = cam
-    self.projectPoint = { p in
-      let pt = camCopy.projectPoint(p, orientation: .portrait, viewportSize: res)
-      let u = Float(pt.x) / Float(res.width)
-      let v = Float(pt.y) / Float(res.height)
-      if u < 0 || u > 1 || v < 0 || v > 1 { return nil }
-      return CGPoint(x: CGFloat(u), y: CGFloat(v))
-    }
-
-    if retainPixels {
-      CVPixelBufferLockBaseAddress(img, .readOnly)
-      defer { CVPixelBufferUnlockBaseAddress(img, .readOnly) }
-      self.yRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 0)
-      self.cbcrRowBytes = CVPixelBufferGetBytesPerRowOfPlane(img, 1)
-      let yH = CVPixelBufferGetHeightOfPlane(img, 0)
-      let cH = CVPixelBufferGetHeightOfPlane(img, 1)
-      if let yb = CVPixelBufferGetBaseAddressOfPlane(img, 0),
-         let cb = CVPixelBufferGetBaseAddressOfPlane(img, 1) {
-        self.yPlane = Data(bytes: yb, count: yRowBytes * yH)
-        self.cbcrPlane = Data(bytes: cb, count: cbcrRowBytes * cH)
-      } else {
-        self.yPlane = nil; self.cbcrPlane = nil
-      }
-      self.liveFrame = nil
-    } else {
-      self.yPlane = nil; self.cbcrPlane = nil
-      self.yRowBytes = 0; self.cbcrRowBytes = 0
-      self.liveFrame = frame
-    }
+  /// `imageWidth`/`imageHeight` are the pixel dimensions of the grid this
+  /// model will be asked for; the intrinsics are scaled from `imageResolution`
+  /// to that grid.
+  init(camera: ARCamera, imageWidth: Int, imageHeight: Int) {
+    let t = camera.transform
+    let res = camera.imageResolution
+    let k = camera.intrinsics
+    let sx = Float(imageWidth) / Float(res.width)
+    let sy = Float(imageHeight) / Float(res.height)
+    let f = t * SIMD4<Float>(0, 0, -1, 0)
+    let fl = simd_length(SIMD3<Float>(f.x, f.y, f.z))
+    self.viewFromWorld = t.inverse
+    self.positionWorld = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+    self.forwardWorld = fl > 1e-6 ? SIMD3<Float>(f.x, f.y, f.z) / fl
+                                : SIMD3<Float>(0, 0, -1)
+    self.imageWidth = imageWidth
+    self.imageHeight = imageHeight
+    self.fx = k[0][0] * sx
+    self.fy = k[1][1] * sy
+    self.cx = k[2][0] * sx
+    self.cy = k[2][1] * sy
   }
 
-  /// A synthetic, pixel-less sampler — used ONLY by the fusion self-test
-  /// (DeviceAccess.swift): it projects nothing, so every vertex colour lookup
-  /// misses and the packing path writes its neutral-grey fallback, the exact
-  /// per-vertex colour write an unseen real-scan vertex gets. Its presence
-  /// alone switches the STM1 colour plane on, so the self-test exercises the
-  /// same colour-carrying encode as a real finish.
-  init(synthetic: Bool) {
-    self.width = 0
-    self.height = 0
-    self.cameraPositionWorld = SIMD3<Float>.zero
-    self.projectPoint = { _ in nil }
-    self.yPlane = nil
-    self.cbcrPlane = nil
-    self.yRowBytes = 0
-    self.cbcrRowBytes = 0
-    self.liveFrame = nil
-    // The argument exists purely for call-site readability.
-    assert(synthetic, "ColorSampler(synthetic:) is a self-test-only constructor")
+  /// A model without image and without pose: it projects nothing. For the
+  /// fusion self-test's synthetic sampler only.
+  init() {
+    self.viewFromWorld = matrix_identity_float4x4
+    self.imageWidth = 0
+    self.imageHeight = 0
+    self.fx = 0; self.fy = 0; self.cx = 0; self.cy = 0
+    self.positionWorld = .zero
+    self.forwardWorld = SIMD3<Float>(0, 0, -1)
   }
 
-  /// Project a world point into the image and read its color. Returns nil when the
-  /// point falls behind the camera or outside the frame.
-  func color(atWorld p: SIMD3<Float>) -> (UInt8, UInt8, UInt8)? {
-    guard let uv = projectPoint(p) else { return nil }
-    return sampleYCbCr(u: Float(uv.x), v: Float(uv.y))
+  /// A world point in camera space: x right, y up, z = its depth along the
+  /// optical axis. nil unless the point is in front of the camera.
+  func cameraPoint(atWorld p: SIMD3<Float>) -> SIMD3<Float>? {
+    let c = viewFromWorld * SIMD4<Float>(p.x, p.y, p.z, 1)
+    guard -c.z > 1e-4 else { return nil }
+    return SIMD3<Float>(c.x, c.y, -c.z)
   }
 
-  private func sampleYCbCr(u: Float, v: Float) -> (UInt8, UInt8, UInt8)? {
-    let px = Int(u * Float(width - 1))
-    let py = Int(v * Float(height - 1))
-    let yVal: Float
-    let cb: Float
-    let cr: Float
+  /// The luma-grid pixel a camera-space point falls in; nil outside the grid.
+  func imagePixel(_ c: SIMD3<Float>) -> SIMD2<Int>? {
+    return CameraModel.gridPixel(c, width: imageWidth, height: imageHeight,
+                                 fx: fx, fy: fy, cx: cx, cy: cy)
+  }
 
-    if let yData = yPlane, let cData = cbcrPlane {
-      // read from the deep copies
-      yVal = yData.withUnsafeBytes { raw -> Float in
-        Float(raw.load(fromByteOffset: py * yRowBytes + px, as: UInt8.self)) }
-      let (a, b) = cData.withUnsafeBytes { raw -> (Float, Float) in
-        let off = (py / 2) * cbcrRowBytes + (px / 2) * 2
-        return (Float(raw.load(fromByteOffset: off, as: UInt8.self)),
-                Float(raw.load(fromByteOffset: off + 1, as: UInt8.self)))
-      }
-      cb = a - 128; cr = b - 128
-    } else if let frame = liveFrame {
-      let img = frame.capturedImage
-      CVPixelBufferLockBaseAddress(img, .readOnly)
-      defer { CVPixelBufferUnlockBaseAddress(img, .readOnly) }
-      guard let yBase = CVPixelBufferGetBaseAddressOfPlane(img, 0),
-            let cBase = CVPixelBufferGetBaseAddressOfPlane(img, 1) else { return nil }
-      let yRow = CVPixelBufferGetBytesPerRowOfPlane(img, 0)
-      let cRow = CVPixelBufferGetBytesPerRowOfPlane(img, 1)
-      yVal = Float(yBase.advanced(by: py * yRow + px).assumingMemoryBound(to: UInt8.self).pointee)
-      let cbcr = cBase.advanced(by: (py / 2) * cRow + (px / 2) * 2).assumingMemoryBound(to: UInt8.self)
-      cb = Float(cbcr[0]) - 128; cr = Float(cbcr[1]) - 128
-    } else {
-      return nil
-    }
-
-    // BT.601 full-range YCbCr → RGB.
-    let r = yVal + 1.402 * cr
-    let g = yVal - 0.344136 * cb - 0.714136 * cr
-    let b = yVal + 1.772 * cb
-    func clamp(_ x: Float) -> UInt8 { UInt8(max(0, min(255, x))) }
-    return (clamp(r), clamp(g), clamp(b))
+  /// The pixel a camera-space point falls in on a grid of `width`×`height`
+  /// with the given intrinsics (in that grid's pixels): column = cx + fx·x/z,
+  /// row = cy − fy·y/z, both floored. nil unless z is positive and the pixel
+  /// lies inside the grid.
+  static func gridPixel(_ c: SIMD3<Float>, width: Int, height: Int,
+                        fx: Float, fy: Float, cx: Float, cy: Float) -> SIMD2<Int>? {
+    guard c.z > 1e-4 else { return nil }
+    let col = cx + fx * c.x / c.z
+    let row = cy - fy * c.y / c.z
+    guard col >= 0, row >= 0, col < Float(width), row < Float(height) else { return nil }
+    return SIMD2<Int>(Int(col), Int(row))
   }
 }
 
-/// A cheap, RECENT colour sampler: ONE camera frame downsampled to a small
-/// luma grid (~[targetLumaWidth] px wide — a few hundred KB, never the ~4 MB
-/// full-resolution deep copy a keyframe keeps) plus de-interleaved Cb/Cr, the
-/// pose and the projection it needs, all copied OUT of the frame at init so
-/// ARKit's buffer recycling never matters. Immutable afterwards, so — like a
-/// ColorSampler — safe to read from the live-colour background queue.
-///
-/// Purpose: the FIRST colour source for every live surface point — the pass
-/// tries this sampler before any stored keyframe, so a point is coloured as
-/// it appears, the moment the CURRENT frame sees it (in frame, facing the
-/// camera). Stored keyframes only serve points this frame cannot see. Rebuilt
-/// fresh for every live colour pass (about 6×/s), so colours track the scene
-/// within a second of a surface first appearing.
-///
-/// The subsampling mirrors `makeFramePacketRecord`'s reduced camera image and
-/// the YCbCr→RGB conversion mirrors `ColorSampler.sampleYCbCr` exactly.
+/// One keyframe's LiDAR depth map, copied out of the frame — the evidence a
+/// stored view needs before it may vouch for a vertex's colour. A vertex may
+/// take a view's colour only when the depth that view measured along the
+/// vertex's ray agrees with the vertex's own depth; otherwise whatever surface
+/// happens to stand in front of it in that image is read in its place
+/// (measured on the owner's corridor take: 72.8 % of the vertices were
+/// coloured through such a contradiction before v0.15.13 — `DECISIONS.md`,
+/// R33).
 @available(iOS 13.4, *)
-final class ReducedFrameSampler {
-  /// Downsample so the luma plane is about this many pixels wide — plenty for
-  /// preview-point colour, bounded memory.
-  private static let targetLumaWidth = 320
-
-  private let width: Int   // reduced luma width (height below)
+struct DepthView {
+  private let depth: [Float]
+  private let width: Int
   private let height: Int
-  private let yPlane: [UInt8]
-  private let cbPlane: [UInt8] // de-interleaved chroma, half the luma dims
-  private let crPlane: [UInt8]
-  let cameraPositionWorld: SIMD3<Float>
-  private let projectPoint: (SIMD3<Float>) -> CGPoint?
+  private let fx: Float, fy: Float, cx: Float, cy: Float
 
-  /// Fails (nil) when the frame's planes cannot be read or the reduced grid
-  /// degenerates — the caller simply has no current-frame colour for that
-  /// pass and falls through to the stored keyframes.
+  /// nil when the frame carries no depth map (iOS 13, or a frame without one).
   init?(frame: ARFrame) {
+    // ARFrame.sceneDepth/smoothedSceneDepth are iOS 14.0+.
+    guard #available(iOS 14.0, *),
+          let data = frame.sceneDepth ?? frame.smoothedSceneDepth else { return nil }
+    let map = data.depthMap
+    let w = CVPixelBufferGetWidth(map)
+    let h = CVPixelBufferGetHeight(map)
+    guard w > 0, h > 0 else { return nil }
+    CVPixelBufferLockBaseAddress(map, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+    let rowBytes = CVPixelBufferGetBytesPerRow(map)
+    var grid = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+      let src = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
+      for x in 0..<w { grid[y * w + x] = src[x] }
+    }
+    self.depth = grid
+    self.width = w
+    self.height = h
+    // The depth map shares the captured image's field of view: the camera
+    // intrinsics, scaled to its grid.
+    let cam = frame.camera
+    let k = cam.intrinsics
+    let sx = Float(w) / Float(cam.imageResolution.width)
+    let sy = Float(h) / Float(cam.imageResolution.height)
+    self.fx = k[0][0] * sx
+    self.fy = k[1][1] * sy
+    self.cx = k[2][0] * sx
+    self.cy = k[2][1] * sy
+  }
+
+  /// Does this view's depth map agree that the camera-space point `c` is the
+  /// surface it saw? True when the 3×3 depth pixels around the point's ray
+  /// hold at least one valid sample and the point's depth lies within
+  /// 2 cm + 2 % of their range. ALSO true when none of them is valid: an
+  /// unmeasured ray contradicts nothing (0.01 % of the looks on the corridor
+  /// take). False when a valid depth disagrees — in this view something else
+  /// stands in front of, or behind, the point.
+  func agrees(with c: SIMD3<Float>) -> Bool {
+    guard let px = CameraModel.gridPixel(c, width: width, height: height,
+                                         fx: fx, fy: fy, cx: cx, cy: cy) else { return false }
+    var dMin = Float.greatestFiniteMagnitude
+    var dMax: Float = 0
+    var valid = 0
+    for dy in -1...1 {
+      let y = px.y + dy
+      guard y >= 0, y < height else { continue }
+      for dx in -1...1 {
+        let x = px.x + dx
+        guard x >= 0, x < width else { continue }
+        let d = depth[y * width + x]
+        guard d.isFinite, d > 0 else { continue }
+        dMin = min(dMin, d)
+        dMax = max(dMax, d)
+        valid += 1
+      }
+    }
+    if valid == 0 { return true }
+    let tol = 0.02 + 0.02 * c.z
+    return c.z >= dMin - tol && c.z <= dMax + tol
+  }
+}
+
+/// A camera frame's YCbCr planes copied out at a coarser grid: every `stride`-th
+/// luma pixel of every `stride`-th row (`stride = imageWidth / targetWidth`,
+/// the frame recorder's subsampling), chroma de-interleaved at half that grid.
+/// A plain value, complete once it exists — ARKit's buffer recycling never
+/// matters, and it is safe to read from any queue. 0.46 MB at 640×480.
+@available(iOS 13.4, *)
+struct ReducedYCbCr {
+  /// Luma dimensions; chroma is exactly half in each direction.
+  let width: Int
+  let height: Int
+  private let yPlane: [UInt8]
+  private let cbPlane: [UInt8]
+  private let crPlane: [UInt8]
+
+  /// nil when the frame's planes cannot be read or the grid degenerates.
+  init?(frame: ARFrame, targetWidth: Int) {
     let img = frame.capturedImage
     let iw = CVPixelBufferGetWidth(img)
     let ih = CVPixelBufferGetHeight(img)
-    let stride = max(1, iw / Self.targetLumaWidth)
+    let stride = max(1, iw / max(1, targetWidth))
     // Even dims so the chroma grid is exactly half the luma grid.
     let yw = (iw / stride) & ~1
     let yh = (ih / stride) & ~1
@@ -2112,48 +2206,204 @@ final class ReducedFrameSampler {
     self.yPlane = yPlane
     self.cbPlane = uPlane
     self.crPlane = vPlane
-    // Pose + projection: the same capture ColorSampler does at init.
-    let cam = frame.camera
-    let res = cam.imageResolution
-    self.cameraPositionWorld = SIMD3<Float>(cam.transform.columns.3.x,
-                                            cam.transform.columns.3.y,
-                                            cam.transform.columns.3.z)
-    let camCopy = cam
-    self.projectPoint = { p in
-      let pt = camCopy.projectPoint(p, orientation: .portrait, viewportSize: res)
-      let u = Float(pt.x) / Float(res.width)
-      let v = Float(pt.y) / Float(res.height)
-      if u < 0 || u > 1 || v < 0 || v > 1 { return nil }
-      return CGPoint(x: CGFloat(u), y: CGFloat(v))
+  }
+
+  /// The colour at a luma pixel of the grid — BT.601 full range, as
+  /// `capturedImage` is. `px`/`py` must lie inside the grid.
+  func color(px: Int, py: Int) -> SIMD3<Float> {
+    let c = (py / 2) * (width / 2) + px / 2
+    return ycbcrToRgb(y: Float(yPlane[py * width + px]),
+                      cb: Float(cbPlane[c]) - 128,
+                      cr: Float(crPlane[c]) - 128)
+  }
+}
+
+/// BT.601 full-range YCbCr → RGB, unclamped (the caller rounds and clamps) —
+/// the one conversion every colour path goes through.
+@inline(__always)
+private func ycbcrToRgb(y: Float, cb: Float, cr: Float) -> SIMD3<Float> {
+  return SIMD3<Float>(y + 1.402 * cr,
+                      y - 0.344136 * cb - 0.714136 * cr,
+                      y + 1.772 * cb)
+}
+
+/// A 0…255 colour as the three bytes it is stored as: clamped, then rounded to
+/// nearest (a blend of several views gives fractional levels).
+@inline(__always)
+private func rgbBytes(_ c: SIMD3<Float>) -> (UInt8, UInt8, UInt8) {
+  func byte(_ x: Float) -> UInt8 { UInt8(min(255, max(0, x)).rounded()) }
+  return (byte(c.x), byte(c.y), byte(c.z))
+}
+
+/// Samples a captured camera frame (YCbCr) at a projected world point, returning
+/// an sRGB (r,g,b) triple. Used to color mesh verts + cloud points.
+///
+/// A ColorSampler can be a KEYFRAME kept for the whole scan: pass `retainPixels:
+/// true` and it copies what it needs OUT of the frame at init — a 640-wide
+/// luma/chroma grid, the LiDAR depth map, the pose and the intrinsics — so it
+/// never touches the ARFrame again. This is essential — ARKit recycles a
+/// frame's pixel buffers, so holding an ARFrame across delegate callbacks
+/// would read freed memory / crash. About 0.66 MB per keyframe, bounded by the
+/// keyframe count cap. (v0.15.12 kept the full 1920×1440 planes, about 4 MB
+/// each, and no depth.) Immutable afterwards, so a keyframe is safe to read
+/// from the live-colour and encode queues.
+@available(iOS 13.4, *)
+final class ColorSampler {
+  /// The luma width a stored keyframe is reduced to — the frame recorder's
+  /// grid. A vertex reads ONE pixel of it; at 640 wide that pixel covers
+  /// 4.5 mm at 2 m against 30 mm between mesh vertices.
+  private static let keyframeLumaWidth = 640
+
+  /// One view's opinion on a vertex: the colour it read there, how good that
+  /// view is (facing ÷ distance) and whether its own depth map confirms that
+  /// the vertex is the surface it saw.
+  struct Vote {
+    let rgb: SIMD3<Float>
+    let score: Float
+    let consistent: Bool
+  }
+
+  private let model: CameraModel
+  // Deep copies (only when retainPixels). `liveFrame` is the transient
+  // alternative: a sampler that reads the frame it was made from, for a
+  // single-frame use like the point cloud.
+  private let image: ReducedYCbCr?
+  private let depth: DepthView?
+  private let liveFrame: ARFrame?
+
+  /// The camera's position in world space (pose, captured at init).
+  var cameraPositionWorld: SIMD3<Float> { model.positionWorld }
+  /// The camera's viewing direction at capture, unit length — the rotation
+  /// half of the keyframe ring's eviction rule.
+  var forwardWorld: SIMD3<Float> { model.forwardWorld }
+
+  init(frame: ARFrame, retainPixels: Bool = false) {
+    let image: ReducedYCbCr? = retainPixels
+        ? ReducedYCbCr(frame: frame, targetWidth: Self.keyframeLumaWidth) : nil
+    let depth: DepthView? = retainPixels ? DepthView(frame: frame) : nil
+    self.image = image
+    self.depth = depth
+    self.liveFrame = retainPixels ? nil : frame
+    let full = frame.capturedImage
+    self.model = CameraModel(camera: frame.camera,
+                             imageWidth: image?.width ?? CVPixelBufferGetWidth(full),
+                             imageHeight: image?.height ?? CVPixelBufferGetHeight(full))
+  }
+
+  /// A synthetic, pixel-less sampler — used ONLY by the fusion self-test
+  /// (DeviceAccess.swift): it projects nothing, so every vertex colour lookup
+  /// misses and the packing path writes its neutral-grey fallback, the exact
+  /// per-vertex colour write an unseen real-scan vertex gets. Its presence
+  /// alone switches the STM1 colour plane on, so the self-test exercises the
+  /// same colour-carrying encode as a real finish.
+  init(synthetic: Bool) {
+    self.model = CameraModel()
+    self.image = nil
+    self.depth = nil
+    self.liveFrame = nil
+    // The argument exists purely for call-site readability.
+    assert(synthetic, "ColorSampler(synthetic:) is a self-test-only constructor")
+  }
+
+  /// Project a world point into the image and read its color. Returns nil when the
+  /// point falls behind the camera or outside the frame.
+  func color(atWorld p: SIMD3<Float>) -> (UInt8, UInt8, UInt8)? {
+    guard let c = model.cameraPoint(atWorld: p), let px = model.imagePixel(c),
+          let rgb = read(px: px.x, py: px.y) else { return nil }
+    return rgbBytes(rgb)
+  }
+
+  /// This view's opinion on a world vertex with (unit) normal `n` — nil when
+  /// the vertex is behind the camera, outside the image, or shows this camera
+  /// its back. `consistent` is this view's depth verdict on the vertex; a view
+  /// without a depth map cannot contradict one, so it counts as consistent.
+  func vote(atWorld p: SIMD3<Float>, normal n: SIMD3<Float>) -> Vote? {
+    guard let c = model.cameraPoint(atWorld: p), let px = model.imagePixel(c) else { return nil }
+    let toCam = cameraPositionWorld - p
+    let dist = simd_length(toCam)
+    guard dist > 1e-4 else { return nil }
+    let facing = simd_dot(n, toCam / dist)
+    guard facing > 0.05 else { return nil } // camera sees the back
+    guard let rgb = read(px: px.x, py: px.y) else { return nil }
+    return Vote(rgb: rgb, score: facing / dist,
+                consistent: depth?.agrees(with: c) ?? true)
+  }
+
+  /// Read the pixel: from the copied grid when the sampler retains one,
+  /// otherwise live from the frame it was made from. nil when neither can be
+  /// read (also the synthetic sampler).
+  private func read(px: Int, py: Int) -> SIMD3<Float>? {
+    if let image = image { return image.color(px: px, py: py) }
+    guard let frame = liveFrame else { return nil }
+    let img = frame.capturedImage
+    CVPixelBufferLockBaseAddress(img, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(img, .readOnly) }
+    guard let yBase = CVPixelBufferGetBaseAddressOfPlane(img, 0),
+          let cBase = CVPixelBufferGetBaseAddressOfPlane(img, 1) else { return nil }
+    let yRow = CVPixelBufferGetBytesPerRowOfPlane(img, 0)
+    let cRow = CVPixelBufferGetBytesPerRowOfPlane(img, 1)
+    let yVal = Float(yBase.advanced(by: py * yRow + px).assumingMemoryBound(to: UInt8.self).pointee)
+    let cbcr = cBase.advanced(by: (py / 2) * cRow + (px / 2) * 2).assumingMemoryBound(to: UInt8.self)
+    return ycbcrToRgb(y: yVal, cb: Float(cbcr[0]) - 128, cr: Float(cbcr[1]) - 128)
+  }
+}
+
+/// A cheap, RECENT colour sampler: ONE camera frame downsampled to a small
+/// luma grid (~320 px wide — a few hundred KB), the frame's LiDAR depth map,
+/// the pose and the projection it needs, all copied OUT of the frame at init
+/// so ARKit's buffer recycling never matters. Immutable afterwards, so — like
+/// a ColorSampler — safe to read from the live-colour background queue.
+///
+/// Purpose: the FIRST colour source for every live surface point — the pass
+/// tries this sampler before any stored keyframe, so a point is coloured as
+/// it appears, the moment the CURRENT frame sees it (in frame, facing the
+/// camera). Stored keyframes only serve points this frame cannot see. Rebuilt
+/// fresh for every live colour pass (about 6×/s), so colours track the scene
+/// within a second of a surface first appearing.
+///
+/// The subsampling mirrors `makeFramePacketRecord`'s reduced camera image; the
+/// projection (`CameraModel`) and the YCbCr→RGB conversion are the very ones
+/// a stored keyframe uses, so live and export colour cannot drift apart.
+@available(iOS 13.4, *)
+final class ReducedFrameSampler {
+  /// Downsample so the luma plane is about this many pixels wide — plenty for
+  /// preview-point colour, bounded memory.
+  private static let targetLumaWidth = 320
+
+  private let model: CameraModel
+  private let image: ReducedYCbCr
+  private let depth: DepthView?
+
+  /// The camera's position in world space (pose, captured at init).
+  var cameraPositionWorld: SIMD3<Float> { model.positionWorld }
+
+  /// Fails (nil) when the frame's planes cannot be read or the reduced grid
+  /// degenerates — the caller simply has no current-frame colour for that
+  /// pass and falls through to the stored keyframes.
+  init?(frame: ARFrame) {
+    guard let image = ReducedYCbCr(frame: frame, targetWidth: Self.targetLumaWidth) else {
+      return nil
     }
+    self.image = image
+    self.depth = DepthView(frame: frame)
+    self.model = CameraModel(camera: frame.camera, imageWidth: image.width,
+                             imageHeight: image.height)
   }
 
   /// The colour this frame gives a world point — only when the point projects
-  /// INSIDE the image AND faces the camera (the same facing rule `bestColor`
-  /// applies); nil otherwise, so the caller keeps its own fallbacks.
+  /// INSIDE the image, faces the camera (the same facing rule `bestColor`
+  /// applies) AND this frame's depth map agrees the point is the surface it
+  /// saw along that ray (the same test a stored view's vote must pass, so a
+  /// point is never coloured through whatever stands in front of it). nil
+  /// otherwise, so the caller keeps its own fallbacks.
   func color(atWorld p: SIMD3<Float>, normal n: SIMD3<Float>) -> (UInt8, UInt8, UInt8)? {
-    guard let uv = projectPoint(p) else { return nil }
+    guard let c = model.cameraPoint(atWorld: p), let px = model.imagePixel(c) else { return nil }
     let toCam = cameraPositionWorld - p
     let dist = simd_length(toCam)
-    if dist < 1e-4 { return nil }
+    guard dist > 1e-4 else { return nil }
     if simd_dot(n, toCam / dist) <= 0.05 { return nil } // camera sees the back
-    return sampleYCbCr(u: Float(uv.x), v: Float(uv.y))
-  }
-
-  /// Read the reduced planes at a normalized (0..1) position — the BT.601
-  /// full-range conversion ColorSampler uses, verbatim.
-  private func sampleYCbCr(u: Float, v: Float) -> (UInt8, UInt8, UInt8) {
-    let px = Int(u * Float(width - 1))
-    let py = Int(v * Float(height - 1))
-    let yVal = Float(yPlane[py * width + px])
-    let cIdx = (py / 2) * (width / 2) + px / 2
-    let cb = Float(cbPlane[cIdx]) - 128
-    let cr = Float(crPlane[cIdx]) - 128
-    let r = yVal + 1.402 * cr
-    let g = yVal - 0.344136 * cb - 0.714136 * cr
-    let b = yVal + 1.772 * cb
-    func clamp(_ x: Float) -> UInt8 { UInt8(max(0, min(255, x))) }
-    return (clamp(r), clamp(g), clamp(b))
+    guard depth?.agrees(with: c) ?? true else { return nil } // occluded in this frame
+    return rgbBytes(image.color(px: px.x, py: px.y))
   }
 }
 

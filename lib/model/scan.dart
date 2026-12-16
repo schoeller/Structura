@@ -796,7 +796,7 @@ class Scan {
   /// Stored camera poses for the loop-seam measurement
   /// ([LoopSeamMeasurement.fromPoses]). DATA SEAM, not built end-to-end:
   /// NO build writes this today. The iPhone plugin keeps no pose history
-  /// with the saved scan (only ≤24 in-memory colour-keyframe poses and a
+  /// with the saved scan (only ≤144 in-memory colour-keyframe poses and a
   /// transient last frame; the ≤10 fps pose stream of the STR1 recording is
   /// writer-only, and no Dart/iOS STR1 reader exists). For this field to
   /// carry data, the iPhone side would have to retain the per-frame camera

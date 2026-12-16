@@ -1382,3 +1382,91 @@ numbers follow a measurement of ARCore's reported confidence by distance
 above. The weight gets a switch in the app, ordered the same day; it is
 in v0.15.12 as item 5 of R32, hidden for Object scans (their preset caps
 depth at 2.5 m, while the band starts at 4 m).
+
+### R33 — iOS capture: landscape colour projection, depth-consistency gate, blended views, 144-view keyframe ring, point-cloud sign
+**Branch `dev`.** v0.15.13's answer to the external review of the iOS
+capture pipeline (2026-12-16), opened by the owner's report that the
+corridor scan is "nowhere near the quality of dot3d". Every number below
+was measured on one take, the owner's `8_Corridor_2C` (app v0.15.11,
+1,645 recorded frames at 10 Hz, 164.4 s, 76,827 saved vertices), whose
+colour path is byte-identical to v0.15.12. Sources: the M1 colour
+measurements, M6 cloud sign and M7 colour simulation, all on the
+recording and the saved mesh. The Swift was first compiled by the CI of
+the pull request; nothing of it ran on a phone.
+
+1. **Colour read: a landscape pinhole projection.** Before, both sampler
+   classes asked `ARCamera.projectPoint(.portrait)` for coordinates and
+   read them on the landscape `capturedImage`, so every exported colour
+   was read 90° off (M1, all 1,645 frames × 67,586 non-fallback
+   vertices): the transposed read is within 8 levels of a stored colour
+   on 75.6 % of them, the true position on 63.2 %; its best-matching
+   frame lies in the keyframe-ring window on 47.2 % against 32.7 % (base
+   rate 38.3 % — the true position scores below it, which refutes the
+   no-bug hypothesis). Cross-frame spread of the read at one vertex
+   (M7, median per channel): 15.7/14.7/13.1 levels at the true position,
+   40.3/42.1/38.8 transposed. Now `CameraModel`: column = cx + fx·X/z,
+   row = cy − fy·Y/z in the camera frame (+X right, +Y up, −Z forward).
+   Not measured: an exact-pixel proof, impossible from the recording
+   (keyframes are taken at 60 Hz, it keeps 10 Hz).
+2. **Depth-consistency gate.** A view's colour counts for a vertex only
+   if that view's LiDAR depth map agrees the vertex is the surface it
+   saw: the 3×3 depth window around its ray, tolerance 2 cm + 2 %; no
+   valid sample in the window counts as agreement; a sampler without a
+   depth map counts as agreeing. Measured: under the old rule 72.8 % of
+   the saved vertices were coloured from a keyframe whose depth
+   contradicts the read position (M1). In the simulation (item 3) the
+   gate alone takes the median deviation from 29.3 to 21.9 levels.
+3. **Blended colour, variant D2 of the simulation.** A vertex's colour
+   is the score-weighted mean of the best 4 agreeing views (score =
+   facing ÷ distance, facing > 0.05 as before); if none agrees, the
+   single best view that merely saw it; if none saw it, the fallback
+   grey (180,176,170). Measured (M7: 63 keyframes by the app's rule on
+   the 10 Hz poses; oracle = median true read over depth-consistent
+   keyframes, covering 82.08 % of the vertices) — median deviation from
+   the oracle in levels, and share of vertices more than 40 levels off:
+   the app's rule 83.6 and 76.33 %; true read, FIFO of 24: 33.4 and
+   41.65 %; all 63 views: 29.3 and 36.94 %; all + gate: 21.9 and
+   25.86 %; all + gate + blend of 4: 15.5 and 15.14 %. Neighbourhood
+   spread (median std per channel, independent of the oracle): stored
+   v0.15.11 colours 12.4/12.9/12.6, D2 6.7/6.4/5.9.
+4. **Keyframe ring: 144 views, evicted by redundancy.** A stored view
+   holds a 640-wide colour grid plus its depth map, 0.66 MB (v0.15.12:
+   the full 1920×1440 planes, about 4 MB), so the cap rose from 24 to
+   144 views at the old budget, about 95 MB. Measured: the FIFO ring of
+   24 held only the last 62.9 s of the 164.4 s take, and 37.26 % of the
+   saved vertices were last seen before it starts (M1); 12.03 % of the
+   saved corridor vertices carry the exact fallback colour; share of
+   vertices seen by any view (M7): FIFO of 24 74.19 %, of 48 89.88 %,
+   all 63 90.53 %. Over the cap the view with the closest neighbour now
+   gives way instead of the oldest. Not measured: the new ring on a
+   device, and the export's time with 144 views.
+5. **Not measured: three extensions beyond the simulation.** The
+   simulation ran on recorded frames only; these three were not in it.
+   - The eviction distance counts a turn at the capture rule's exchange
+     rate (30° = one spacing step); by position alone a pan on the spot
+     would lose eleven of its twelve views.
+   - The live preview's current-frame sampler applies the same gate.
+   - The live preview consults only the newest 48 views
+     (`liveKeyframeLookback`); the export reads the whole ring. A surface
+     no recent view saw can look grey live and be coloured in the export.
+6. **Point cloud: the camera-Y sign in `fuseCloudToBlob`.** The row
+   offset entered camera Y with a plus, so the STC1 cloud was mirrored
+   top-bottom. Measured (M6): recorded depth back-projected with
+   row = camera −Y lands on the saved mesh with a nearest-neighbour
+   median of 1.7–6.8 mm on 9 frames; with the old sign, 2.0–45.1 mm.
+   Severity minor: the cloud is archived as `raw_cloud.stc1` and feeds
+   the confidence statistics; no exporter emits it.
+7. **Unchanged on purpose.** BT.601 full range (the recording's Y plane
+   spans the range: min 0–2, max 186–255, p99 158–253 across the sampled
+   frames, M6). No exposure or white-balance normalisation: per-keyframe
+   luma gain made the cross-frame spread of the read worse (20.6/18.5/
+   15.8 against 15.7/14.7/13.1, M7) and the neighbourhood spread worse
+   in all three pairs where it was tried (E1–E3 against D1, C2, C1:
+   R-channel std 7.1–7.4 against 6.3–6.5 levels); it scores better only
+   against the oracle, which is itself luma-normalised (15.2 against
+   20.8, 19.2 against 25.6, 25.7 against 31.2 levels). The warm cast
+   stays (policy, R27), and there is no on-device depth fusion.
+8. **Rounding.** Colours are rounded to the nearest byte instead of
+   truncated (a blend gives fractional levels): at most 1 level.
+
+**Compiled by CI only, nothing run on a phone.**
