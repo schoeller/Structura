@@ -129,6 +129,28 @@ Version history, chronological. The validation state is stated per release
   and four real scans on the desktop). The fit is slower than before:
   1.3 to 3.3 times the time on every input measured. All compiled and
   tested on the desktop; none run on a phone.
+- ✅ **v0.15.13** — the iPhone capture fixes of the external review of
+  2026-12-16 (one pull request, #54; R33 in `DECISIONS.md`). The owner's
+  corridor scan (`Corridor_2C`, taken with v0.15.11; the colour path is
+  the same in v0.15.12) was nowhere near Dot3D. Measured on that one
+  take, with its recording and its saved mesh: (1) every vertex colour
+  was read about 90° off its vertex; it is now read at a landscape
+  pinhole projection. (2) Nothing checked that the colouring view saw
+  the vertex — 72.8 % of the vertices were coloured through a depth
+  contradiction; a view now counts only if its depth map agrees (2 cm +
+  2 %, a 3×3 window). (3) The colour is the score-weighted mean of the
+  best 4 views instead of one. (4) The ring of camera views holds 144
+  reduced copies (640 wide, plus the depth map; 0.66 MB each) instead of
+  24 full ones and drops the most redundant view, not the oldest — the
+  ring of 24 had held only the last 62.9 s of the 164.4 s take. (5) The
+  iPhone point cloud is no longer mirrored top-bottom. In a simulation of
+  the new rule on the recording the median colour deviation falls from
+  83.6 to 15.5 levels. Not in the simulation, so not measured: the turn
+  weight of the eviction, the live preview's depth gate and its 48-view
+  lookback. Unchanged: the scan is still ARKit's mesh (30 mm between
+  vertices), no depth is fused on the phone, colours are not normalised
+  for exposure. The Swift was compiled by the CI only; none of it ran on
+  a phone.
 Feature highlights without a single version:
 
 - ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the

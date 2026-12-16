@@ -1470,3 +1470,7 @@ the pull request; nothing of it ran on a phone.
    truncated (a blend gives fractional levels): at most 1 level.
 
 **Compiled by CI only, nothing run on a phone.**
+
+**Release note.** Merged as #54 with both checks green. Its iOS build was the
+first compile of the Swift and stopped at one error (`SIMD3<Float>.repeating`
+in `bestColor`, corrected to `.zero`). Released in v0.15.13.
