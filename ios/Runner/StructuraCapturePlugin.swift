@@ -1836,7 +1836,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       best.insert(v, at: i)
     }
     if best.isEmpty { return bestSeen.map { rgbBytes($0.rgb) } }
-    var sum = SIMD3<Float>.repeating(0)
+    var sum = SIMD3<Float>.zero
     var weight: Float = 0
     for v in best {
       sum += v.rgb * v.score
