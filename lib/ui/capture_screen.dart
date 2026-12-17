@@ -4013,13 +4013,13 @@ class _DetailsPanel extends StatelessWidget {
                     dense: true,
                     contentPadding: EdgeInsets.zero,
                     title: const Text(
-                      'Record second depth map',
+                      'Record the second depth map',
                       style: TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                     subtitle: const Text(
-                      'Also records the platform\'s second depth image into '
-                      'the recording file, for replay experiments. Off by '
-                      'default; takes effect on the next capture.',
+                      'iOS: the smoothed depth map. Android: the full depth '
+                      'image. For one measurement take; larger recordings. '
+                      'Off by default; takes effect on the next capture.',
                       style: TextStyle(color: Colors.white38, fontSize: 11),
                     ),
                   ),
