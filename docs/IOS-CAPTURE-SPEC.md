@@ -140,7 +140,9 @@ exported fixture's +640 bytes over v5 are exactly the 4-byte JSON length +
 
 A recording is: `i32` magic `STR1` (0x53545231), `i32` version, then a
 length-prefixed binary settings block (version 5 appended the four
-distance-weight fields, +13 bytes), then — **version 6 only** — an `i32`
+distance-weight fields, +13 bytes; a distance weight that is OFF may carry
+any band, and Android's reader uses today's defaults when that band is not
+valid), then — **version 6 only** — an `i32`
 byte length and that many bytes of UTF-8 **header JSON**, then frame blocks
 (`i32` block length, `i32` reserved 0, block bytes, 8-byte CRC64), then the
 `i32` footer magic. The reader accepts versions 1–6; older files read

@@ -92,6 +92,11 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
  *  `distanceWeightStartMeters`, `distanceWeightEndMeters`,
  *  `distanceWeightFloor`, +13 bytes); older recordings read the band as
  *  today's defaults with the weight OFF — those captures ran at full weight.
+ *  A weight that reads OFF with a band that cannot pass `CaptureSettings`
+ *  (start > 0, end >= start, floor in 0..1) reads the band as today's
+ *  defaults too: an OFF weight never looks at its band, and contract
+ *  section 4 leaves what "off" means to Android's reader (the iPhone writer
+ *  of the contract round records OFF with a zero band).
  *  Android writes version 5 from this branch on; the iPhone writer stays at
  *  version 4.
  *  Version 6 (contract "points are the scan" 4a/4b) appends, per FRAME, three
@@ -846,12 +851,34 @@ object RecordingReader {
             val v5 = version >= Recording.VERSION_5
             val distanceWeightEnabled = if (v5) s.bytes(1)[0] == 1.toByte()
                 else false
-            val distanceWeightStartMeters = if (v5) s.f32()
+            // The band is always read when the version wrote it, to keep the
+            // stream position. A distance weight that is OFF never looks at
+            // its band (`distanceWeightScale` returns 1 everywhere when the
+            // switch is off), and contract section 4 says Android's reader
+            // decides what "off" means. The iPhone writer of the contract
+            // round records the switch OFF with a zero band, which
+            // CaptureSettings cannot hold (it demands start > 0, end >=
+            // start, floor in 0..1 unconditionally), so an OFF weight whose
+            // band is invalid reads the band as today's defaults — exactly
+            // what recordings older than version 5 do. A band that is valid
+            // stays as recorded even when the weight is OFF (today's
+            // recordings are unchanged); with the weight ON an invalid band
+            // is still a malformed header.
+            var distanceWeightStartMeters = if (v5) s.f32()
                 else defaults.distanceWeightStartMeters
-            val distanceWeightEndMeters = if (v5) s.f32()
+            var distanceWeightEndMeters = if (v5) s.f32()
                 else defaults.distanceWeightEndMeters
-            val distanceWeightFloor = if (v5) s.f32()
+            var distanceWeightFloor = if (v5) s.f32()
                 else defaults.distanceWeightFloor
+            if (v5 && !distanceWeightEnabled &&
+                (distanceWeightStartMeters <= 0f ||
+                    distanceWeightEndMeters < distanceWeightStartMeters ||
+                    distanceWeightFloor !in 0f..1f)
+            ) {
+                distanceWeightStartMeters = defaults.distanceWeightStartMeters
+                distanceWeightEndMeters = defaults.distanceWeightEndMeters
+                distanceWeightFloor = defaults.distanceWeightFloor
+            }
             // VERSION 6 (contract 4b): the header JSON sits AFTER the binary
             // settings block, on the main stream. Older files have none.
             if (version >= Recording.VERSION_6) {

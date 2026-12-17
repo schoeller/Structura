@@ -559,4 +559,145 @@ class RecordingV6Test {
             file.delete()
         }
     }
+
+    // ── B-0: a distance weight that is OFF although its band is not valid ──
+
+    /** A hand-built recording whose binary settings block ends with the
+     *  given distance-weight bytes ([dwEnabled], [dwStart], [dwEnd],
+     *  [dwFloor]); written byte-by-byte — NEVER through [CaptureSettings],
+     *  which cannot hold an invalid band. [version] 6 carries the header
+     *  JSON after the settings block; version 5 does not. One 4x4 frame
+     *  follows, then the clean footer. */
+    private fun writeDwFile(
+        version: Int,
+        dwEnabled: Byte,
+        dwStart: Float,
+        dwEnd: Float,
+        dwFloor: Float,
+    ): File {
+        val file = File.createTempFile("structura-dw-band", ".str1")
+        val out = ByteArrayOutputStream()
+        fun i32(v: Int) =
+            out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun i64(v: Long) =
+            out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        val s = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+        val mode = "room".toByteArray(Charsets.UTF_8)
+        s.putInt(mode.size); s.put(mode)
+        s.putFloat(0.03f); s.putFloat(0.2f); s.putFloat(12f); s.putFloat(25f)
+        s.putInt(1_500_000); s.putInt(2); s.putInt(64)
+        s.put(1); s.putFloat(0.15f)
+        s.put(0); s.putFloat(0.5f); s.put(1)
+        s.putInt(30)
+        s.putFloat(0.02f); s.putFloat(0.006f); s.putFloat(0.5f); s.put(0)
+        s.put(0); s.putFloat(1f); s.putFloat(0.05f)
+        s.put(dwEnabled); s.putFloat(dwStart); s.putFloat(dwEnd); s.putFloat(dwFloor)
+        i32(Recording.MAGIC); i32(version)
+        i32(s.position()); out.write(s.array(), 0, s.position())
+        if (version >= Recording.VERSION_6) {
+            val json = """{"voxelCap":4096,"confidenceMode":"HARD"}""".toByteArray(Charsets.UTF_8)
+            i32(json.size); out.write(json)
+        }
+        // Version 6 appends the three section flag bytes (all absent);
+        // version 5 ends the block at the depth-to-camera table.
+        val block = if (version >= Recording.VERSION_6) v6BlockBytes(0, 0, 0)
+        else v5FramePrefix(7).let { p ->
+            ByteArrayOutputStream().also { o -> o.write(p.array(), 0, p.position()) }
+                .toByteArray()
+        }
+        i32(block.size); i32(0)
+        out.write(block)
+        i64(crc32(block, 0, block.size))
+        i32(Recording.FOOTER)
+        file.writeBytes(out.toByteArray())
+        return file
+    }
+
+    /** The iPhone writer of the contract round records the distance weight
+     *  OFF with the band 0 / 0 / 0, which CaptureSettings cannot hold (it
+     *  demands start > 0, end >= start and floor in 0..1 unconditionally).
+     *  An OFF weight never looks at its band (`distanceWeightScale` returns
+     *  1 everywhere when off), so an OFF weight whose band is invalid reads
+     *  the band as today's defaults — version 6 with header JSON and
+     *  version 5 without alike. */
+    @Test
+    fun offDistanceWeightWithAnInvalidBandReadsTheDefaults() {
+        // Version 6: OFF + zero band → OFF with the default band; the
+        // header JSON and the frame after it still read.
+        val v6 = writeDwFile(Recording.VERSION, 0, 0f, 0f, 0f)
+        try {
+            val data = RecordingReader.read(v6.absolutePath)
+            assertFalse(data.settings.distanceWeightEnabled)
+            assertEquals(4f, data.settings.distanceWeightStartMeters, 0f)
+            assertEquals(6f, data.settings.distanceWeightEndMeters, 0f)
+            assertEquals(0.25f, data.settings.distanceWeightFloor, 0f)
+            assertEquals(4096, data.header!!.voxelCap)
+            assertEquals(1, data.packets.size)
+        } finally {
+            v6.delete()
+        }
+        // Version 5 (no header JSON): the same fallback.
+        val v5 = writeDwFile(Recording.VERSION_5, 0, 0f, 0f, 0f)
+        try {
+            val data = RecordingReader.read(v5.absolutePath)
+            assertFalse(data.settings.distanceWeightEnabled)
+            assertEquals(4f, data.settings.distanceWeightStartMeters, 0f)
+            assertEquals(6f, data.settings.distanceWeightEndMeters, 0f)
+            assertEquals(0.25f, data.settings.distanceWeightFloor, 0f)
+            assertNull(data.header)
+            assertEquals(1, data.packets.size)
+        } finally {
+            v5.delete()
+        }
+    }
+
+    /** A valid band that is not the default stays as recorded even when the
+     *  weight is OFF (today's recordings must read unchanged). */
+    @Test
+    fun offDistanceWeightWithAValidBandKeepsTheBand() {
+        val file = writeDwFile(Recording.VERSION, 0, 2f, 3f, 0.5f)
+        try {
+            val data = RecordingReader.read(file.absolutePath)
+            assertFalse(data.settings.distanceWeightEnabled)
+            assertEquals(2f, data.settings.distanceWeightStartMeters, 0f)
+            assertEquals(3f, data.settings.distanceWeightEndMeters, 0f)
+            assertEquals(0.5f, data.settings.distanceWeightFloor, 0f)
+            assertEquals(1, data.packets.size)
+        } finally {
+            file.delete()
+        }
+    }
+
+    /** With the weight ON an invalid band is still a malformed header. */
+    @Test
+    fun onDistanceWeightWithAnInvalidBandIsStillRefused() {
+        val file = writeDwFile(Recording.VERSION, 1, 0f, 0f, 0f)
+        try {
+            val ex = assertThrows(RecordingException::class.java) {
+                RecordingReader.read(file.absolutePath)
+            }
+            assertEquals(
+                "malformed recording header: distanceWeightStartMeters must be positive",
+                ex.message)
+        } finally {
+            file.delete()
+        }
+    }
+
+    /** A negative start is not valid either: an OFF weight with start −1
+     *  reads the defaults, not the band. */
+    @Test
+    fun offDistanceWeightWithANegativeStartReadsTheDefaults() {
+        val file = writeDwFile(Recording.VERSION, 0, -1f, 6f, 0.25f)
+        try {
+            val data = RecordingReader.read(file.absolutePath)
+            assertFalse(data.settings.distanceWeightEnabled)
+            assertEquals(4f, data.settings.distanceWeightStartMeters, 0f)
+            assertEquals(6f, data.settings.distanceWeightEndMeters, 0f)
+            assertEquals(0.25f, data.settings.distanceWeightFloor, 0f)
+            assertEquals(1, data.packets.size)
+        } finally {
+            file.delete()
+        }
+    }
 }
