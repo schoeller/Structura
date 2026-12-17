@@ -1070,8 +1070,8 @@ class ScanStore {
   /// save run without a busy flag between them), and with the old single
   /// `<target>.tmp` the second write opened the SAME temp file the first
   /// was still filling — one could rename the other's half-written file
-  /// over the target. `<target>.<pid>.<serial>.tmp` is unique to the call,
-  /// so each rename moves a complete file.
+  /// over the target. `<target>.<pid>.<serial>.tmp` is unique to the call
+  /// within one isolate, so each rename moves a complete file.
   static int _tmpSerial = 0;
 
   /// Crash-safe text write: [contents] goes to a temp file unique to THIS
