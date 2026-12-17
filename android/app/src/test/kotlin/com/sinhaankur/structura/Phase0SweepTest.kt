@@ -15,7 +15,9 @@ import java.util.Locale
  *
  * Returns at once unless STRUCTURA_SWEEP_DIR is set (the directory holding
  * the three take folders). Writes phase0.json and phase0.md to
- * STRUCTURA_SWEEP_OUT (default: the sweep dir). Optional cell filters for a
+ * STRUCTURA_SWEEP_OUT (default: the module build directory
+ * `android/app/build/structura-sweep` — F-7: the table belongs to the
+ * build, never next to the recordings). Optional cell filters for a
  * partial run: STRUCTURA_SWEEP_TAKES (comma list, default all three) and
  * STRUCTURA_SWEEP_CELLS (comma list of `take:voxel:variant`, default all).
  *

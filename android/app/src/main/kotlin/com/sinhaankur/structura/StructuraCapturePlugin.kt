@@ -261,7 +261,8 @@ internal object ProgressEventBuilder {
         // F-9: frames recorded WITHOUT their second-depth section although
         // recordFullDepth was on (pixelStride != 2, pool exhaustion). The
         // plugin publishes the count; the renderer increments it.
-        "secondDepthSkipped" to secondDepthSkipped,        // Mini-map data — the walked path (XZ pairs, world metres, origin at
+        "secondDepthSkipped" to secondDepthSkipped,
+        // Mini-map data — the walked path (XZ pairs, world metres, origin at
         // the session start, 5 cm cadence) and the fused grid's bounds
         // (world metres). Empty arrays while there is nothing to draw.
         "walkPathXZ" to walkPathXZ.toList(),
