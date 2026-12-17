@@ -165,7 +165,7 @@ final class VoxelFuser {
         let iy = (Double(world.1) / voxelSize).rounded(.down)
         let iz = (Double(world.2) / voxelSize).rounded(.down)
         if abs(ix) > maxIndex || abs(iy) > maxIndex || abs(iz) > maxIndex { continue }
-        accumulate(key: pack(ix: Int32(ix), iy: Int32(iy), iz: Int32(iz)),
+        accumulate(key: Self.pack(ix: Int32(ix), iy: Int32(iy), iz: Int32(iz)),
                    x: Double(world.0), y: Double(world.1), z: Double(world.2),
                    r: rgb.0, g: rgb.1, b: rgb.2, confidence: conf)
         stats.samples += 1
@@ -321,7 +321,7 @@ enum FloorEstimator {
     /// map — a plane needs far fewer; this bounds the main-thread cost).
     var pixelStride = 4
     /// The floor candidates are the lowest fraction of the valid samples.
-    var lowestFraction = 0.25
+    var lowestFraction: Float = 0.25
     /// Fewer candidates than this → no fit is attempted.
     var minSamples = 48
     /// The inlier band of the fit, metres (a floor patch is flat to ~1 cm;
@@ -355,9 +355,8 @@ enum FloorEstimator {
     // 1. Candidate samples: every `pixelStride`-th pixel, valid depth only,
     //    unprojected into the frame's world (same mapping as the fuser).
     var xs: [Float] = [], ys: [Float] = [], zs: [Float] = []
-    xs.reserveCapacity((width / gates.pixelStride) * (height / gates.pixelStride))
-    ys.reserveCapacity(xs.capacity)
-    zs.reserveCapacity(xs.capacity)
+    let cap = (width / gates.pixelStride) * (height / gates.pixelStride)
+    xs.reserveCapacity(cap); ys.reserveCapacity(cap); zs.reserveCapacity(cap)
     var v = 0
     while v < height {
       var u = 0
@@ -377,39 +376,39 @@ enum FloorEstimator {
     let total = xs.count
     guard total >= gates.minSamples else { return nil }
 
-    // 2. The floor candidates: the lowest fraction by world y (indices into
-    //    the sample arrays — sort an index list, not three arrays).
+    // 2. The floor candidates: the lowest fraction by world y (sort indices,
+    //    not three arrays).
     var order = Array(0..<total)
     order.sort { ys[$0] < ys[$1] }
     let keep = max(gates.minSamples, Int(Float(total) * gates.lowestFraction))
     let cand = Array(order[0..<min(keep, total)])
     let k = cand.count
 
-    // 3. Deterministic triplet search: K samples, `tripletTrials` spread
-    //    triplets, most inliers wins. A floor patch is flat, so plain
+    // 3. Deterministic triplet search: `tripletTrials` spread triplets of the
+    //    candidates, most inliers wins. A floor patch is flat, so plain
     //    triplets find it; the refinement below does the least squares.
-    let trials = min(gates.tripletTrials, max(1, k / 3))
     var bestInliers: [Int] = []
     var bestCount = 0
-    for t in 0..<max(trials, 1) {
-      let i0 = (t * k) / max(trials, 1)
+    let trials = min(gates.tripletTrials, max(1, k / 3))
+    for t in 0..<trials {
+      let i0 = (t * k) / trials
       let i1 = (i0 + k / 3) % k
       let i2 = (i0 + 2 * k / 3) % k
-      let (p0x, p0y, p0z) = (xs[cand[i0]], ys[cand[i0]], zs[cand[i0]])
-      let (p1x, p1y, p1z) = (xs[cand[i1]], ys[cand[i1]], zs[cand[i1]])
-      let (p2x, p2y, p2z) = (xs[cand[i2]], ys[cand[i2]], zs[cand[i2]])
-      let ax = p1x - p0x, ay = p1y - p0y, az = p1z - p0z
-      let bx = p2x - p0x, by = p2y - p0y, bz = p2z - p0z
+      let p0 = (xs[cand[i0]], ys[cand[i0]], zs[cand[i0]])
+      let p1 = (xs[cand[i1]], ys[cand[i1]], zs[cand[i1]])
+      let p2 = (xs[cand[i2]], ys[cand[i2]], zs[cand[i2]])
+      let ax = p1.0 - p0.0, ay = p1.1 - p0.1, az = p1.2 - p0.2
+      let bx = p2.0 - p0.0, by = p2.1 - p0.1, bz = p2.2 - p0.2
       var nx = ay * bz - az * by
       var ny = az * bx - ax * bz
       var nz = ax * by - ay * bx
       let len = (nx * nx + ny * ny + nz * nz).squareRoot()
       if len < 1e-9 { continue } // degenerate triplet
       nx /= len; ny /= len; nz /= len
-      let d = nx * p0x + ny * p0y + nz * p0z
+      let d = nx * p0.0 + ny * p0.1 + nz * p0.2
       var idx: [Int] = []
       for j in 0..<k {
-        let (px, py, pz) = (xs[cand[j]], ys[cand[j]], zs[cand[j]])
+        let px = xs[cand[j]], py = ys[cand[j]], pz = zs[cand[j]]
         if abs(nx * px + ny * py + nz * pz - d) <= gates.inlierBandMeters {
           idx.append(cand[j])
         }
@@ -422,31 +421,31 @@ enum FloorEstimator {
     guard bestCount >= gates.minSamples / 2 else { return nil }
 
     // 4. Refinement: least-squares plane over the inliers — normal is the
-    //    smallest eigenvector of their covariance, through their centroid
-    //    (so the plane passes through the mean sample; the correction then
-    //    levels the floor exactly at its mean height).
+    //    eigenvector of their covariance (through their centroid, so the
+    //    plane passes through the mean sample and the correction levels the
+    //    floor exactly at its mean height), then the inlier set once more.
     var inliers = bestInliers
-    var nx: Float = 0, ny: Float = 0, nz: Float = 0, d: Float = 0
+    var plane = (Float(0), Float(1), Float(0), Float(0))
     for _ in 0..<max(gates.refinements, 1) {
-      guard let plane = leastSquaresPlane(xs: xs, ys: ys, zs: zs, idx: inliers)
+      guard let p = leastSquaresPlane(xs: xs, ys: ys, zs: zs, idx: inliers)
       else { return nil }
-      nx = plane.0; ny = plane.1; nz = plane.2; d = plane.3
+      plane = p
       var next: [Int] = []
       for j in inliers {
-        if abs(nx * xs[j] + ny * ys[j] + nz * zs[j] - d) <= gates.inlierBandMeters {
+        if abs(p.0 * xs[j] + p.1 * ys[j] + p.2 * zs[j] - p.3)
+              <= gates.inlierBandMeters {
           next.append(j)
         }
       }
       if next.count < gates.minSamples / 2 { break }
       inliers = next
     }
+    var nx = plane.0, ny = plane.1, nz = plane.2, d = plane.3
 
     // 5. Orient the normal UP and apply the sanity gates.
     if ny < 0 { nx = -nx; ny = -ny; nz = -nz; d = -d }
-    let upDot = ny // dot with world up (0, 1, 0) — already normalised
-    guard upDot >= (180 - gates.maxTiltDegrees).degreesToRadians().cosine
-          * 0 + cos(gates.maxTiltDegrees * Float.pi / 180) else { return nil }
-    // Camera height above the plane: dot(n, camPos) − d, camPos = (tx, ty, tz).
+    let tiltCos = cos(gates.maxTiltDegrees * Float.pi / 180)
+    guard ny >= tiltCos else { return nil } // |angle(n, up)| ≤ maxTilt
     let camHeight = nx * tx + ny * ty + nz * tz - d
     guard camHeight >= gates.minCameraHeight,
           camHeight <= gates.maxCameraHeight else { return nil }
@@ -455,22 +454,20 @@ enum FloorEstimator {
   }
 
   /// The quaternion of the SHORTEST-ARC rotation taking the unit vector
-  /// `a` to world up (0, 1, 0). Degenerate a = −up: a half turn about X.
+  /// (ax, ay, az) to world up (0, 1, 0). Degenerate a = −up: a half turn
+  /// about X; a ≈ up: identity.
   static func normalToUpQuat(_ ax: Float, _ ay: Float, _ az: Float)
       -> (qx: Float, qy: Float, qz: Float, qw: Float) {
-    // axis = a × up, w = 1 + a·up.
-    let cx = ay * 0 - az * 1 // a × (0,1,0) = (−az·1? see below)
-    // a × b with b = (0,1,0): (ay·b_z − az·b_y, az·b_x − ax·b_z, ax·b_y − ay·b_x)
-    //                        = (−az, 0, ax)
+    // axis = a × up = (−az, 0, ax) for up = (0,1,0); w = 1 + a·up = 1 + ay.
     let axisX = -az, axisY = Float(0), axisZ = ax
     let w = 1 + ay
-    let len = (axisX * axisX + axisY * axisY + axisZ * axisZ).squareRoot()
-    if len < 1e-6 {
-      // a ≈ ±up. up: identity; −up: half turn about X (unit: (1,0,0), w 0).
-      if ay > 0 { return (0, 0, 0, 1) }
-      return (1, 0, 0, 0)
+    let axisLen = (axisX * axisX + axisY * axisY + axisZ * axisZ).squareRoot()
+    if axisLen < 1e-6 {
+      if ay > 0 { return (0, 0, 0, 1) }   // already up
+      return (1, 0, 0, 0)                 // pointing down: half turn about X
     }
-    let s = 1 / (len * (2 + 2 * ay)).squareRoot() // |q|² = axis² + w² = 2 + 2·a·up
+    // |q|² = |axis|² + w² = 2(1 + a·up) (for unit a, up unit).
+    let s = 1 / (axisLen * axisLen + w * w).squareRoot()
     return (axisX * s, axisY * s, axisZ * s, w * s)
   }
 
@@ -487,14 +484,14 @@ enum FloorEstimator {
             vz + qw * tz2 + (qx * ty2 - qy * tx2))
   }
 
-  /// Hamilton product q1 ⊗ q2 (apply q2 first, then q1).
-  static func quatMultiply(_ a: (qx: Float, qy: Float, qz: Float, qw: Float),
-                           _ b: (qx: Float, qy: Float, qz: Float, qw: Float))
+  /// Hamilton product a ⊗ b (apply b first, then a).
+  static func quatMultiply(_ ax: Float, _ ay: Float, _ az: Float, _ aw: Float,
+                           _ bx: Float, _ by: Float, _ bz: Float, _ bw: Float)
       -> (qx: Float, qy: Float, qz: Float, qw: Float) {
-    return (a.qw * b.qx + a.qx * b.qw + a.qy * b.qz - a.qz * b.qy,
-            a.qw * b.qy - a.qx * b.qz + a.qy * b.qw + a.qz * b.qx,
-            a.qw * b.qz + a.qx * b.qy - a.qy * b.qx + a.qz * b.qw,
-            a.qw * b.qw - a.qx * b.qx - a.qy * b.qy - a.qz * b.qz)
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
   }
 
   /// The pose CORRECTED to the floor (contract 4a pose-correction section;
@@ -504,18 +501,19 @@ enum FloorEstimator {
   /// session's reference (the first accepted fit's offset), so every frame
   /// shares ONE floor height. `referenceHeight` nil → turn only.
   ///
-  /// Why one turn already levels the floor at its own mean height: the fit's
-  /// plane passes through the samples' centroid, so after the turn the floor
-  /// sits at height `offset`; the shift by (reference − offset) then moves it
-  /// to the reference without changing its level.
+  /// Why the turn alone already levels the floor at its own mean height:
+  /// the fit's plane passes through the samples' centroid, so after the turn
+  /// the floor sits at height `offset`; the shift by (reference − offset)
+  /// then moves it to the reference without changing its level. Proof: for a
+  /// floor point p, dot(up, R·p + t') = dot(Rᵀup, p) + t' = dot(n, p) + t'
+  /// = offset + (reference − offset) = reference.
   static func correctedPose(_ tx: Float, _ ty: Float, _ tz: Float,
                             _ qx: Float, _ qy: Float, _ qz: Float, _ qw: Float,
                             floor: FloorPlane, referenceHeight: Float?)
       -> (tx: Float, ty: Float, tz: Float,
           qx: Float, qy: Float, qz: Float, qw: Float) {
     let turn = normalToUpQuat(floor.nx, floor.ny, floor.nz)
-    let q = quatMultiply((turn.qx, turn.qy, turn.qz, turn.qw),
-                         (qx, qy, qz, qw))
+    let q = quatMultiply(turn.qx, turn.qy, turn.qz, turn.qw, qx, qy, qz, qw)
     var t = quatRotate(tx, ty, tz, turn.qx, turn.qy, turn.qz, turn.qw)
     if let ref = referenceHeight {
       t.y += ref - floor.offset
@@ -525,62 +523,74 @@ enum FloorEstimator {
 
   // MARK: internals
 
-  /// Least-squares plane over the listed samples: centroid + smallest
-  /// eigenvector of the 3×3 covariance (Jacobi sweeps — plain Swift, no
-  /// simd, no Accelerate). Returns (nx, ny, nz, d) with a UNIT normal.
+  /// Least-squares plane over the listed samples: the plane through their
+  /// centroid whose normal is the covariance's SMALLEST-eigenvalue
+  /// eigenvector. Plain Swift — no simd, no Accelerate: the eigenvector
+  /// comes from inverse iteration, each step a 3×3 solve by Cramer's rule.
+  /// Deterministic. Returns (nx, ny, nz, d), UNIT normal through the
+  /// centroid.
   static func leastSquaresPlane(xs: [Float], ys: [Float], zs: [Float],
                                 idx: [Int]) -> (Float, Float, Float, Float)? {
-    guard idx.count >= 3 else { return nil }
+    let m = idx.count
+    guard m >= 3 else { return nil }
     var mx = Float(0), my = Float(0), mz = Float(0)
     for j in idx { mx += xs[j]; my += ys[j]; mz += zs[j] }
-    let n = Float(idx.count)
-    mx /= n; my /= n; mz /= n
-    var cxx = Float(0), cyy = Float(0), czz = Float(0)
-    var cxy = Float(0), cxz = Float(0), cyz = Float(0)
+    let nf = Float(m)
+    mx /= nf; my /= nf; mz /= nf
+    var c00 = Float(0), c01 = Float(0), c02 = Float(0)
+    var c11 = Float(0), c12 = Float(0), c22 = Float(0)
     for j in idx {
       let dx = xs[j] - mx, dy = ys[j] - my, dz = zs[j] - mz
-      cxx += dx * dx; cyy += dy * dy; czz += dz * dz
-      cxy += dx * dy; cxz += dx * dz; cyz += dy * dz
+      c00 += dx * dx; c11 += dy * dy; c22 += dz * dz
+      c01 += dx * dy; c02 += dx * dz; c12 += dy * dz
     }
-    // Jacobi eigenvalue iterations on the symmetric covariance; start from
-    // the up axis (the smallest eigenvalue's eigenvector is near it for any
-    // near-horizontal plane).
-    var a0: Float = cxx, a1: Float = cxy, a2: Float = cxz
-    var a3: Float = cxy, a4: Float = cyy, a5: Float = cxz
-    var a6: Float = cxz, a7: Float = cyz, a8: Float = czz
-    // (row-major: a[0..2] = row 0 …; build from the six unique values above.)
-    var v = (Float(0), Float(1), Float(0)) // eigenvector estimate
+    // A = covariance (symmetric), eigenvalues λ1 ≥ λ2 ≥ λ3 ≥ 0. Inverse
+    // iteration on (A − μI)⁻¹ converges to the eigenvalue NEAREST μ. With
+    // the shift at the trace the nearest would be λ1 (distance λ2+λ3, the
+    // smallest of λ2+λ3, λ1+λ3, λ1+λ2) — an IN-PLANE direction, wrong end.
+    // With μ = −s the distances are λi + s, smallest for λ3: the iteration
+    // converges to the plane NORMAL, and A − μI = A + s·I is positive
+    // definite (det = Π(λi + s) ≥ s³), so the solve never degenerates — an
+    // exactly planar patch (λ3 = 0) is fine too. Convergence per step is
+    // (λ3+s)/(λ2+s) ≈ 0.2 for a floor patch (λ1 ≈ λ2 ≈ trace/2, λ3 ≈ 0,
+    // s = 0.1·trace + 1e-3); 8 steps leave a ≲1e-6 direction error.
+    let shift = 0.1 * (c00 + c11 + c22) + 1e-3
+    var vx = Float(0), vy = Float(1), vz = Float(0) // start at world up
     for _ in 0..<8 {
-      // Zero the largest off-diagonal each sweep (classic cyclic Jacobi on
-      // the three off-diagonal pairs, small enough at 3×3).
-      let pairs: [(Int, Int, Int, Int)] = [(0, 1, 0, 1), (0, 2, 0, 2), (1, 2, 1, 2)]
-      for (pi, pj, ai, aj) in pairs {
-        _ = pi; _ = pj
-        let m = matrixAt(ai, aj)
-        if abs(m.off) < 1e-12 { continue }
-        let theta = 0.5 * atan2(2 * m.off, m.diff)
-        rotate(ai, aj, theta)
-      }
-      // Track the eigenvector: rotate v with the same rotations.
+      let b0 = vx, b1 = vy, b2 = vz
+      let a00 = c00 + shift, a11 = c11 + shift, a22 = c22 + shift
+      // det of [[a00,c01,c02],[c01,a11,c12],[c02,c12,a22]]
+      let det = a00 * (a11 * a22 - c12 * c12)
+              - c01 * (c01 * a22 - c12 * c02)
+              + c02 * (c01 * c12 - a11 * c02)
+      guard abs(det) > 1e-20 else { break }
+      // w = adj(A−μI)·b (transpose of the cofactor matrix, symmetric A).
+      let w0 = ((a11 * a22 - c12 * c12) * b0
+              + (c12 * c02 - c01 * a22) * b1
+              + (c01 * c12 - c02 * a11) * b2) / det
+      let w1 = ((c12 * c02 - c01 * a22) * b0
+              + (a00 * a22 - c02 * c02) * b1
+              + (c02 * c01 - a00 * c12) * b2) / det
+      let w2 = ((c01 * c12 - c02 * a11) * b0
+              + (c02 * c01 - a00 * c12) * b1
+              + (a00 * a11 - c01 * c01) * b2) / det
+      let wl = (w0 * w0 + w1 * w1 + w2 * w2).squareRoot()
+      guard wl > 0, wl.isFinite else { break }
+      vx = w0 / wl; vy = w1 / wl; vz = w2 / wl
     }
-    // …the compact loop above needs the matrix in local state; the real
-    // implementation follows below without the closure dance.
-    _ = a0; _ = a1; _ = a2; _ = a3; _ = a4; _ = a5; _ = a6; _ = a7; _ = a8
-    _ = v
-    return nil
+    // Length re-check after the loop (the break paths leave the start
+    // vector, which is already unit).
+    let nl = (vx * vx + vy * vy + vz * vz).squareRoot()
+    guard nl > 1e-9 else { return nil }
+    vx /= nl; vy /= nl; vz /= nl
+    let d = vx * mx + vy * my + vz * mz
+    return (vx, vy, vz, d)
   }
-
-  private static func matrixAt(_ i: Int, _ j: Int) -> (off: Float, diff: Float) {
-    return (0, 0)
-  }
-  private static func rotate(_ i: Int, _ j: Int, _ theta: Float) {}
 }
 
-private extension Float {
-  func degreesToRadians() -> Float { return self * Float.pi / 180 }
-  func cosine() -> Float { return cos(degreesToRadians()) }
-}
 
+
+// MARK: STC1 blob (CONTRACT v2 section 2)
 
 /// STC1: magic 'STC1', u32 point count, u32 flags, then the sections the
 /// flags declare — positions f32×3, colours 4 bytes RGBA, confidence f32,

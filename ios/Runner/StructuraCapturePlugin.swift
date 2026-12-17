@@ -1542,6 +1542,41 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // (honest: all three fields store it). Tracking: only .normal frames get
     // here, so the state is always TRACKING (0).
     let ts = Int64(frame.timestamp * 1_000_000_000.0)
+
+    // ── floor pose correction (I-3, contract 4a pose-fix section): the
+    // corrected pose the fusion uses, plus the floor it came from. The
+    // block's own `pose` above stays the pose ARKit gave (contract: "The
+    // block's own pose stays the pose the platform gave"). The section is
+    // ABSENT (flag 0) while `poseCorrection` is off, or no floor is known
+    // yet — no fit, no anchor, nothing carried over: before the first
+    // estimate there is nothing to correct with. The fit reads the SAME
+    // raw depth map the DEPTH16 section above encoded (finite, > 0 — the
+    // min/max window stays a replay-time setting and does not gate the fit).
+    var poseFix: Str1PoseCorrectionRecord?
+    if poseCorrection {
+      var depthFloats = [Float](repeating: 0, count: dw * dh)
+      for row in 0..<dh {
+        let src = dBase.advanced(by: row * dRowBytes).assumingMemoryBound(to: Float32.self)
+        depthFloats.replaceSubrange(row * dw..<(row + 1) * dw,
+                                    with: UnsafeBufferPointer(start: src, count: dw))
+      }
+      if let plane = updateFloor(
+          depth: depthFloats, width: dw, height: dh,
+          fx: depthIntr.fx, fy: depthIntr.fy, cx: depthIntr.cx, cy: depthIntr.cy,
+          tx: pose.tx, ty: pose.ty, tz: pose.tz,
+          qx: pose.qx, qy: pose.qy, qz: pose.qz, qw: pose.qw,
+          anchors: frame.anchors) {
+        let c = FloorEstimator.correctedPose(
+          pose.tx, pose.ty, pose.tz, pose.qx, pose.qy, pose.qz, pose.qw,
+          floor: plane, referenceHeight: floorReferenceHeight)
+        poseFix = Str1PoseCorrectionRecord(
+          tx: c.tx, ty: c.ty, tz: c.tz, qx: c.qx, qy: c.qy, qz: c.qz, qw: c.qw,
+          nx: plane.nx, ny: plane.ny, nz: plane.nz,
+          floorOffset: plane.offset,
+          source: plane.source, inliers: plane.inliers)
+      }
+    }
+
     return FramePacketRecord(
       packetId: 0, // assigned by the caller (1-based)
       frameTimestampNanos: ts,
@@ -1560,7 +1595,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       cameraYuv: yuv,
       depthToCameraPixels: uv,
       light: light,
-      poseCorrection: nil, // flag 0 until the floor estimator (I-3) produces a fit
+      poseCorrection: poseFix,
       depth2: depth2)
   }
 
@@ -1568,8 +1603,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   /// One frame's fusion job input: plain arrays copied on the main thread
   /// while ARKit's buffers are alive; the fusion queue reads nothing else.
-  /// The pose is the pose the fusion uses (ARKit's until I-3 corrects it to
-  /// the floor), world-from-camera, translation + quaternion.
+  /// The pose is ARKit's RAW pose — the fusion job applies the floor
+  /// correction (I-3) on top, exactly what the recording's pose-fix section
+  /// stores — world-from-camera, translation + quaternion.
   private struct FusionInput {
     let depth: [Float]
     let width: Int
@@ -1595,6 +1631,18 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// recording fuses too; a recording must not change what a fused scan saw).
   private var lastFusedTimestampNanos: Int64 = 0
 
+  // ── floor state (I-3) — MAIN THREAD ONLY (didUpdate; both call sites of
+  // updateFloor run there, so the state needs no lock) ──
+  /// The last ACCEPTED floor fit (contract 4a source 1 or 2). Frames with
+  /// neither a fit nor an anchor carry this over (source 0 — the values
+  /// travel unchanged). `nil` until the first accepted estimate.
+  private var lastFloorFit: FloorPlane?
+  /// The session's ONE floor height: the offset of the FIRST accepted fit.
+  /// Every frame's correction shifts its own floor onto this height, so the
+  /// fused scan sits at one level even when single-frame fits wobble.
+  /// `nil` → corrections turn only (no shift) until the first fit lands.
+  private var floorReferenceHeight: Float?
+
   /// Per-frame fusion feed (I-2): at most 10 fused frames per second,
   /// .normal-tracking only, frames that carry LiDAR depth only — a .limited
   /// pose would put drifted points into the scan, exactly why the recording
@@ -1609,7 +1657,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         && nanos - lastFusedTimestampNanos < 100_000_000 { return }
     guard let input = makeFusionInput(frame) else { return }
     lastFusedTimestampNanos = nanos
-    enqueueFusionJob(fuser, frame, input)
+    // I-3: the floor correction of THIS frame, decided on the main thread —
+    // the job below only applies the pure correctedPose. nil (`poseCorrection`
+    // off, or no floor known yet) → the job fuses with the raw pose.
+    var floor: FloorPlane?
+    var reference: Float?
+    if poseCorrection {
+      floor = updateFloor(
+        depth: input.depth, width: input.width, height: input.height,
+        fx: input.fx, fy: input.fy, cx: input.cx, cy: input.cy,
+        tx: input.tx, ty: input.ty, tz: input.tz,
+        qx: input.qx, qy: input.qy, qz: input.qz, qw: input.qw,
+        anchors: frame.anchors)
+      reference = floorReferenceHeight
+    }
+    enqueueFusionJob(fuser, frame, input, floor: floor, referenceHeight: reference)
   }
 
   /// Fusion-only extraction: the plain arrays of ONE frame — Float32-metres
@@ -1657,8 +1719,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let refH = Float(cam.imageResolution.height)
     let t = cam.transform
     // The quaternion, extracted the SAME way the recording's packet pose is
-    // (FramePoseRecord.make, Shepperd) — I-3 will swap this for the
-    // floor-corrected pose and the frame block will record both.
+    // (FramePoseRecord.make, Shepperd). Both consumers — the fusion job and
+    // the pose-fix section — correct THIS pose to the floor downstream, with
+    // the same pure correctedPose, so a replay lands where the live scan did.
     let pose = FramePoseRecord.make(
       translation: (t.columns.3.x, t.columns.3.y, t.columns.3.z),
       r00: t.columns.0.x, r01: t.columns.1.x, r02: t.columns.2.x,
@@ -1683,19 +1746,107 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// session's fuser. The grey fallback is the exact one the legacy cloud
   /// writes for an unseen point (`fuseCloudToBlob`: ?? (128, 128, 128)).
   private func enqueueFusionJob(_ fuser: VoxelFuser, _ frame: ARFrame,
-                                _ input: FusionInput) {
+                                _ input: FusionInput,
+                                floor: FloorPlane?, referenceHeight: Float?) {
     let sampler = ColorSampler(frame: frame, retainPixels: true)
-    fusionQueue.async { [self, fuser, sampler, input] in
+    fusionQueue.async { [self, fuser, sampler, input, floor, referenceHeight] in
+      // I-3: the CORRECTED pose when a floor is known — the same pure
+      // FloorEstimator.correctedPose the recording's pose-correction section
+      // stores, so a replay fuses exactly where the live scan did.
+      var pose = (input.tx, input.ty, input.tz, input.qx, input.qy, input.qz, input.qw)
+      if let f = floor {
+        let c = FloorEstimator.correctedPose(
+          input.tx, input.ty, input.tz, input.qx, input.qy, input.qz, input.qw,
+          floor: f, referenceHeight: referenceHeight)
+        pose = (c.tx, c.ty, c.tz, c.qx, c.qy, c.qz, c.qw)
+      }
       fuser.addFrame(
         depth: input.depth, width: input.width, height: input.height,
         fx: input.fx, fy: input.fy, cx: input.cx, cy: input.cy,
-        tx: input.tx, ty: input.ty, tz: input.tz,
-        qx: input.qx, qy: input.qy, qz: input.qz, qw: input.qw,
+        tx: pose.0, ty: pose.1, tz: pose.2,
+        qx: pose.3, qy: pose.4, qz: pose.5, qw: pose.6,
         confidence: input.confidence,
         colourAt: { x, y, z in
           sampler.color(atWorld: SIMD3<Float>(x, y, z)) ?? (128, 128, 128)
         })
     }
+  }
+
+  // MARK: - Floor pose correction (I-3, plan R5, contract 4a)
+
+  /// One floor-estimate step of the session state (MAIN thread — the
+  /// recording's `makeFramePacketRecord` and the fusion's `fuseFrame` both
+  /// call it, sequentially, from `didUpdate`). Tries, in contract 4a's
+  /// order: the frame's own depth fit (source 1) when depth samples are
+  /// given; else a horizontal plane anchor (source 2); else the last
+  /// accepted fit carried over (source 0 — values unchanged). An accepted
+  /// fit replaces `lastFloorFit` and, ONCE per session, fixes
+  /// `floorReferenceHeight`. Returns the plane to correct with, or nil when
+  /// `poseCorrection` is off or no floor is known yet (then the frame fuses
+  /// uncorrected and the recording's pose-fix section stays absent).
+  private func updateFloor(depth: [Float]?, width: Int, height: Int,
+                           fx: Float, fy: Float, cx: Float, cy: Float,
+                           tx: Float, ty: Float, tz: Float,
+                           qx: Float, qy: Float, qz: Float, qw: Float,
+                           anchors: [ARAnchor]) -> FloorPlane? {
+    guard poseCorrection else { return nil }
+    // 1. The frame's own depth (source 1).
+    var plane: FloorPlane?
+    if let d = depth {
+      plane = FloorEstimator.fitFromDepth(
+        depth: d, width: width, height: height,
+        fx: fx, fy: fy, cx: cx, cy: cy,
+        tx: tx, ty: ty, tz: tz, qx: qx, qy: qy, qz: qz, qw: qw)
+    }
+    // 2. The platform's horizontal plane anchors (source 2) — when this
+    //    frame's depth gave no fit.
+    if plane == nil {
+      plane = horizontalPlaneFromAnchors(anchors)
+    }
+    // 3. Accept, or carry the last accepted fit over (source 0).
+    if let accepted = plane {
+      lastFloorFit = accepted
+      if floorReferenceHeight == nil { floorReferenceHeight = accepted.offset }
+      return accepted
+    }
+    if var carried = lastFloorFit {
+      carried.source = 0
+      carried.inliers = 0
+      return carried
+    }
+    return nil
+  }
+
+  /// ARKit's plane anchors → one floor estimate (contract 4a source 2). The
+  /// FIRST up-facing horizontal anchor wins. The check is geometric, not a
+  /// `.horizontal`/`.upward` enum compare: the alignment constants changed
+  /// meaning across iOS versions (a modern floor anchor reports `.upward`,
+  /// an old one `.horizontal`), while the world normal is the same fact on
+  /// every version. A ceiling anchor's normal points DOWN (ny ≤ 0) and is
+  /// refused — it is not a floor; a wall's normal is horizontal (ny ≈ 0).
+  /// The 45° tilt bound is the fit's own `maxTiltDegrees`. inliers 0: no
+  /// fit ran (contract: "inliers … 0 when carried over" — a platform plane
+  /// likewise carries none).
+  private func horizontalPlaneFromAnchors(_ anchors: [ARAnchor]) -> FloorPlane? {
+    for anchor in anchors {
+      guard let plane = anchor as? ARPlaneAnchor else { continue }
+      let t = plane.transform
+      // ARPlaneAnchor's local Y is the plane normal → world normal is
+      // transform column 1.
+      let nx = Float(t.columns.1.x), ny = Float(t.columns.1.y), nz = Float(t.columns.1.z)
+      let len = (nx * nx + ny * ny + nz * nz).squareRoot()
+      guard len > 1e-9 else { continue }
+      let nyu = ny / len
+      guard nyu >= cos(45 * Float.pi / 180) else { continue } // up-facing within 45°
+      let s = 1 / len
+      let u = (nx * s, ny * s, nz * s)
+      // The anchor's origin sits ON its plane → offset = dot(n, origin).
+      let p = (Float(t.columns.3.x), Float(t.columns.3.y), Float(t.columns.3.z))
+      return FloorPlane(nx: u.0, ny: u.1, nz: u.2,
+                        offset: u.0 * p.0 + u.1 * p.1 + u.2 * p.2,
+                        source: 2, inliers: 0)
+    }
+    return nil
   }
 
   /// `ARCamera.exposureDuration` (TimeInterval seconds in Swift) as whole
@@ -2051,7 +2202,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
           // finish, so the fused cloud's point count IS the voxel count.
           "\"points\":\(s.voxels)," +
           "\"refusedVoxels\":\(s.refusedVoxels)," +
-          "\"poseCorrection\":\(poseCorrection ? "true" : "false")}"
+          "\"poseCorrection\":\(poseCorrection ? "true" : "false")")
+      // I-3 floor state: what the last estimate was and what height every
+      // frame's correction shares.
+      if let fit = lastFloorFit {
+        fusionJson += ",\"floorSource\":\(fit.source)," +
+            "\"floorInliers\":\(fit.inliers)," +
+            "\"floorReferenceHeight\":\(floorReferenceHeight.map { String($0) } ?? "null")}"
+      } else {
+        fusionJson += ",\"floorSource\":null,\"floorReferenceHeight\":null}"
+      }
     }
     return "{\"settings\":\(settingsJson())," +
         "\"counters\":{\"acquired\":\(frameCount)," +

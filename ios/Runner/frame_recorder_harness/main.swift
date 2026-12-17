@@ -611,5 +611,350 @@ do {
         c9.pointCount == 1, c9.counts == [4], approx(c9.confidence[0], 0.5) else {
     harnessFail("fusion 9: cap 1 gives stats \(fuser9.stats), counts \(c9.counts), conf \(c9.confidence), want 1 voxel / 1 refusal / [4] / 0.5")
   }
-  print("harness fusion assertions: OK (9 groups)")
+
+  // ── I-3: floor estimation + pose correction (pure layer; the plugin
+  // wiring is compiled by CI, the maths is asserted here) ──
+
+  // 10) normalToUpQuat: up → identity; −up → half turn about X; a tilted
+  //     normal rotated by its own quaternion lands exactly on world up, and
+  //     the quaternion is unit.
+  let upQ = FloorEstimator.normalToUpQuat(0, 1, 0)
+  guard upQ.qx == 0, upQ.qy == 0, upQ.qz == 0, upQ.qw == 1 else {
+    harnessFail("floor 10: normalToUpQuat(up) = \(upQ), want identity")
+  }
+  let downQ = FloorEstimator.normalToUpQuat(0, -1, 0)
+  guard approx(downQ.qx, 1), approx(downQ.qy, 0), approx(downQ.qz, 0),
+        approx(downQ.qw, 0) else {
+    harnessFail("floor 10: normalToUpQuat(−up) = \(downQ), want half turn about X")
+  }
+  let ft10 = 8 * Float.pi / 180
+  let tiltN = (Float(0), cos(ft10), -sin(ft10)) // unit, 8° from up
+  let t10q = FloorEstimator.normalToUpQuat(tiltN.0, tiltN.1, tiltN.2)
+  let t10len = (t10q.qx * t10q.qx + t10q.qy * t10q.qy
+              + t10q.qz * t10q.qz + t10q.qw * t10q.qw).squareRoot()
+  guard approx(t10len, 1, 1e-6) else {
+    harnessFail("floor 10: quaternion length \(t10len), want 1")
+  }
+  let t10rot = FloorEstimator.quatRotate(tiltN.0, tiltN.1, tiltN.2,
+                                         t10q.qx, t10q.qy, t10q.qz, t10q.qw)
+  guard approx(t10rot.0, 0, 1e-6), approx(t10rot.1, 1, 1e-6),
+        approx(t10rot.2, 0, 1e-6) else {
+    harnessFail("floor 10: the turn does not level \(tiltN) (got \(t10rot))")
+  }
+
+  // 11) fitFromDepth recovers an EXACT tilted plane (8° from level) seen by
+  //     a yaw-15°/pitch-30°-down camera at (0.3, 1.4, −0.2): the synthetic
+  //     depth is the per-pixel ray–plane intersection, so every valid
+  //     sample lies exactly on the plane. Orientation quaternion via
+  //     FramePoseRecord.make — the same Shepperd extraction the plugin uses.
+  let yaw11 = 15 * Float.pi / 180
+  let pitch11 = -30 * Float.pi / 180
+  let c11 = cos(yaw11), s11 = sin(yaw11), cp11 = cos(pitch11), sp11 = sin(pitch11)
+  // R = Ry(yaw) · Rx(pitch), row-major, world-from-camera.
+  let pose11 = FramePoseRecord.make(
+    translation: (0.3, 1.4, -0.2),
+    r00: c11, r01: s11 * sp11, r02: s11 * cp11,
+    r10: 0, r11: cp11, r12: -sp11,
+    r20: -s11, r21: c11 * sp11, r22: c11 * cp11)
+  let pw = 64, ph = 48
+  let pfx = Float(70), pfy = Float(70), pcx = Float(31.5), pcy = Float(23.5)
+  // Synthetic scene: depth = ray–plane hit distance for dot(n, p) = offset.
+  // NaN (invalid) where the ray misses the plane or points away from it.
+  func sceneDepth(_ nx: Float, _ ny: Float, _ nz: Float, _ offset: Float,
+                  _ tx: Float, _ ty: Float, _ tz: Float,
+                  _ qx: Float, _ qy: Float, _ qz: Float, _ qw: Float)
+      -> ([Float], Int) {
+    var d = [Float](repeating: Float.nan, count: pw * ph)
+    var hits = 0
+    for v in 0..<ph {
+      for u in 0..<pw {
+        let px = (Float(u) - pcx) / pfx
+        let py = (pcy - Float(v)) / pfy
+        let dir = FloorEstimator.quatRotate(px, py, -1, qx, qy, qz, qw)
+        let den = nx * dir.0 + ny * dir.1 + nz * dir.2
+        let num = offset - (nx * tx + ny * ty + nz * tz)
+        let t = den != 0 ? num / den : Float.nan
+        if t.isFinite, t > 0, t < 20 { d[v * pw + u] = t; hits += 1 }
+      }
+    }
+    return (d, hits)
+  }
+  let (floorDepth11, hits11) = sceneDepth(tiltN.0, tiltN.1, tiltN.2, 0.42,
+                                          pose11.tx, pose11.ty, pose11.tz,
+                                          pose11.qx, pose11.qy, pose11.qz,
+                                          pose11.qw)
+  guard hits11 >= 1500 else {
+    harnessFail("floor 11: scene built \(hits11) hits, want ≥ 1500")
+  }
+  guard let fit11 = FloorEstimator.fitFromDepth(
+      depth: floorDepth11, width: pw, height: ph,
+      fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+      tx: pose11.tx, ty: pose11.ty, tz: pose11.tz,
+      qx: pose11.qx, qy: pose11.qy, qz: pose11.qz, qw: pose11.qw) else {
+    harnessFail("floor 11: the exact tilted plane did not fit")
+  }
+  guard fit11.source == 1 else {
+    harnessFail("floor 11: source \(fit11.source), want 1 (own depth)")
+  }
+  guard approx(fit11.nx, tiltN.0, 1e-4), approx(fit11.ny, tiltN.1, 1e-4),
+        approx(fit11.nz, tiltN.2, 1e-4), approx(fit11.offset, 0.42, 1e-4) else {
+    harnessFail("floor 11: fit \(fit11.nx)/\(fit11.ny)/\(fit11.nz)/\(fit11.offset)")
+  }
+  guard fit11.inliers >= 24 else {
+    harnessFail("floor 11: \(fit11.inliers) inliers, want ≥ 24")
+  }
+
+  // 12) correctedPose, end-to-end: a floor sample re-unprojected with the
+  //     CORRECTED pose sits exactly at the reference height; turn-only
+  //     (referenceHeight nil) leaves it at the fit's own offset; the
+  //     correction preserves the camera's height above the floor.
+  guard floorDepth11[35 * pw + 30].isFinite else {
+    harnessFail("floor 12: pixel (30,35) is not a plane hit")
+  }
+  let c12 = FloorEstimator.correctedPose(
+    pose11.tx, pose11.ty, pose11.tz, pose11.qx, pose11.qy, pose11.qz, pose11.qw,
+    floor: fit11, referenceHeight: 0)
+  let s12 = VoxelFuser.unproject(u: 30, v: 35, z: floorDepth11[35 * pw + 30],
+                                 fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+                                 tx: c12.tx, ty: c12.ty, tz: c12.tz,
+                                 qx: c12.qx, qy: c12.qy, qz: c12.qz, qw: c12.qw)
+  guard approx(s12.1, 0, 1e-4) else {
+    harnessFail("floor 12: corrected floor sample at y \(s12.1), want 0")
+  }
+  let c12b = FloorEstimator.correctedPose(
+    pose11.tx, pose11.ty, pose11.tz, pose11.qx, pose11.qy, pose11.qz, pose11.qw,
+    floor: fit11, referenceHeight: nil)
+  let s12b = VoxelFuser.unproject(u: 30, v: 35, z: floorDepth11[35 * pw + 30],
+                                  fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+                                  tx: c12b.tx, ty: c12b.ty, tz: c12b.tz,
+                                  qx: c12b.qx, qy: c12b.qy, qz: c12b.qz,
+                                  qw: c12b.qw)
+  guard approx(s12b.1, 0.42, 1e-4) else {
+    harnessFail("floor 12: turn-only floor sample at y \(s12b.1), want 0.42")
+  }
+  let rawHeight12 = tiltN.0 * pose11.tx + tiltN.1 * pose11.ty
+                  + tiltN.2 * pose11.tz - 0.42
+  guard approx(c12.ty, rawHeight12, 1e-4) else {
+    harnessFail("floor 12: corrected camera height \(c12.ty), want \(rawHeight12)")
+  }
+
+  // 13) the gates: a vertical wall (no horizontal triplet consensus), a
+  //     floor the camera stands only 0.15 m above (height gate), and an
+  //     all-invalid map (too few samples) are refused; the SAME floor seen
+  //     from 1.0 m passes with the exact plane (control).
+  let (wallDepth13, _) = sceneDepth(0, 0, 1, -1.5, 0, 0, 0, 0, 0, 0, 1)
+  guard FloorEstimator.fitFromDepth(depth: wallDepth13, width: pw, height: ph,
+                                    fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+                                    tx: 0, ty: 0, tz: 0,
+                                    qx: 0, qy: 0, qz: 0, qw: 1) == nil else {
+    harnessFail("floor 13: a vertical wall passed the fit")
+  }
+  let (lowDepth13, _) = sceneDepth(0, 1, 0, 0, 0, 0.15, 0,
+                                   pose11.qx, pose11.qy, pose11.qz, pose11.qw)
+  guard FloorEstimator.fitFromDepth(depth: lowDepth13, width: pw, height: ph,
+                                    fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+                                    tx: 0, ty: 0.15, tz: 0,
+                                    qx: pose11.qx, qy: pose11.qy,
+                                    qz: pose11.qz, qw: pose11.qw) == nil else {
+    harnessFail("floor 13: a 0.15 m camera height passed the gate")
+  }
+  let nanDepth13 = [Float](repeating: Float.nan, count: pw * ph)
+  guard FloorEstimator.fitFromDepth(depth: nanDepth13, width: pw, height: ph,
+                                    fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+                                    tx: 0, ty: 1.4, tz: 0,
+                                    qx: 0, qy: 0, qz: 0, qw: 1) == nil else {
+    harnessFail("floor 13: an all-invalid map passed the fit")
+  }
+  let (okDepth13, _) = sceneDepth(0, 1, 0, 0, 0, 1.0, 0,
+                                  pose11.qx, pose11.qy, pose11.qz, pose11.qw)
+  guard let ok13 = FloorEstimator.fitFromDepth(
+      depth: okDepth13, width: pw, height: ph,
+      fx: pfx, fy: pfy, cx: pcx, cy: pcy,
+      tx: 0, ty: 1.0, tz: 0,
+      qx: pose11.qx, qy: pose11.qy, qz: pose11.qz, qw: pose11.qw),
+      ok13.source == 1, approx(ok13.nx, 0, 1e-4), approx(ok13.ny, 1, 1e-4),
+      approx(ok13.offset, 0, 1e-4) else {
+    harnessFail("floor 13: the 1.0 m control floor did not fit exactly")
+  }
+
+  // 14) leastSquaresPlane: an exact horizontal patch gives (0,1,0) through
+  //     y 0.5; an exact TILTED patch gives its own normal — the regression
+  //     test for the inverse-iteration shift (a shift AT the trace would
+  //     converge to an in-plane direction instead of the normal).
+  var hsX: [Float] = [], hsY: [Float] = [], hsZ: [Float] = []
+  for a in -2...2 { for b14 in -2...2 {
+    hsX.append(Float(a)); hsY.append(0.5); hsZ.append(Float(b14))
+  } }
+  let hsIdx = Array(0..<hsX.count)
+  guard let hs14 = FloorEstimator.leastSquaresPlane(xs: hsX, ys: hsY, zs: hsZ, idx: hsIdx),
+        approx(hs14.0, 0, 1e-5), approx(hs14.1, 1, 1e-5), approx(hs14.2, 0, 1e-5),
+        approx(hs14.3, 0.5, 1e-5) else {
+    harnessFail("floor 14: horizontal patch → \(String(describing: FloorEstimator.leastSquaresPlane(xs: hsX, ys: hsY, zs: hsZ, idx: hsIdx)))")
+  }
+  var tsX: [Float] = [], tsY: [Float] = [], tsZ: [Float] = []
+  let e2 = (Float(0), -sin(ft10), -cos(ft10)) // in-plane direction of the tilt
+  for a in -2...2 { for b14 in -2...2 {
+    tsX.append(Float(a)); tsY.append(Float(b14) * e2.1); tsZ.append(Float(b14) * e2.2)
+  } }
+  let tsIdx = Array(0..<tsX.count)
+  guard let ts14 = FloorEstimator.leastSquaresPlane(xs: tsX, ys: tsY, zs: tsZ, idx: tsIdx),
+        approx(ts14.0, 0, 1e-5), approx(ts14.1, tiltN.1, 1e-5),
+        approx(ts14.2, tiltN.2, 1e-5), approx(ts14.3, 0, 1e-5) else {
+    harnessFail("floor 14: tilted patch → \(String(describing: FloorEstimator.leastSquaresPlane(xs: tsX, ys: tsY, zs: tsZ, idx: tsIdx)))")
+  }
+
+  // 15) quatMultiply laws: identity on both sides.
+  let q15 = (t10q.qx, t10q.qy, t10q.qz, t10q.qw)
+  let l15 = FloorEstimator.quatMultiply(0, 0, 0, 1, q15.0, q15.1, q15.2, q15.3)
+  let r15 = FloorEstimator.quatMultiply(q15.0, q15.1, q15.2, q15.3, 0, 0, 0, 1)
+  guard approx(l15.qx, q15.0), approx(l15.qy, q15.1), approx(l15.qz, q15.2),
+        approx(l15.qw, q15.3),
+        approx(r15.qx, q15.0), approx(r15.qy, q15.1), approx(r15.qz, q15.2),
+        approx(r15.qw, q15.3) else {
+    harnessFail("floor 15: quatMultiply identity laws broken (\(l15), \(r15))")
+  }
+
+  print("harness fusion + floor assertions: OK (15 groups)")
+}
+
+// ── the pose-correction SECTION bytes (I-3, contract 4a): a SECOND, tiny
+// recording whose one frame carries hasPoseFix = 1 — byte-walked here.
+// Frames 1–3 of the main sample above stay byte-stable (the Android JVM
+// interop test reads that same file), so the pose section gets its own file
+// the Android side does not read.
+let poseDir = recordDir + "/pose-fix-sample"
+do {
+  try FileManager.default.createDirectory(atPath: poseDir,
+                                          withIntermediateDirectories: true)
+} catch {
+  harnessFail("pose-fix dir: \(error)")
+}
+guard let poseRecorder = FrameRecorder(directory: poseDir, settings: settings,
+                                       headerJson: headerJson) else {
+  harnessFail("could not open the pose-fix recording in \(poseDir)")
+}
+var poseFrame = syntheticFrame(id: 1, tracking: 0, confidence: nil,
+                               cpuIntrinsics: nil, uvGrid: nil)
+// A 1.2 m-high identity camera over a floor at 0.42 m, reference height 0:
+// the turn is the identity (normal already up) and the shift is −0.42 →
+// ty = 0.78. source 1 (own depth), 48 inliers.
+poseFrame.poseCorrection = Str1PoseCorrectionRecord(
+  tx: 0.2, ty: 1.2 - 0.42, tz: -3.0,
+  qx: 0, qy: 0, qz: 0, qw: 1,
+  nx: 0, ny: 1, nz: 0,
+  floorOffset: 0.42, source: 1, inliers: 48)
+do {
+  try poseRecorder.append(poseFrame)
+} catch {
+  harnessFail("pose-fix append: \(error)")
+}
+guard poseRecorder.close() != nil else {
+  harnessFail("pose-fix close: \(poseRecorder.lastError ?? "unknown error")")
+}
+do {
+  guard let poseData = FileManager.default.contents(
+      atPath: poseDir + "/frames.str1") else {
+    harnessFail("cannot read back the pose-fix recording")
+  }
+  let pb = [UInt8](poseData)
+  func pu32(_ o: Int) -> UInt32 {
+    UInt32(pb[o]) | (UInt32(pb[o + 1]) << 8) | (UInt32(pb[o + 2]) << 16)
+      | (UInt32(pb[o + 3]) << 24)
+  }
+  func pi32(_ o: Int) -> Int32 { Int32(bitPattern: pu32(o)) }
+  func pf32(_ o: Int) -> Float { Float(bitPattern: pu32(o)) }
+  func papprox(_ a: Float, _ b: Float, _ eps: Float = 1e-6) -> Bool {
+    abs(a - b) <= eps
+  }
+  guard pu32(0) == Str1Format.magic, pu32(4) == 6 else {
+    harnessFail("pose-fix: bad header magic/version")
+  }
+  var po = 8
+  let pSettingsLen = Int(pi32(po))
+  guard pSettingsLen > 0 else { harnessFail("pose-fix: settings length") }
+  po += 4 + pSettingsLen
+  let pJsonLen = Int(pi32(po))
+  guard pJsonLen > 0 else { harnessFail("pose-fix: json length") }
+  po += 4
+  guard String(bytes: pb[po..<(po + pJsonLen)], encoding: .utf8) == headerJson else {
+    harnessFail("pose-fix: header json does not round-trip")
+  }
+  po += pJsonLen
+  // The ONE frame block: i32 blockLen, i32 reserved, block, i64 CRC.
+  let pBlockLen = Int(pi32(po))
+  let pReserved = pi32(po + 4)
+  guard pReserved == 0, pBlockLen >= 3 else {
+    harnessFail("pose-fix: block header \(pBlockLen)/\(pReserved)")
+  }
+  var p = po + 8
+  let pPayloadEnd = p + pBlockLen
+  guard pPayloadEnd + 8 == pb.count else {
+    harnessFail("pose-fix: block of \(pBlockLen) does not end at EOF-8 (file \(pb.count))")
+  }
+  p += 8 * 4 // packetId, frameTs, depthTs, cameraTs
+  p += 4     // trackingState
+  p += 7 * 4 // pose f32×7
+  p += 4 * 4 // depthIntrinsics
+  p += 4 * 2 // depthWidth, depthHeight
+  guard pb[p] == 0 else { harnessFail("pose-fix: hasCpu \(pb[p]), want 0") }
+  p += 1
+  let pdw = Int(pi32(p)); p += 4
+  let pdh = Int(pi32(p)); p += 4
+  let pdStride = Int(pi32(p)); p += 4
+  let pdUsed = Int(pi32(p)); p += 4
+  guard pdUsed == pdStride * (pdh - 1) + 2 * pdw else {
+    harnessFail("pose-fix: depth usedBytes \(pdUsed) inconsistent")
+  }
+  p += pdUsed
+  guard pb[p] == 0 else { harnessFail("pose-fix: hasConf \(pb[p]), want 0") }
+  p += 1
+  guard pb[p] == 1 else { harnessFail("pose-fix: hasYuv \(pb[p]), want 1") }
+  p += 1
+  let yUsed = Int(pi32(p + 32))
+  let uUsed = Int(pi32(p + 36))
+  let vUsed = Int(pi32(p + 40))
+  guard yUsed >= 0, uUsed >= 0, vUsed >= 0 else {
+    harnessFail("pose-fix: negative yuv lengths")
+  }
+  p += 44 + yUsed + uUsed + vUsed
+  guard pb[p] == 0 else { harnessFail("pose-fix: hasUv \(pb[p]), want 0") }
+  p += 1
+  // ── the three version 6 flag bytes: light ABSENT, pose fix PRESENT,
+  // second depth ABSENT.
+  guard pb[p] == 0 else { harnessFail("pose-fix: hasLight \(pb[p]), want 0") }
+  p += 1
+  guard pb[p] == 1 else { harnessFail("pose-fix: hasPoseFix \(pb[p]), want 1") }
+  p += 1
+  guard pb[p] == 0 else { harnessFail("pose-fix: hasDepth2 \(pb[p]), want 0") }
+  p += 1
+  // The 52 pose-correction bytes: correctedPose f32×7, floorNormal f32×3,
+  // floorOffset f32, source i32, inliers i32.
+  guard p + 52 == pPayloadEnd else {
+    harnessFail("pose-fix: section is not exactly the last 52 bytes (at \(p), end \(pPayloadEnd))")
+  }
+  guard papprox(pf32(p), 0.2), papprox(pf32(p + 4), 1.2 - 0.42),
+        papprox(pf32(p + 8), -3.0) else {
+    harnessFail("pose-fix: corrected translation \(pf32(p))/\(pf32(p+4))/\(pf32(p+8))")
+  }
+  guard papprox(pf32(p + 12), 0), papprox(pf32(p + 16), 0),
+        papprox(pf32(p + 20), 0), papprox(pf32(p + 24), 1) else {
+    harnessFail("pose-fix: corrected quaternion is not identity")
+  }
+  guard papprox(pf32(p + 28), 0), papprox(pf32(p + 32), 1),
+        papprox(pf32(p + 36), 0) else {
+    harnessFail("pose-fix: floorNormal \(pf32(p+28))/\(pf32(p+32))/\(pf32(p+36)), want 0/1/0")
+  }
+  guard papprox(pf32(p + 40), 0.42) else {
+    harnessFail("pose-fix: floorOffset \(pf32(p + 40)), want 0.42")
+  }
+  guard pi32(p + 44) == 1 else {
+    harnessFail("pose-fix: source \(pi32(p + 44)), want 1")
+  }
+  guard pi32(p + 48) == 48 else {
+    harnessFail("pose-fix: inliers \(pi32(p + 48)), want 48")
+  }
+  guard pu32(pPayloadEnd) == Str1Format.footer else {
+    harnessFail("pose-fix: no clean footer at \(pPayloadEnd)")
+  }
+  print("harness pose-correction section bytes: OK")
 }
