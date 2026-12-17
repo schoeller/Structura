@@ -52,6 +52,14 @@ import '../model/scan.dart';
 /// colour columns on the same line (CloudCompare's importer auto-detects
 /// colour columns by integer values ≤ 255).
 ///
+/// Extra columns (CONTRACT v2 section 2): a fused-voxels cloud's `class`
+/// (the app's per-point code, verbatim) and `sample_count` (raw depth
+/// samples fused into the point) ride as optional trailing columns after
+/// the colour columns, each all-or-nothing, named by the trailing comment
+/// block. PTS has no schema for them; readers of today ignore extra
+/// trailing columns, and a cloud without the arrays produces exactly the
+/// historical layout (byte-identical text).
+///
 /// Determinism: no [Random], no wall clock — re-exporting one scan produces
 /// byte-identical files.
 const ptsFileExtension = 'pts';
@@ -100,6 +108,17 @@ String encodePtsPointCloud(Scan scan) {
   // confidence buffer carries the values when it is present and covers the
   // cloud; there is no origin-based second-guessing.
   final hasConfidence = conf != null && conf.length >= count;
+  // The per-point arrays of a fused-voxels cloud (CONTRACT v2 section 2):
+  // optional trailing columns `class` and `sample_count`, each all or
+  // nothing like colour. PTS has no schema for either — the trailing
+  // comment block names the columns, and every reader of today (CloudCompare,
+  // Open3D) ignores extra trailing columns. Class codes are the app's
+  // vocabulary, written VERBATIM (unlike LAS, which must fold codes ≥32
+  // into "unclassified" — ASCII has no 5-bit field).
+  final classes = (cloud != null && cloud.count > 0) ? cloud.pointClass : null;
+  final samples = (cloud != null && cloud.count > 0) ? cloud.sampleCount : null;
+  final hasClass = classes != null && classes.length >= count;
+  final hasSamples = samples != null && samples.length >= count;
 
   final out = StringBuffer()..writeln(count);
   for (var i = 0; i < count; i++) {
@@ -122,6 +141,16 @@ String encodePtsPointCloud(Scan scan) {
         ..write(' ')
         ..write(col[i * 4 + 2]);
     }
+    if (hasClass) {
+      out
+        ..write(' ')
+        ..write(classes[i]);
+    }
+    if (hasSamples) {
+      out
+        ..write(' ')
+        ..write(samples[i]);
+    }
     out.writeln();
   }
 
@@ -133,6 +162,13 @@ String encodePtsPointCloud(Scan scan) {
     ..writeln(
       '// intensity: ${hasConfidence ? 'confidence 0-255' : 'none'}',
     );
+  if (hasClass) {
+    out.writeln('// class: per-point app code (0 none, 2 floor, 11 road, '
+        '32+ app-only), verbatim');
+  }
+  if (hasSamples) {
+    out.writeln('// sample_count: raw depth samples fused into the point');
+  }
   final origin = scan.pointCloudOrigin;
   if (origin != null) {
     out.writeln('// origin: ${origin.wireName}');
