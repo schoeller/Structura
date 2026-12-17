@@ -268,9 +268,13 @@ class ReplayDeterminismTest {
             val bytes = tmp.readBytes()
             val bd = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             bd.int // magic
-            bd.int // version
+            val fileVersion = bd.int
             val sLen = bd.int
             var off = 12 + sLen
+            // VERSION 6: the settings block is followed by the header JSON
+            // (an i32 byte length and that many bytes); the frame blocks
+            // start after it. Version 5 files have no JSON tail.
+            if (fileVersion >= 6) off += 4 + bd.getInt(off)
             repeat(3) {
                 val blockLen = bd.getInt(off)
                 off += 8 + blockLen + 8

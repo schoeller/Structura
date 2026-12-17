@@ -820,6 +820,9 @@ class ArDepthRenderer(
         planeFindingMode = com.google.ar.core.Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
         focusMode = com.google.ar.core.Config.FocusMode.AUTO
         updateMode = com.google.ar.core.Config.UpdateMode.LATEST_CAMERA_IMAGE
+        // Light estimation ON always (contract section 5): every frame that
+        // carries an estimate records the STR1 v6 light section.
+        lightEstimationMode = com.google.ar.core.Config.LightEstimationMode.AMBIENT_INTENSITY
       }
       s.configure(config)
       s.setCameraTextureName(cameraTexture)
@@ -1507,6 +1510,9 @@ class ArDepthRenderer(
     }
     var camImage: android.media.Image? = null
     var confImage: android.media.Image? = null
+    // STR1 v6 second depth section: the FULL depth image, acquired only when
+    // the capture records it (start argument recordFullDepth).
+    var fullDepthImage: android.media.Image? = null
     try {
       // Fresh-data gate: compare against OUR last-seen depth timestamp —
       // depth and camera timestamps are different streams and must not be
@@ -1607,6 +1613,9 @@ class ArDepthRenderer(
       var yBuf: PooledBuffer? = null
       var uBuf: PooledBuffer? = null
       var vBuf: PooledBuffer? = null
+      // STR1 v6 second depth section buffer — declared here (not inside the
+      // try) so the finally below can return it on any failure path.
+      var fullDepthBuf: PooledBuffer? = null
       // Ownership flag: true only while the buffers have NO owner (between
       // acquire and packet construction/submit). submit() transfers ownership
       // to the fusion in BOTH branches (accepted → worker releases after
@@ -1696,6 +1705,106 @@ class ArDepthRenderer(
           null
         }
 
+        // ── STR1 v6 light section (contract 4a): PLAIN VALUES ONLY — the
+        // recorder and the JVM tests know no ARCore type, so the estimate is
+        // copied out of `frame.lightEstimate` and `frame.imageMetadata` here.
+        // A frame whose estimate is not valid contributes no light section
+        // (hasLight = 0); a metadata field that is unavailable records the
+        // contract's "absent" value instead of a guess.
+        var lightSample: FrameLightSample? = null
+        try {
+          val le = frame.lightEstimate
+          if (le.state != com.google.ar.core.LightEstimate.State.NOT_VALID) {
+            // ARCore's colour correction is a linear-light XYZ tristimulus
+            // triple; the STR1 field is LINEAR RGB. Convert XYZ → linear
+            // sRGB with the sRGB primaries matrix:
+            //   R =  3.2406·X − 1.5372·Y − 0.4986·Z
+            //   G = −0.9689·X + 1.8758·Y + 0.0415·Z
+            //   B =  0.0557·X − 0.2040·Y + 1.0570·Z
+            val cc = FloatArray(3)
+            le.getColorCorrection(cc, 0)
+            val x = cc[0]; val y = cc[1]; val z = cc[2]
+            val linearRgb = floatArrayOf(
+                3.2406f * x - 1.5372f * y - 0.4986f * z,
+                -0.9689f * x + 1.8758f * y + 0.0415f * z,
+                0.0557f * x - 0.2040f * y + 1.0570f * z)
+            val meta = try { frame.imageMetadata } catch (_: Exception) { null }
+            fun metaLong(key: Int, absent: Long): Long =
+                try { meta?.getLong(key) ?: absent } catch (_: Exception) { absent }
+            fun metaInt(key: Int, absent: Int): Int =
+                try { meta?.getInt(key) ?: absent } catch (_: Exception) { absent }
+            val neutral = try {
+              meta?.getFloatArray(com.google.ar.core.ImageMetadata.SENSOR_NEUTRAL_COLOR_POINT)
+            } catch (_: Exception) { null }
+            lightSample = FrameLightSample(
+                lightMode = 2, // pixel intensity + RGB correction (ARCore AMBIENT_INTENSITY)
+                ambientIntensity = le.pixelIntensity,
+                // ARCore's estimate carries NO colour temperature — the
+                // contract says write 0 when absent.
+                colorTemperature = 0f,
+                rgbCorrection = linearRgb,
+                exposureNanos = metaLong(
+                    com.google.ar.core.ImageMetadata.SENSOR_EXPOSURE_TIME, 0L),
+                exposureOffset = 0f, // iOS-only field, absent on Android
+                sensitivityIso = metaInt(
+                    com.google.ar.core.ImageMetadata.SENSOR_SENSITIVITY, 0),
+                awbMode = metaInt(
+                    com.google.ar.core.ImageMetadata.CONTROL_AWB_MODE, -1),
+                neutralColorPoint = floatArrayOf(
+                    neutral?.getOrNull(0) ?: 0f, neutral?.getOrNull(1) ?: 0f))
+          }
+        } catch (e: Exception) {
+          // No estimate this frame (or ARCore refused it) — hasLight = 0.
+          FusionLog.w(TAG, "light estimate unavailable: ${e.message}")
+          lightSample = null
+        }
+
+        // ── STR1 v6 second depth section (contract 4a): the FULL depth image
+        // (Frame.acquireDepthImage()), acquired and copied only when the
+        // capture records it (start argument recordFullDepth). Copied to
+        // u16 millimetres with 0 invalid EXACTLY like the raw map above —
+        // both are DEPTH16 — into a pooled buffer; when the pool cannot
+        // serve the extra buffer the frame records WITHOUT the second depth
+        // (the packet stays valid) rather than dropping the frame.
+        var fullDepthW = 0; var fullDepthH = 0
+        var fullDepthStride = 0; var fullDepthBytes = 0
+        var fullDepthIntr: Intrinsics? = null
+        if (plugin.recordFullDepth) {
+          try {
+            fullDepthImage = frame.acquireDepthImage()
+          } catch (_: Exception) {
+            fullDepthImage = null // NotYetAvailable or depth mode off
+          }
+          val fimg = fullDepthImage
+          if (fimg != null) {
+            val fplane = fimg.planes[0]
+            if (fplane.pixelStride != 2) {
+              FusionLog.w(TAG, "full depth pixelStride=${fplane.pixelStride} unsupported — no second depth")
+            } else {
+              fullDepthW = fimg.width
+              fullDepthH = fimg.height
+              fullDepthStride = fplane.rowStride
+              fullDepthBytes = AcquisitionPlaneIO.requiredBytes(
+                  fullDepthStride, fplane.pixelStride, 2, fullDepthW, fullDepthH)
+              fullDepthBuf = pool.acquire(fullDepthBytes)
+              if (fullDepthBuf == null) {
+                fullDepthW = 0; fullDepthH = 0; fullDepthStride = 0; fullDepthBytes = 0
+                FusionLog.w(TAG, "buffer pool could not serve the second depth — frame records without it")
+              } else {
+                copyInto(fullDepthBuf.buffer, fplane.buffer, fullDepthBytes)
+                // The full depth image shares the camera texture's field of
+                // view; its intrinsics are the texture intrinsics scaled to
+                // this map's pixel space, exactly like depthIntr above.
+                fullDepthIntr = Intrinsics(
+                    texFocal[0], texFocal[1], texCenter[0], texCenter[1],
+                    if (texDims[0] > 0) texDims[0] else fullDepthW,
+                    if (texDims[1] > 0) texDims[1] else fullDepthH,
+                ).scaledTo(fullDepthW, fullDepthH)
+              }
+            }
+          }
+        }
+
         val pose = frame.camera.pose
         val packet = RawFramePacket(
             packetId = ++packetIdCounter,
@@ -1717,6 +1826,13 @@ class ArDepthRenderer(
             } else null,
             depthToCameraPixels = uvGrid,
             settings = settings,
+            light = lightSample,
+            fullDepth = fullDepthBuf,
+            fullDepthWidth = fullDepthW,
+            fullDepthHeight = fullDepthH,
+            fullDepthRowStride = fullDepthStride,
+            fullDepthUsedBytes = fullDepthBytes,
+            fullDepthIntrinsics = fullDepthIntr,
         )
 
         if (!loggedAppliedConfig) {
@@ -1754,13 +1870,14 @@ class ArDepthRenderer(
         // fusion (worker releases after reading) — releasing here would alias
         // a live packet's buffers, so `owned` gates it.
         if (owned) {
-          releaseIfUnowned(depthBuf, confBuf, yBuf, uBuf, vBuf)
+          releaseIfUnowned(depthBuf, confBuf, yBuf, uBuf, vBuf, fullDepthBuf)
         }
       }
     } finally {
       depth.close()
       confImage?.close()
       camImage?.close()
+      fullDepthImage?.close()
     }
   }
 

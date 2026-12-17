@@ -711,6 +711,67 @@ class CameraYuvPlanes(
 }
 
 /**
+ * Plain per-frame light estimate — the payload of the STR1 v6 light section
+ * (contract 4a). Deliberately carries NO ARCore type: the recorder and the
+ * JVM tests must be able to write every section, so the live renderer hands
+ * the recorder plain values copied out of `frame.lightEstimate` and
+ * `frame.imageMetadata`.
+ *
+ * [lightMode]: 0 none; 1 ambient intensity + colour temperature (iOS);
+ * 2 pixel intensity + RGB correction (ARCore `AMBIENT_INTENSITY`);
+ * 3 environmental HDR (ARCore).
+ */
+class FrameLightSample(
+    val lightMode: Int,
+    /** ARCore `getPixelIntensity` (gamma space, 0..1); 0 when absent. */
+    val ambientIntensity: Float,
+    /** Kelvin; 0 when absent (ARCore has no colour temperature). */
+    val colorTemperature: Float,
+    /** Colour correction converted to LINEAR RGB (see the renderer). */
+    val rgbCorrection: FloatArray,
+    /** Exposure duration, nanoseconds; 0 when absent. */
+    val exposureNanos: Long,
+    /** iOS `exposureOffset`; 0 on Android (absent). */
+    val exposureOffset: Float,
+    /** ARCore `SENSOR_SENSITIVITY`; 0 when absent. */
+    val sensitivityIso: Int,
+    /** ARCore `CONTROL_AWB_MODE`; -1 when absent. */
+    val awbMode: Int,
+    /** ARCore `SENSOR_NEUTRAL_COLOR_POINT` r and g; 0, 0 when absent. */
+    val neutralColorPoint: FloatArray,
+) {
+    init {
+        require(rgbCorrection.size == 3) { "rgbCorrection must hold 3 floats" }
+        require(neutralColorPoint.size == 2) { "neutralColorPoint must hold r and g" }
+    }
+}
+
+/**
+ * Plain per-frame pose correction — the payload of the STR1 v6
+ * pose-correction section (contract 4a): the pose the fusion actually used
+ * when the frame's own pose was corrected, plus the floor estimate behind the
+ * correction. Android writes NO correction in this round (contract section 7:
+ * no floor estimate per frame yet) — the live writer always emits
+ * `hasPoseFix = 0`; the reader reads the section and the replay uses it.
+ */
+class PoseFixSample(
+    /** tx, ty, tz, qx, qy, qz, qw: the pose the fusion used. */
+    val correctedPose: FramePose,
+    /** Unit normal of the floor estimate, world frame. */
+    val floorNormal: FloatArray,
+    /** Signed distance of the plane from the world origin along [floorNormal], metres. */
+    val floorOffset: Float,
+    /** 1 the frame's own depth; 2 the platform's horizontal plane; 0 carried over. */
+    val source: Int,
+    /** Inliers of the fit; 0 when carried over. */
+    val inliers: Int,
+) {
+    init {
+        require(floorNormal.size == 3) { "floorNormal must hold 3 floats" }
+    }
+}
+
+/**
  * One accepted capture frame — DEEPLY IMMUTABLE and session-scoped.
  *
  * Every field is copied at acquisition time from ARCore objects that would
@@ -746,6 +807,20 @@ class RawFramePacket(
      */
     val depthToCameraPixels: FloatArray?,
     val settings: CaptureSettings,
+    // ── STR1 v6 section payloads (contract 4a); absent on live packets unless
+    // noted. Kept apart from the legacy fields so every existing constructor
+    // call site compiles unchanged.
+    /** Light estimate of the frame; null = the frame has none. */
+    val light: FrameLightSample? = null,
+    /** Pose correction of the frame; null in every live packet this round. */
+    val poseFix: PoseFixSample? = null,
+    /** FULL depth image (u16 mm, 0 invalid) — recorded only under `recordFullDepth`. */
+    val fullDepth: PooledBuffer? = null,
+    val fullDepthWidth: Int = 0,
+    val fullDepthHeight: Int = 0,
+    val fullDepthRowStride: Int = 0,
+    val fullDepthUsedBytes: Int = 0,
+    val fullDepthIntrinsics: Intrinsics? = null,
 ) {
     init {
         require(depthRowStride >= depthWidth * 2) { "depth rowStride narrower than width" }
@@ -788,6 +863,14 @@ class RawFramePacket(
                 "V plane too small: need $vNeeded, have ${yuv.v.capacityBytes}"
             }
         }
+        fullDepth?.let {
+            require(fullDepthRowStride >= fullDepthWidth * 2) {
+                "fullDepth rowStride narrower than width"
+            }
+            require(fullDepthUsedBytes in 1..it.capacityBytes) {
+                "fullDepth buffer too small: used ${fullDepthUsedBytes}, have ${it.capacityBytes}"
+            }
+        }
     }
 
     /** Bytes actually holding valid DEPTH16 data (last row may be unpadded). */
@@ -817,6 +900,7 @@ class RawFramePacket(
             ok = pool.release(it.u) && ok
             ok = pool.release(it.v) && ok
         }
+        fullDepth?.let { ok = pool.release(it) && ok }
         return ok
     }
 
@@ -854,6 +938,10 @@ class RawFramePacket(
                     bits = bits ushr 8
                 }
             }
+        }
+        fullDepth?.let {
+            crc = crc32Byte(crc, 0x2D)
+            crc = crc.mix(it.contentHash(fullDepthUsedBytes))
         }
         return crc
     }
