@@ -899,7 +899,11 @@ class Scan {
   /// unchanged (a uniform scale moves positions, not attributes; normals are
   /// directions and stay). The structural planes are scaled via
   /// [ScanPlaneInfo.scaledBy] so centres, extents and outlines move with the
-  /// geometry.
+  /// geometry, and the fitted vector objects ([primitives]) via
+  /// [PrimitiveObject.scaledBy] with the same factor — every value in
+  /// metres of the fit (offset, frame, outline, bbox extent, ripple,
+  /// thickness) scales about the origin, so claims and exports tested
+  /// against the scaled cloud keep holding away from the origin too.
   ///
   /// Pure: reads `this`, returns a new [Scan]; nothing shared with the
   /// receiver is mutated.
@@ -945,7 +949,9 @@ class Scan {
       diagnosticsJson: diagnosticsJson,
       recordingPath: recordingPath,
       processMetricsJson: processMetricsJson,
-      primitives: primitives,
+      primitives: primitives == null
+          ? null
+          : [for (final o in primitives!) o.scaledBy(factor)],
       pointCloudOrigin: pointCloudOrigin,
       spans: List.of(spans),
       loopPoses: loopPoses,
