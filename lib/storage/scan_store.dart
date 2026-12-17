@@ -17,18 +17,29 @@ import '../vectorize/plane_objects.dart';
 /// The pre-straightening state of a scan, archived by
 /// [ScanStore.saveStraightenBackup] and restored by "Undo straighten":
 /// the mesh exactly as it was before the viewer's "Straighten walls" action
-/// replaced it, the planes it was measured against, and the processing
-/// metrics as they were.
+/// replaced it, the planes it was measured against, the processing
+/// metrics as they were — and, for a `fused-voxels` scan, the point cloud
+/// exactly as it was (the straighten snaps those points, so undo must give
+/// them back; every other origin re-derives its cloud from the mesh).
+/// [cloud] is null for every other origin and for backups written before
+/// the cloud archive existed.
 class StraightenBackup {
   const StraightenBackup({
     required this.mesh,
     required this.planes,
     this.processMetricsJson,
+    this.cloud,
   });
 
   final MeshData mesh;
   final List<ScanPlaneInfo> planes;
   final String? processMetricsJson;
+
+  /// The pre-straightening cloud of a `fused-voxels` scan, or null. The
+  /// straighten never mutates a cloud in place (it builds a copy —
+  /// `copyWith` at lib/mesh/straighten.dart:122 into a fresh positions
+  /// array), so holding the old instance here is exactly the old state.
+  final PointCloud? cloud;
 }
 
 /// One-line summary for the home grid — no geometry parsing.
@@ -301,7 +312,15 @@ class ScanStore {
   static const String _straightenMeshFile = 'mesh.raw.stm1';
   static const String _straightenMetaFile = 'straighten.json';
 
-  /// Archive [scan]'s CURRENT mesh / planes / processing metrics as the
+  /// The archived pre-straightening cloud of a `fused-voxels` scan — the
+  /// same STC1 codec the scan's own `cloud.stc1` uses, written only for
+  /// that origin (every other scan re-derives its cloud from the restored
+  /// mesh, so there is nothing to archive). Absent in backups written
+  /// before this field existed; such a backup loads exactly as before.
+  static const String _straightenCloudFile = 'cloud.raw.stc1';
+
+  /// Archive [scan]'s CURRENT mesh / planes / processing metrics — and,
+  /// for a `fused-voxels` scan with a non-empty cloud, the cloud — as the
   /// state to restore on "Undo straighten". Must be called BEFORE the
   /// straightened scan replaces the saved one. Best effort for unsaved
   /// scans: without a scan directory this is a no-op (the in-memory backup
@@ -316,6 +335,17 @@ class ScanStore {
     if (!await dir.exists()) return;
     await File(p.join(dir.path, _straightenMeshFile))
         .writeAsBytes(MeshCodec.encodeMesh(scan.mesh), flush: true);
+    // A fused-voxels scan's points ARE the scan, and the straighten snaps
+    // them — archive the cloud exactly as it was, beside the mesh. Written
+    // BEFORE the meta file so a present meta always implies a complete
+    // backup (the same completeness order the save uses for scan.json).
+    final cloud = scan.pointCloud;
+    if (scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels &&
+        cloud != null &&
+        !cloud.isEmpty) {
+      await File(p.join(dir.path, _straightenCloudFile))
+          .writeAsBytes(MeshCodec.encodeCloud(cloud), flush: true);
+    }
     await File(p.join(dir.path, _straightenMetaFile)).writeAsString(
       json.encode({
         'planes': [for (final pl in planes) pl.toJson()],
@@ -349,10 +379,26 @@ class ScanStore {
         final pm = j['processMetrics'];
         if (pm != null) processMetricsJson = json.encode(pm);
       }
+      // The archived cloud of a fused-voxels scan, when this backup holds
+      // one. Its own guard: a corrupt cloud file degrades to NO cloud (the
+      // undo then leaves the scan's current points untouched — the
+      // pre-change behaviour) rather than losing the whole backup, like
+      // every other corrupt-field load path.
+      PointCloud? cloud;
+      final cloudFile =
+          File(p.join(_scanDir(base, id).path, _straightenCloudFile));
+      if (await cloudFile.exists()) {
+        try {
+          cloud = MeshCodec.decodeCloud(await cloudFile.readAsBytes());
+        } catch (_) {
+          cloud = null;
+        }
+      }
       return StraightenBackup(
         mesh: mesh,
         planes: planes,
         processMetricsJson: processMetricsJson,
+        cloud: cloud,
       );
     } catch (_) {
       return null;
@@ -371,7 +417,11 @@ class ScanStore {
   static Future<void> deleteStraightenBackup(String id) async {
     final base = await root();
     final dir = _scanDir(base, id);
-    for (final name in [_straightenMeshFile, _straightenMetaFile]) {
+    for (final name in [
+      _straightenMeshFile,
+      _straightenMetaFile,
+      _straightenCloudFile,
+    ]) {
       final f = File(p.join(dir.path, name));
       if (await f.exists()) {
         try {
