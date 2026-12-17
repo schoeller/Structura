@@ -2006,9 +2006,76 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     return out
   }
 
+  /// Every mesh face's WORLD centroid and raw `ARMeshClassification` value
+  /// (I-4, contract section 3), from the session's mesh anchors — the same
+  /// anchors `snapshotMeshAnchors()` copies for the mesh blob. MAIN thread
+  /// only (reads ARKit's metal buffers); called from `snapshotForResult`
+  /// before the encode moves to the background.
+  /// The per-face class lives in the geometry's `classification` source: one
+  /// `ARMeshClassification` (an NS_ENUM NSInteger, 8 bytes) per face — an
+  /// ARKit without classification data (or an anchor without it) contributes
+  /// no faces and the points stay at code 0. The indices are little-endian
+  /// `bytesPerIndex`-byte integers, exactly what the mesh snapshot's
+  /// `faceBytes` carry. NOT MEASURED: the O(faces) pass at finish (a scan's
+  /// mesh holds tens of thousands of triangles) and the classification
+  /// quality itself — both need a LiDAR phone.
+  private func snapshotMeshFaceClasses() -> [MeshFaceClass] {
+    var out: [MeshFaceClass] = []
+    out.reserveCapacity(meshAnchors.count * 1024)
+    for anchor in meshAnchors.values {
+      let geo = anchor.geometry
+      let fBuf = geo.faces
+      let faceCount = fBuf.count
+      guard faceCount > 0 else { continue }
+      // `classification` is declared nullable in some SDK revisions and
+      // non-nullable in others; the explicit annotation compiles either way.
+      let clsOpt: ARGeometrySource? = geo.classification
+      guard let clsBuf = clsOpt, clsBuf.count >= faceCount else { continue }
+      let vBuf = geo.vertices
+      let vCount = vBuf.count
+      guard vCount >= 3 else { continue }
+      let world = anchor.transform // anchor-space → world
+      let vBase = vBuf.buffer.contents().advanced(by: vBuf.offset)
+      let cBase = clsBuf.buffer.contents().advanced(by: clsBuf.offset)
+      let clsStride = clsBuf.stride
+      let perPrim = fBuf.indexCountPerPrimitive // 3: ARKit meshes are triangles
+      let bpi = fBuf.bytesPerIndex
+      let iBase = fBuf.buffer.contents()
+      out.reserveCapacity(out.count + faceCount)
+      for fi in 0..<faceCount {
+        var sumX: Float = 0, sumY: Float = 0, sumZ: Float = 0
+        var ok = true
+        for k in 0..<perPrim {
+          let vi: Int
+          switch bpi {
+          case 2:
+            vi = Int(iBase.advanced(by: (fi * perPrim + k) * 2)
+                       .assumingMemoryBound(to: UInt16.self).pointee)
+          case 4:
+            vi = Int(iBase.advanced(by: (fi * perPrim + k) * 4)
+                       .assumingMemoryBound(to: UInt32.self).pointee)
+          default:
+            vi = -1
+          }
+          guard vi >= 0, vi < vCount else { ok = false; break }
+          let v = vBase.advanced(by: vi * vBuf.stride)
+            .assumingMemoryBound(to: (Float, Float, Float).self).pointee
+          sumX += v.0; sumY += v.1; sumZ += v.2
+        }
+        guard ok else { continue }
+        let n = Float(perPrim)
+        let c = world * simd_float4(sumX / n, sumY / n, sumZ / n, 1)
+        let raw = cBase.advanced(by: fi * clsStride)
+          .assumingMemoryBound(to: Int64.self).pointee
+        out.append(MeshFaceClass(cx: c.x, cy: c.y, cz: c.z,
+                                 arClass: Int32(truncatingIfNeeded: raw)))
+      }
+    }
+    return out
+  }
+
   /// Take the result snapshot on the main thread (main thread only).
-  private func snapshotForResult() -> ResultSnapshot {
-    // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
+  private func snapshotForResult() -> ResultSnapshot {    // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
     // view that saw it), not just the last frame — so the entire space is colored,
     // not only the final field of view. Falls back to lastFrame if no keyframes.
     var samplers = keyframes
@@ -2027,8 +2094,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     var cloudOrigin: String? = nil
     if let fuser = voxelFuser {
       fusionQueue.sync {}
-      let fused = fuser.finish()
+      var fused = fuser.finish()
       if fused.pointCount > 0 {
+        // I-4 (contract section 3): every point gets the class of the
+        // nearest mesh-face centroid within 0.10 m — ARKit's scene
+        // reconstruction mesh, the SAME anchors the mesh blob below
+        // encodes. No anchor, no classification data, or no face within
+        // 0.10 m → 0 (the codes `finish()` already wrote). Main thread:
+        // snapshotMeshFaceClasses reads ARKit's metal buffers.
+        let pts: [(Float, Float, Float)] = (0..<fused.pointCount).map {
+          (fused.positions[$0 * 3], fused.positions[$0 * 3 + 1],
+           fused.positions[$0 * 3 + 2])
+        }
+        fused.classification = PointClassifier.classify(points: pts,
+                                                        faces: snapshotMeshFaceClasses(),
+                                                        radius: 0.10)
         cloudBlob = Data(encodeFusedStc1(fused))
         cloudOrigin = "fused-voxels"
       }
