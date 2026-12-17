@@ -925,6 +925,14 @@ do {
       harnessFail("face-class: contract codes of raw 1/2 wrong, want 32/2")
     }
     checks += 2
+    // The raw 6/7 mapping: ARMeshClassification raw 6 is .window → contract
+    // 35, raw 7 is .door → contract 34 (SDK header ARMeshGeometry.h; NOT
+    // MEASURED on a device — classification needs a LiDAR phone).
+    guard PointClassifier.contractCode(forARClass: 6) == 35,
+          PointClassifier.contractCode(forARClass: 7) == 34 else {
+      harnessFail("face-class: contract codes of raw 6/7 wrong, want 35/34")
+    }
+    checks += 2
   }
   print("harness face-class read: OK (\(checks) checks)")
 }
