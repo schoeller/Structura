@@ -206,12 +206,19 @@ class _ViewerScreenState extends State<ViewerScreen> {
     // calibration that moves the mesh but leaves the plane outlines behind
     // would make the two structural products disagree. [Scan.scaledBy]
     // owns the rule: the shared mesh/cloud positions buffer of today's
-    // mesh-derived clouds is scaled ONCE, not once per consumer.
+    // mesh-derived clouds is scaled ONCE, not once per consumer. The fitted
+    // objects are in metres of the fit (offset, centroid, outline) and are
+    // scaled with the geometry by the same call, so the export-time claims
+    // and exports tested against the scaled cloud keep holding away from
+    // the origin too.
     final scaled = _scan.scaledBy(factor);
     setState(() {
       _scan.mesh = scaled.mesh;
       _scan.pointCloud = scaled.pointCloud;
       _scan.planes = scaled.planes;
+      // The fitted objects scale with the geometry, by the same scaledBy
+      // call (null stays null):
+      _scan.primitives = scaled.primitives;
       _scan.calibration = ScanCalibration(
         referenceMeters: reference,
         measuredMeters: measured,
