@@ -2429,6 +2429,11 @@ class _CaptureScreenState extends State<CaptureScreen>
         preset: preset,
         mesh: s.mesh,
         pointCloud: s.pointCloud,
+        // The native cloud's provenance must survive this copy: for
+        // `fused-voxels` the processing pass KEEPS this cloud (it does not
+        // rebuild it from the mesh), and a lost origin would silently
+        // downgrade the scan to the inferred statement.
+        pointCloudOrigin: s.pointCloudOrigin,
         name: s.name,
         gravityAligned: s.gravityAligned,
         geo: s.geo,
