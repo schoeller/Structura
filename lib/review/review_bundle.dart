@@ -118,7 +118,8 @@ Future<Uint8List> buildReviewBundle(
     final cloudNote = missingCloud != null && !missingCloud.isEmpty
         ? (scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels
             ? ' (a point cloud of ${missingCloud.count} points exists and is '
-                'included as points.ply)'
+                'written as points.ply — unless its encoding fails, in which '
+                'case points.ply is listed below as not encoded)'
             : ' (a point cloud of ${missingCloud.count} points exists; bundles '
                 'carry the mesh only)')
         : '';
@@ -130,14 +131,21 @@ Future<Uint8List> buildReviewBundle(
   // ── points.ply — only for a `fused-voxels` scan ───────────────────────────
   // Decision (CONTRACT v2 section 1, "points are the scan"): the bundle
   // carries the geometry that IS the scan. For a `fused-voxels` scan the
-  // plugin's points are that geometry and are never equal to the mesh's
-  // vertices, so they travel beside mesh.ply — written by the SAME PLY
-  // cloud encoder the point export uses, no second writer. For every other
-  // origin the saved cloud IS the mesh's vertex array (`cloudFromMesh`,
+  // plugin's points are that geometry — on iOS never the mesh's vertices;
+  // on Android they ARE the Surface Nets vertices, so the cloud and the
+  // mesh can hold the same positions there (CONTRACT §1). They travel
+  // beside mesh.ply — written by the SAME PLY cloud encoder the point
+  // export uses, no second writer; when the encode throws, points.ply is
+  // listed under what could not be encoded (the catch below), never
+  // silently dropped. For a meshed scan of the OTHER origins the saved
+  // cloud is the vertex array the mesh pass derived (`cloudFromMesh`,
   // lib/mesh/scan_processor.dart), so mesh.ply already carries it and a
   // points.ply would duplicate the mesh — it is not written, and these
-  // bundles stay byte-for-byte today's shape. `primitives.json` is
-  // unaffected: it declares the mesh pass it counts.
+  // bundles stay byte-for-byte today's shape. A scan without a mesh never
+  // reaches that argument: its cloud rides points.ply only when the origin
+  // is `fused-voxels` (see the omitted-mesh note above for the other
+  // origins). `primitives.json` is unaffected: it declares the mesh pass
+  // it counts.
   final scanCloud = scan.pointCloud;
   if (scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels &&
       scanCloud != null &&
