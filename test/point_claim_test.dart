@@ -424,12 +424,12 @@ void main() {
       for (var i = 0; i < 6; i++) {
         expect(sp[i], closeTo(probes[i] * 2, 1e-5),
             reason: 'scaled position $i must be exactly twice the original '
-                'to f32 precision');
+                'to f32 precision',);
       }
       expect(scaled.primitives!.single.d, 20);
       final after = claimPlaneClasses(scaled);
       expect(claimedIndices(after), [0, 1],
-          reason: 'the calibrated claim must find the same points');
+          reason: 'the calibrated claim must find the same points',);
       expect(after!.pointClass, [32, 32]);
 
       // The regression this closes: with the objects left unscaled (the
@@ -439,7 +439,7 @@ void main() {
       final missed = claimPlaneClasses(stale);
       expect(claimedIndices(missed), isEmpty,
           reason: 'without scaling the primitives, the claim misses away '
-              'from the origin — exactly the bug this fixes');
+              'from the origin — exactly the bug this fixes',);
     });
 
     test('a scan without primitives scales without gaining any', () {

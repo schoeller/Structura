@@ -1089,7 +1089,7 @@ class ScanStore {
   /// file names only — [list] reads `scan.json` and skips everything else,
   /// [load] reads its files by name — so a leftover temp file is ignored.
   static Future<void> writeAtomically(File target, String contents) async {
-    final tmp = File('${target.path}.${pid}.${_tmpSerial++}$_tmpSuffix');
+    final tmp = File('${target.path}.$pid.${_tmpSerial++}$_tmpSuffix');
     try {
       await tmp.writeAsString(contents, flush: true);
       await tmp.rename(target.path);
