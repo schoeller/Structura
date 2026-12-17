@@ -208,6 +208,11 @@ class CaptureChannel {
   /// live object fitting (Phase 2: native streams decimated point snapshots
   /// ~1 Hz; Dart refits planes live) — same rule, sent ONLY when non-null;
   /// the native side then adds the `live*` keys to progress events.
+  /// [recordSmoothedDepth] (iOS) / [recordFullDepth] (Android) turn on the
+  /// second-depth recording of CONTRACT v2 (STR1 v6's second-depth section)
+  /// — one Details-panel switch picks the platform's key; each travels ONLY
+  /// when requested (default off = the native default), so flag-off
+  /// captures keep the exact wire of today.
   Future<void> start({
     required CaptureMode mode,
     double? voxelSizeMeters,
@@ -218,6 +223,8 @@ class CaptureChannel {
     bool? flatWalls,
     bool? distanceWeight,
     bool? liveVectorize,
+    bool? recordSmoothedDepth,
+    bool? recordFullDepth,
   }) {
     if (simulate) return Future<void>.value();
     return _method.invokeMethod('start', {
@@ -230,6 +237,13 @@ class CaptureChannel {
       if (flatWalls != null) 'flatWalls': flatWalls,
       if (distanceWeight != null) 'distanceWeight': distanceWeight,
       if (liveVectorize != null) 'liveVectorize': liveVectorize,
+      // The second-depth recording of CONTRACT v2 (item D-1e): iOS records
+      // its SMOOTHED depth (`recordSmoothedDepth`, STR1 v6 second-depth
+      // section), Android the FULL depth image (`recordFullDepth`). Each key
+      // travels ONLY when requested (default off = the native default), so
+      // flag-off captures keep the exact wire of today.
+      if (recordSmoothedDepth != null) 'recordSmoothedDepth': recordSmoothedDepth,
+      if (recordFullDepth != null) 'recordFullDepth': recordFullDepth,
     });
   }
 

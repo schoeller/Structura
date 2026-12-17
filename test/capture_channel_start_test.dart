@@ -85,4 +85,32 @@ void main() {
     // An explicit false still travels (the native side treats it like off).
     expect(args['flatWalls'], isFalse);
   });
+
+  test('the second-depth keys travel only when the caller passes them',
+      () async {
+    // Default: NEITHER key is present — the exact wire of every capture
+    // made before the switch existed (CONTRACT v2 D-1e, default off).
+    await CaptureChannel.instance.start(mode: CaptureMode.room);
+    var args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args.containsKey('recordSmoothedDepth'), isFalse);
+    expect(args.containsKey('recordFullDepth'), isFalse);
+
+    calls.clear();
+    await CaptureChannel.instance.start(
+      mode: CaptureMode.room,
+      recordSmoothedDepth: true, // iOS's key
+    );
+    args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args['recordSmoothedDepth'], isTrue);
+    expect(args.containsKey('recordFullDepth'), isFalse);
+
+    calls.clear();
+    await CaptureChannel.instance.start(
+      mode: CaptureMode.room,
+      recordFullDepth: true, // Android's key
+    );
+    args = calls.single.arguments! as Map<Object?, Object?>;
+    expect(args['recordFullDepth'], isTrue);
+    expect(args.containsKey('recordSmoothedDepth'), isFalse);
+  });
 }

@@ -723,6 +723,30 @@ class _CaptureScreenState extends State<CaptureScreen>
   bool get _pointOcclusionAvailable =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
+  /// Whether captures record the SECOND depth map (CONTRACT v2 items D-1e /
+  /// D-2): the user's persisted choice, loaded in [_prepare] and read at
+  /// every start — iOS sends `recordSmoothedDepth`, Android `recordFullDepth`
+  /// (the platform decides the key; both default off natively). Unlike the
+  /// view switches this is a start ARGUMENT: a mid-capture flip persists for
+  /// the NEXT capture and cannot change the running session's recording.
+  bool _recordSecondDepth = false;
+
+  /// The second-depth switch exists on the capture platforms — iOS and
+  /// Android (both plugins can honour their key; the same !kIsWeb gate as
+  /// the other persisted switches).
+  bool get _recordSecondDepthAvailable =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  /// Which start key carries the second-depth recording on THIS platform:
+  /// iOS reads its smoothed depth (`recordSmoothedDepth`, ARKit's
+  /// `smoothedSceneDepth`); everything that is not Android gets that key
+  /// (the capture platforms are iOS and Android only — see
+  /// [_recordSecondDepthAvailable]).
+  bool get _secondDepthUsesSmoothedKey =>
+      defaultTargetPlatform != TargetPlatform.android;
+
   /// One calm hint over the neutral background: shown only while the camera
   /// image is hidden (the Details switch, default OFF) and nothing has been
   /// measured yet (no frame integrated, no geometry in the field) — the plain
@@ -1027,11 +1051,13 @@ class _CaptureScreenState extends State<CaptureScreen>
       ScanStore.pointOcclusionEnabled(),
       ScanStore.cameraImageEnabled(),
       ScanStore.colourNeutraliseEnabled(),
+      ScanStore.recordSecondDepthEnabled(),
     ]);
     _liveSurfacePreview = previewSettings[0];
     _pointOcclusion = previewSettings[1];
     _showCamera = previewSettings[2];
     _colourNeutralise = previewSettings[3];
+    _recordSecondDepth = previewSettings[4];
     if (!mounted) return;
     final preset = widget.preset;
     if (preset != null) {
@@ -1213,6 +1239,13 @@ class _CaptureScreenState extends State<CaptureScreen>
         // switch existed); an explicit OFF travels as `distanceWeight:
         // false` — the exact pre-weight integration (DECISIONS.md R32).
         distanceWeight: _distanceWeight ? null : false,
+        // The second-depth recording (CONTRACT v2 D-1e): the platform's key
+        // travels ONLY when the switch is on — off is the native default,
+        // so flag-off captures keep the exact wire of today.
+        recordSmoothedDepth:
+            _recordSecondDepth && _secondDepthUsesSmoothedKey ? true : null,
+        recordFullDepth:
+            _recordSecondDepth && !_secondDepthUsesSmoothedKey ? true : null,
       );
     } catch (e) {
       if (!mounted) return;
@@ -1342,6 +1375,22 @@ class _CaptureScreenState extends State<CaptureScreen>
     }
     if (!mounted) return;
     await _channel.setPointOcclusion(on);
+  }
+
+  /// Flip the second-depth recording (the Details-panel switch, CONTRACT v2
+  /// items D-1e / D-2): persist the choice for future sessions. Unlike the
+  /// view switches there is NO live channel call — the flag is a start
+  /// argument the native side reads once, so the flip takes effect at the
+  /// next capture (the switch's subtitle says exactly that). A failed
+  /// settings write must never disturb the live capture; the in-session
+  /// flag below is applied regardless.
+  Future<void> _setRecordSecondDepth(bool on) async {
+    setState(() => _recordSecondDepth = on);
+    try {
+      await ScanStore.setRecordSecondDepthEnabled(on);
+    } catch (_) {
+      // Keep capture running; the persisted choice just stays stale.
+    }
   }
 
   /// Position + heading for the geotag, only when the user opted in. Any
@@ -2999,6 +3048,9 @@ class _CaptureScreenState extends State<CaptureScreen>
                           pointOcclusion: _pointOcclusion,
                           pointOcclusionAvailable: _pointOcclusionAvailable,
                           onPointOcclusion: _setPointOcclusion,
+                          recordSecondDepth: _recordSecondDepth,
+                          recordSecondDepthAvailable: _recordSecondDepthAvailable,
+                          onRecordSecondDepth: _setRecordSecondDepth,
                           appliedConfig: _appliedConfig,
                           integrationMode: _integrationMode,
                           rawStatus: _status,
@@ -3683,6 +3735,9 @@ class _DetailsPanel extends StatelessWidget {
     required this.pointOcclusion,
     required this.pointOcclusionAvailable,
     required this.onPointOcclusion,
+    required this.recordSecondDepth,
+    required this.recordSecondDepthAvailable,
+    required this.onRecordSecondDepth,
     this.appliedConfig,
     this.integrationMode,
     this.rawStatus,
@@ -3728,6 +3783,16 @@ class _DetailsPanel extends StatelessWidget {
   final bool pointOcclusion;
   final bool pointOcclusionAvailable;
   final ValueChanged<bool> onPointOcclusion;
+
+  /// Whether captures record the SECOND depth map (CONTRACT v2 items D-1e /
+  /// D-2: iOS `recordSmoothedDepth`, Android `recordFullDepth` — one switch,
+  /// the platform picks the key), whether the switch is offered at all (the
+  /// capture platforms), and its toggle. A start ARGUMENT: the flip
+  /// persists and takes effect at the NEXT capture, not in the running
+  /// session.
+  final bool recordSecondDepth;
+  final bool recordSecondDepthAvailable;
+  final ValueChanged<bool> onRecordSecondDepth;
 
   /// The native values ACTUALLY applied at start (mode/voxel/depth/record).
   final String? appliedConfig;
@@ -3932,6 +3997,29 @@ class _DetailsPanel extends StatelessWidget {
                       'Fades scanned points where the phone measures a '
                       'nearer surface in front of them. Off by default; '
                       'points stay visible wherever the depth is uncertain.',
+                      style: TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ),
+                ),
+              // The second-depth recording switch (CONTRACT v2 D-1e/D-2): a
+              // start argument, so the flip persists and takes effect at the
+              // NEXT capture — the subtitle states exactly that.
+              if (recordSecondDepthAvailable)
+                SizedBox(
+                  width: double.infinity,
+                  child: SwitchListTile(
+                    value: recordSecondDepth,
+                    onChanged: onRecordSecondDepth,
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Record second depth map',
+                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                    subtitle: const Text(
+                      'Also records the platform\'s second depth image into '
+                      'the recording file, for replay experiments. Off by '
+                      'default; takes effect on the next capture.',
                       style: TextStyle(color: Colors.white38, fontSize: 11),
                     ),
                   ),

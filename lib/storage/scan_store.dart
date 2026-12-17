@@ -918,6 +918,35 @@ class ScanStore {
     await f.writeAsString(json.encode(j), flush: true);
   }
 
+  /// Whether captures record the SECOND depth map (CONTRACT v2 items D-1e /
+  /// D-2: iOS its smoothed `sceneDepth`, Android the full depth image — one
+  /// Details-panel switch for both, sent to `start` as
+  /// `recordSmoothedDepth` / `recordFullDepth`). Default FALSE — the native
+  /// default either way, so a missing or corrupt settings file must never
+  /// turn the extra recording on.
+  static Future<bool> recordSecondDepthEnabled() async {
+    try {
+      final f = await _settingsFile();
+      if (!await f.exists()) return false;
+      final j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      return j['recordSecondDepth'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setRecordSecondDepthEnabled(bool enabled) async {
+    final f = await _settingsFile();
+    Map<String, dynamic> j = {};
+    if (await f.exists()) {
+      try {
+        j = json.decode(await f.readAsString()) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    j['recordSecondDepth'] = enabled;
+    await f.writeAsString(json.encode(j), flush: true);
+  }
+
   /// Whether NEW scans get their saved vertex colours neutralised (the
   /// measured warm cast cancelled — an ESTIMATE, see
   /// lib/mesh/colour_neutralise.dart). Default FALSE — the owner decision is
