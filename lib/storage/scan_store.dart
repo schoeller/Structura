@@ -135,7 +135,74 @@ class ScanStore {
       // no thumbnail this time; the list shows a placeholder
     }
 
-    // metadata (last, so its presence means the scan is complete)
+    // GeoJSON sidecar for geotagged scans (lon, lat, alt — RFC 7946 order)
+    if (scan.geo != null) {
+      final g = scan.geo!;
+      final geojson = {
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [g.longitude, g.latitude, g.altitude],
+        },
+        'properties': {
+          'name': scan.name,
+          'capturedAt': g.capturedAt.toIso8601String(),
+          'horizontalAccuracyMeters': g.horizontalAccuracy,
+          'headingDegrees': g.headingDegrees,
+        },
+      };
+      await File(p.join(dir.path, 'scan.geojson'))
+          .writeAsString(json.encode(geojson), flush: true);
+    }
+
+    // Vectorize sidecar: the fitted plane objects (flag ON only — a scan
+    // without fit objects never writes the file, so old scans stay
+    // byte-identical on disk). The header facts are derived from the scan's
+    // own state (see persistence.dart): fittedMesh follows the straighten
+    // record, the voxel size the diagnostics' capture setting, and the
+    // point counts the mesh itself — re-saves after straightening / road
+    // tagging therefore update the envelope while keeping the objects.
+    // Written ATOMICALLY and BEFORE scan.json (the completeness marker —
+    // its presence must mean every other file of this save is in place):
+    // a load running DURING this save then sees either the previous
+    // sidecar or the new one, never a truncated file (which would decode
+    // as "no objects") and never a present scan.json with the sidecar
+    // still missing — the CI flake at test/vectorize_phase1_test.dart:832
+    // was exactly that torn read of a save in flight.
+    final primitives = scan.primitives;
+    if (primitives != null && primitives.isNotEmpty) {
+      final vertexCount = scan.mesh.vertexCount;
+      await writeAtomically(
+        File(p.join(dir.path, primitivesFileName)),
+        encodePrimitivesJson(
+          objects: primitives,
+          fittedMesh: fittedMeshForScan(scan),
+          voxelSizeMeters: voxelSizeFromDiagnosticsJson(scan.diagnosticsJson),
+          pointCount: vertexCount,
+          unclaimedPointCount: unclaimedPointCountFor(primitives, vertexCount),
+        ),
+      );
+    } else {
+      // No objects this save → no sidecar may survive either: a stale
+      // primitives.json from an earlier save would resurrect deleted
+      // objects on the next load (the sidecar is the object model's single
+      // source of truth). Best-effort delete, like every other cleanup —
+      // and still before scan.json, so a torn read of this save cannot
+      // pair new metadata with a resurrected stale sidecar either.
+      final stale = File(p.join(dir.path, primitivesFileName));
+      if (await stale.exists()) {
+        try {
+          await stale.delete();
+        } catch (e) {
+          if (kDebugMode) {
+            debugPrint('StructuraStore: stale sidecar delete failed: $e');
+          }
+        }
+      }
+    }
+
+    // metadata (last, so its presence means the scan is complete — every
+    // geometry, thumbnail and sidecar file above is already in place)
     final m = scan.mesh;
     final bbox = m.isEmpty
         ? (scan.pointCloud == null || scan.pointCloud!.isEmpty
@@ -201,42 +268,6 @@ class ScanStore {
           .writeAsString(json.encode(geojson), flush: true);
     }
 
-    // Vectorize sidecar: the fitted plane objects (flag ON only — a scan
-    // without fit objects never writes the file, so old scans stay
-    // byte-identical on disk). The header facts are derived from the scan's
-    // own state (see persistence.dart): fittedMesh follows the straighten
-    // record, the voxel size the diagnostics' capture setting, and the
-    // point counts the mesh itself — re-saves after straightening / road
-    // tagging therefore update the envelope while keeping the objects.
-    final primitives = scan.primitives;
-    if (primitives != null && primitives.isNotEmpty) {
-      final vertexCount = scan.mesh.vertexCount;
-      await File(p.join(dir.path, primitivesFileName)).writeAsString(
-        encodePrimitivesJson(
-          objects: primitives,
-          fittedMesh: fittedMeshForScan(scan),
-          voxelSizeMeters: voxelSizeFromDiagnosticsJson(scan.diagnosticsJson),
-          pointCount: vertexCount,
-          unclaimedPointCount: unclaimedPointCountFor(primitives, vertexCount),
-        ),
-        flush: true,
-      );
-    } else {
-      // No objects this save → no sidecar may survive either: a stale
-      // primitives.json from an earlier save would resurrect deleted
-      // objects on the next load (the sidecar is the object model's single
-      // source of truth). Best-effort delete, like every other cleanup.
-      final stale = File(p.join(dir.path, primitivesFileName));
-      if (await stale.exists()) {
-        try {
-          await stale.delete();
-        } catch (e) {
-          if (kDebugMode) {
-            debugPrint('StructuraStore: stale sidecar delete failed: $e');
-          }
-        }
-      }
-    }
     return dir.path;
   }
 
