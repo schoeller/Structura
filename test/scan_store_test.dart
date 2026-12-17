@@ -505,7 +505,7 @@ void main() {
 
     test('several unawaited saves while load() hammers: no throw, every '
         'field complete or absent, the disk ends on the last save', () async {
-      final id = 'race-1';
+      const id = 'race-1';
       final first = makeScan(id: id);
       await ScanStore.save(first); // a complete state before the race
       final last = makeBigScan(id: id);
@@ -534,7 +534,7 @@ void main() {
         final m = loaded.mesh;
         if (m.positions.isEmpty) {
           expect(m.indices, isEmpty,
-              reason: 'an absent mesh is empty everywhere — never partial');
+              reason: 'an absent mesh is empty everywhere — never partial',);
         } else {
           expect(
             sameMeshBytes(m, last.mesh) || sameMeshBytes(m, first.mesh),
@@ -546,11 +546,16 @@ void main() {
         }
         final c = loaded.pointCloud;
         if (c != null && !c.isEmpty) {
+          final cloudComplete = sameBytes(
+                MeshCodec.encodeCloud(c),
+                MeshCodec.encodeCloud(last.pointCloud!),
+              ) ||
+              sameBytes(
+                MeshCodec.encodeCloud(c),
+                MeshCodec.encodeCloud(first.pointCloud!),
+              );
           expect(
-            sameBytes(MeshCodec.encodeCloud(c),
-                    MeshCodec.encodeCloud(last.pointCloud!)) ||
-                sameBytes(MeshCodec.encodeCloud(c),
-                    MeshCodec.encodeCloud(first.pointCloud!)),
+            cloudComplete,
             isTrue,
             reason: 'a present cloud must be ONE COMPLETE state — the '
                 'pre-race one or the final one (load $i)',
