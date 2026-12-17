@@ -2053,7 +2053,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       // `classification` is declared nullable in some SDK revisions and
       // non-nullable in others; the explicit annotation compiles either way.
       let clsOpt: ARGeometrySource? = geo.classification
-      guard let clsBuf = clsOpt, clsBuf.count >= faceCount else { continue }
+      guard let clsBuf = clsOpt, clsBuf.count >= faceCount, clsBuf.stride > 0,
+            clsBuf.buffer.length >= clsBuf.offset + clsBuf.stride * clsBuf.count else { continue }
       let vBuf = geo.vertices
       let vCount = vBuf.count
       guard vCount >= 3 else { continue }
