@@ -888,9 +888,9 @@ do {
     // it (2 at face 2, 7 at face 4). The old 8-byte little-endian read at
     // stride 1 would start at byte 3 of this 9-byte array and run one byte
     // PAST it — undefined behaviour, not a folded value. The in-bounds fold
-    // is face 1 (checked above): bytes 1–8 read as one little-endian
-    // integer, 0x0300000700020001, which is not 1. The one-byte read
-    // answers exactly the face's own byte.
+    // is face 1 (its one-byte read is checked above): bytes 1–8 are one
+    // little-endian integer, 0x0300000007000201, which is not 1. The
+    // one-byte read answers exactly the face's own byte.
     guard read(3) == 0 else {
       harnessFail("face-class: face 3 reads \(String(describing: read(3))), want 0")
     }
@@ -902,8 +902,8 @@ do {
     }
     checks += 1
     // A layout that is not one 1-byte component per vector → nil (the
-    // plugin then skips the anchor's faces; no phone has reported such a
-    // layout yet).
+    // plugin then skips that one face — every face of such an anchor
+    // alike; no phone has reported such a layout yet).
     guard read(0, bpc: 8) == nil else {
       harnessFail("face-class: bytesPerComponent 8 must give nil")
     }
