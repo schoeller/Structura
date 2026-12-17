@@ -232,7 +232,18 @@ fun parseReplayOverrides(args: Map<String, Any?>): ReplayOverrides {
 
     fun num(key: String): Float? = when (val v = args[key]) {
         null -> null
-        is Number -> v.toFloat()
+        is Number -> v.toFloat().also { f ->
+            // NaN and ±Infinity are refused here, at the one choke point
+            // every float override passes: downstream the typed requires
+            // stop them only PARTLY — +Infinity slips past every `>=`/`>`
+            // gate (maxWeight silently disables the weight cap; the edge
+            // thresholds and the distance-weight band go degenerate) and
+            // writes bare `Infinity` into the settings JSON (invalid JSON
+            // in the report), while NaN is stopped only by a require whose
+            // message names no key. A replay argument must be a real
+            // physical value, never a non-finite float.
+            if (!f.isFinite()) throw ReplayArgsException("$key must be a finite number: $v")
+        }
         else -> throw ReplayArgsException("$key must be a number: $v")
     }
 
