@@ -16,8 +16,9 @@ import 'scan_processor.dart' show cloudFromMesh;
 ///     straightened mesh (indices/colours preserved), the adjusted planes
 ///     (so the report's measurements describe the mesh that ships), a
 ///     re-derived point cloud — except on a `fused-voxels` scan, whose
-///     plugin points are the scan's geometry and travel through untouched
-///     (CONTRACT v2 section 1; the snap is non-rigid and mesh-only) — and
+///     plugin points ARE the scan's geometry (CONTRACT v2 section 1): they
+///     follow the snap through the SAME per-position rule as the mesh's
+///     vertices and keep every per-point array and their origin — and
 ///     the straighten metrics merged into [Scan.processMetricsJson] (`straightened`, `straightenedVertices`,
 ///     `straightenedMaxDisplacementMeters`) next to the original processing
 ///     counts. Every other field — loop, calibration, diagnostics, the raw
@@ -44,11 +45,18 @@ const String planeSourceFitted = 'fitted';
 /// Plane-source value written when the detected planes drove the pass.
 const String planeSourceDetected = 'detected';
 
-/// Written into processMetricsJson (`true`) ONLY for a `fused-voxels` scan
-/// (CONTRACT v2 section 1): the snap is a non-rigid, mesh-only rewrite, so
-/// the scan's plugin points travel through the pass UNCHANGED and the
-/// metrics say so. Every other scan re-derives its cloud from the
-/// straightened mesh and carries NO such key (today's output unchanged).
+/// Written ONLY for a `fused-voxels` scan (CONTRACT v2 section 1): how many
+/// of the scan's own plugin points the snap moved, and how far the worst one
+/// moved (metres). Every other scan re-derives its cloud from the
+/// straightened mesh — its cloud positions ARE mesh vertices, already
+/// counted in `straightenedVertices` — and carries NO such keys. The key
+/// below is #57's obsolete predecessor ("the points were left as captured"):
+/// no longer written by any pass, but every pass REMOVES it from the metrics
+/// it merges, so a re-straightened scan cannot keep advertising behaviour
+/// that no longer exists.
+const String straightenedPointsKey = 'straightenedPoints';
+const String straightenedPointsMaxDisplacementKey =
+    'straightenedPointsMaxDisplacement';
 const String straightenedPointsUnchangedKey = 'straightenedPointsUnchanged';
 
 /// Why "Straighten walls" is unavailable for [scan], or null when the scan
@@ -75,13 +83,17 @@ String? straightenDisabledReason(Scan scan) {
 /// today's behaviour: the detected planes drive the pass and are replaced by
 /// the adjusted ones. The source is recorded in the straighten metrics.
 ///
-/// Point-cloud policy: the snap is a NON-RIGID, per-vertex rewrite of the
-/// MESH's vertices (regularize.dart moves each inlier vertex onto its
-/// plane) — there is no single transform the points could follow. A
-/// `fused-voxels` scan (CONTRACT v2 section 1, "points are the scan")
-/// therefore keeps its plugin points, arrays and origin VERBATIM: the pass
-/// straightens only the by-product mesh. Every other scan is re-derived
-/// from the straightened mesh exactly as today.
+/// Point-cloud policy: the snap is a NON-RIGID, per-position rewrite, so
+/// there is no single transform a cloud could follow — instead both of a
+/// scan's geometry products go through the same rule. A `fused-voxels`
+/// scan (CONTRACT v2 section 1, "points are the scan") puts its plugin
+/// points through the snap itself: [regularizeRoom]'s `extraPositions` —
+/// the same rule, the same straightened planes as the mesh's vertices —
+/// and the returned cloud carries the snapped positions with the SAME
+/// colours, confidence, sample counts, classes and `fused-voxels` origin
+/// (never rebuilt from the mesh). Every other scan's cloud is re-derived
+/// from the straightened mesh exactly as today — its cloud positions ARE
+/// the mesh's vertices, already counted in the vertex metrics.
 ///
 /// Pure: reads [scan], builds a new one. The effective options are [o] with
 /// `gravityAligned` forced to the scan's own flag — making walls vertical
@@ -90,14 +102,15 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
   if (straightenDisabledReason(scan) != null) return scan;
   final fitted = scan.primitives;
   final useFitted = fitted != null && fitted.isNotEmpty;
+  final pointsAreTheScan =
+      scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels;
   final r = regularizeRoom(
     scan.mesh,
     scan.planes,
     _withGravity(o, scan.gravityAligned),
     fittedObjects: useFitted ? fitted : null,
+    extraPositions: pointsAreTheScan ? scan.pointCloud?.positions : null,
   );
-  final pointsAreTheScan =
-      scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels;
   return Scan(
     id: scan.id,
     createdAt: scan.createdAt,
@@ -105,11 +118,13 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
     preset: scan.preset,
     name: scan.name,
     gravityAligned: scan.gravityAligned,
-    pointCloud: pointsAreTheScan ? scan.pointCloud : cloudFromMesh(r.mesh),
+    pointCloud: pointsAreTheScan
+        ? scan.pointCloud?.copyWith(positions: r.extraPositions)
+        : cloudFromMesh(r.mesh),
     // Same honesty as ScanProcessor.process: the cloud that ships with a
     // straightened scan is the (straightened) mesh's vertices — unless the
     // scan's points are the scan itself (`fused-voxels`), which travel
-    // through untouched with their origin statement.
+    // through the snap with their origin statement and per-point arrays.
     pointCloudOrigin: pointsAreTheScan
         ? PointCloudOrigin.fusedVoxels
         : PointCloudOrigin.processedMesh,
@@ -125,7 +140,7 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
         scan.processMetricsJson,
         r,
         useFitted ? planeSourceFitted : planeSourceDetected,
-        pointsUnchanged: pointsAreTheScan,
+        pointsAreTheScan: pointsAreTheScan,
       ),
     ),
     // The fitted objects and the straightened mesh agree by construction —
@@ -144,7 +159,8 @@ class StraightenMetrics {
     required this.movedVertices,
     required this.maxDisplacementMeters,
     required this.planeSource,
-    this.pointsUnchanged = false,
+    this.straightenedPoints,
+    this.straightenedPointsMaxDisplacementMeters,
   });
 
   /// Vertices snapped onto a straightened plane ([RegularizeVerb.snap]).
@@ -158,10 +174,13 @@ class StraightenMetrics {
   /// ([planeSourceDetected]).
   final String planeSource;
 
-  /// True ONLY for a `fused-voxels` scan: the plugin points are the scan's
-  /// geometry (CONTRACT v2 section 1) and the mesh-only snap left them
-  /// verbatim — the result message states it. False otherwise.
-  final bool pointsUnchanged;
+  /// A `fused-voxels` scan only (CONTRACT v2 section 1): how many of the
+  /// scan's own plugin points the snap moved, and the largest point
+  /// displacement (metres). Null for every other scan — their clouds are
+  /// re-derived from the straightened mesh, so their point movements ARE
+  /// [movedVertices] / [maxDisplacementMeters].
+  final int? straightenedPoints;
+  final double? straightenedPointsMaxDisplacementMeters;
 }
 
 /// Reads [straightenMetricsOf] back out of a scan's processMetricsJson —
@@ -184,7 +203,15 @@ StraightenMetrics? straightenMetricsOf(Scan scan) {
           decoded[straightenedPlaneSourceKey] is String
               ? decoded[straightenedPlaneSourceKey] as String
               : planeSourceDetected,
-      pointsUnchanged: decoded[straightenedPointsUnchangedKey] == true,
+      straightenedPoints:
+          decoded[straightenedPointsKey] is num
+              ? (decoded[straightenedPointsKey] as num).toInt()
+              : null,
+      straightenedPointsMaxDisplacementMeters:
+          decoded[straightenedPointsMaxDisplacementKey] is num
+              ? (decoded[straightenedPointsMaxDisplacementKey] as num)
+                  .toDouble()
+              : null,
     );
   } catch (_) {
     return null;
@@ -207,14 +234,18 @@ RegularizeOptions _withGravity(RegularizeOptions o, bool gravityAligned) =>
 /// Keep the original processing counts and ADD the straighten record — the
 /// audit trail must show both what processing did and what straightening did
 /// after it. A corrupt prior JSON starts a fresh map instead of throwing.
-/// [planeSource] records which snap targets drove the pass. [pointsUnchanged]
-/// adds [straightenedPointsUnchangedKey] ONLY for a `fused-voxels` scan —
-/// every other scan's metrics stay byte-for-byte today's shape.
+/// [planeSource] records which snap targets drove the pass.
+/// [pointsAreTheScan] (a `fused-voxels` scan) adds
+/// [straightenedPointsKey] / [straightenedPointsMaxDisplacementKey] — the
+/// scan's own points moved under the snap and the metrics say how. Every
+/// other scan's metrics stay byte-for-byte today's shape, and ALL scans
+/// lose the stale [straightenedPointsUnchangedKey] if a prior pass wrote
+/// it: the behaviour it described (#57: mesh-only snap) is gone.
 Map<String, dynamic> _mergeMetrics(
   String? priorJson,
   RegularizeResult r,
   String planeSource, {
-  required bool pointsUnchanged,
+  required bool pointsAreTheScan,
 }) {
   Map<String, dynamic> merged = {};
   if (priorJson != null) {
@@ -229,6 +260,11 @@ Map<String, dynamic> _mergeMetrics(
   merged[straightenedVerticesKey] = r.movedVertices;
   merged[straightenedMaxDisplacementKey] = r.maxDisplacementMeters;
   merged[straightenedPlaneSourceKey] = planeSource;
-  if (pointsUnchanged) merged[straightenedPointsUnchangedKey] = true;
+  merged.remove(straightenedPointsUnchangedKey);
+  if (pointsAreTheScan) {
+    merged[straightenedPointsKey] = r.movedExtraPoints;
+    merged[straightenedPointsMaxDisplacementKey] =
+        r.maxExtraDisplacementMeters;
+  }
   return merged;
 }

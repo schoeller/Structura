@@ -173,6 +173,9 @@ class RegularizeResult {
     required this.verbs,
     required this.movedVertices,
     required this.maxDisplacementMeters,
+    this.extraPositions,
+    this.movedExtraPoints = 0,
+    this.maxExtraDisplacementMeters = 0.0,
   });
 
   /// New mesh: fresh positions (snapped), copied indices/colours; normals are
@@ -194,6 +197,20 @@ class RegularizeResult {
 
   /// Largest Euclidean displacement of any moved vertex (metres).
   final double maxDisplacementMeters;
+
+  /// The snapped copy of [regularizeRoom]'s `extraPositions` (the scan's own
+  /// points, e.g. a `fused-voxels` cloud): same length, same order, the
+  /// SAME per-position snap rule as the mesh's vertices, applied with the
+  /// same straightened planes. Null when no extra positions were given
+  /// (every call of today's callers).
+  final Float32List? extraPositions;
+
+  /// How many of the [extraPositions] moved. 0 when none were given.
+  final int movedExtraPoints;
+
+  /// Largest Euclidean displacement of any moved extra point (metres).
+  /// 0.0 when none were given.
+  final double maxExtraDisplacementMeters;
 }
 
 /// The orientation split between VERTICAL and horizontal converted planes:
@@ -302,11 +319,22 @@ List<ScanPlaneInfo> scanPlanesFromObjects(List<PrimitiveObject> objects) {
 /// outline as the polygon, centre = the outline's area centroid) and the same
 /// pipeline runs unchanged over the converted planes. [RegularizeResult
 /// .adjustedPlanes] then describes the converted/straightened planes.
+///
+/// [extraPositions] — 3 floats per point — lets the caller put additional
+/// positions (a scan's own point cloud, e.g. a `fused-voxels` scan's plugin
+/// points) through the SAME snap rule as the mesh's vertices, with the SAME
+/// straightened planes: step 6 runs over them AFTER the mesh pass, while
+/// steps 2 and 5 (eligibility, headings, median offsets) keep reading MESH
+/// vertices only. The snapped copy and its counts come back on
+/// [RegularizeResult.extraPositions] / `.movedExtraPoints` /
+/// `.maxExtraDisplacementMeters`. Without [extraPositions] the result is
+/// byte-for-byte the pass without it.
 RegularizeResult regularizeRoom(
   MeshData mesh,
   List<ScanPlaneInfo> planes,
   RegularizeOptions o, {
   List<PrimitiveObject>? fittedObjects,
+  Float32List? extraPositions,
 }) {
   if (fittedObjects != null && fittedObjects.isNotEmpty) {
     planes = scanPlanesFromObjects(fittedObjects);
@@ -318,6 +346,8 @@ RegularizeResult regularizeRoom(
       verbs: List.filled(mesh.vertexCount, RegularizeVerb.keep),
       movedVertices: 0,
       maxDisplacementMeters: 0,
+      extraPositions:
+          extraPositions == null ? null : Float32List.fromList(extraPositions),
     );
   }
 
@@ -455,46 +485,10 @@ RegularizeResult regularizeRoom(
   var maxDisp = 0.0;
   for (var v = 0; v < vertexCount; v++) {
     final x0 = newPos[v * 3], y0 = newPos[v * 3 + 1], z0 = newPos[v * 3 + 2];
-    var best = -1;
-    var bestAbs = o.snapDistance;
-    var bestR = 0.0;
-    for (var k = 0; k < candidates.length; k++) {
-      final c = candidates[k];
-      final r = residualOf(c.fit, x0, y0, z0);
-      if (!r.isFinite) continue;
-      final a = r.abs();
-      if (a > bestAbs) continue; // strict: ties keep the FIRST plane
-      if (!c.contains(x0, y0, z0, o.snapDistance)) continue;
-      best = k;
-      bestAbs = a;
-      bestR = r;
-    }
-    if (best < 0) continue; // keep
-    final f = candidates[best].fit;
-    var bx = x0 - bestR * f.nx;
-    var by = y0 - bestR * f.ny;
-    var bz = z0 - bestR * f.nz;
-    // Corner rule: a vertex within snapDistance of a second NON-parallel plane
-    // is snapped onto it as well — but only if it still qualifies AFTER the
-    // first snap, so the two moves agree instead of fighting. For mutually
-    // perpendicular planes this lands the vertex exactly on the shared edge /
-    // corner; a near-miss (second plane now farther than snapDistance) leaves
-    // the vertex on the first plane only.
-    for (var k = 0; k < candidates.length; k++) {
-      if (k == best) continue;
-      final g = candidates[k].fit;
-      final dot = f.nx * g.nx + f.ny * g.ny + f.nz * g.nz;
-      if (dot.abs() >= parallelCos) continue;
-      final r2 = residualOf(g, bx, by, bz);
-      if (!r2.isFinite || r2.abs() > o.snapDistance) continue;
-      // The footprint is tangential: test it at the ORIGINAL vertex position —
-      // an out-of-plane correction (e.g. onto a tilted floor) must not evict
-      // the vertex from a plane it tangentially belongs to.
-      if (!candidates[k].contains(x0, y0, z0, o.snapDistance)) continue;
-      bx -= r2 * g.nx;
-      by -= r2 * g.ny;
-      bz -= r2 * g.nz;
-    }
+    final snapped =
+        _snapPosition(x0, y0, z0, candidates, parallelCos, o.snapDistance);
+    if (snapped == null) continue; // keep
+    final (bx, by, bz) = snapped;
     final dx = bx - x0, dy = by - y0, dz = bz - z0;
     final disp = math.sqrt(dx * dx + dy * dy + dz * dz);
     newPos[v * 3] = bx;
@@ -503,6 +497,34 @@ RegularizeResult regularizeRoom(
     verbs[v] = RegularizeVerb.snap;
     moved++;
     if (disp > maxDisp) maxDisp = disp;
+  }
+
+  // ── 6b. the same rule for the caller's extra positions (the scan's own
+  // points, e.g. a `fused-voxels` cloud) — same candidates, same order of
+  // planes, applied AFTER the mesh pass. A point starts from its OWN
+  // position; the rule (nearest eligible plane, corner extras) is shared
+  // with the mesh pass via [_snapPosition].
+  Float32List? newExtra;
+  var extraMoved = 0;
+  var extraMaxDisp = 0.0;
+  if (extraPositions != null) {
+    newExtra = Float32List.fromList(extraPositions);
+    for (var p = 0; p + 2 < extraPositions.length; p += 3) {
+      final x0 = extraPositions[p],
+          y0 = extraPositions[p + 1],
+          z0 = extraPositions[p + 2];
+      final snapped =
+          _snapPosition(x0, y0, z0, candidates, parallelCos, o.snapDistance);
+      if (snapped == null) continue; // already verbatim
+      final (bx, by, bz) = snapped;
+      final dx = bx - x0, dy = by - y0, dz = bz - z0;
+      final disp = math.sqrt(dx * dx + dy * dy + dz * dz);
+      newExtra[p] = bx;
+      newExtra[p + 1] = by;
+      newExtra[p + 2] = bz;
+      extraMoved++;
+      if (disp > extraMaxDisp) extraMaxDisp = disp;
+    }
   }
 
   // ── 7. result mesh: fresh buffers; refresh normals when present ──
@@ -519,7 +541,70 @@ RegularizeResult regularizeRoom(
     verbs: verbs,
     movedVertices: moved,
     maxDisplacementMeters: maxDisp,
+    extraPositions: newExtra,
+    movedExtraPoints: extraMoved,
+    maxExtraDisplacementMeters: extraMaxDisp,
   );
+}
+
+/// Step 6's snap rule for ONE position — shared verbatim by the mesh pass
+/// and the extra-positions pass so both move under the same rule with the
+/// same planes: the nearest eligible plane by |residual| within
+/// [snapDistance] whose footprint contains the position (strict `<` on the
+/// residual: ties keep the FIRST plane), the position projected onto it;
+/// then the corner rule — every NON-parallel plane the position still lies
+/// within [snapDistance] of AFTER the first snap, footprint tested
+/// tangentially at the ORIGINAL position. Returns the snapped position, or
+/// null when the position is kept.
+(double, double, double)? _snapPosition(
+  double x0,
+  double y0,
+  double z0,
+  List<_SnapPlane> candidates,
+  double parallelCos,
+  double snapDistance,
+) {
+  var best = -1;
+  var bestAbs = snapDistance;
+  var bestR = 0.0;
+  for (var k = 0; k < candidates.length; k++) {
+    final c = candidates[k];
+    final r = residualOf(c.fit, x0, y0, z0);
+    if (!r.isFinite) continue;
+    final a = r.abs();
+    if (a > bestAbs) continue; // strict: ties keep the FIRST plane
+    if (!c.contains(x0, y0, z0, snapDistance)) continue;
+    best = k;
+    bestAbs = a;
+    bestR = r;
+  }
+  if (best < 0) return null; // keep
+  final f = candidates[best].fit;
+  var bx = x0 - bestR * f.nx;
+  var by = y0 - bestR * f.ny;
+  var bz = z0 - bestR * f.nz;
+  // Corner rule: a vertex within snapDistance of a second NON-parallel plane
+  // is snapped onto it as well — but only if it still qualifies AFTER the
+  // first snap, so the two moves agree instead of fighting. For mutually
+  // perpendicular planes this lands the vertex exactly on the shared edge /
+  // corner; a near-miss (second plane now farther than snapDistance) leaves
+  // the vertex on the first plane only.
+  for (var k = 0; k < candidates.length; k++) {
+    if (k == best) continue;
+    final g = candidates[k].fit;
+    final dot = f.nx * g.nx + f.ny * g.ny + f.nz * g.nz;
+    if (dot.abs() >= parallelCos) continue;
+    final r2 = residualOf(g, bx, by, bz);
+    if (!r2.isFinite || r2.abs() > snapDistance) continue;
+    // The footprint is tangential: test it at the ORIGINAL vertex position —
+    // an out-of-plane correction (e.g. onto a tilted floor) must not evict
+    // the vertex from a plane it tangentially belongs to.
+    if (!candidates[k].contains(x0, y0, z0, snapDistance)) continue;
+    bx -= r2 * g.nx;
+    by -= r2 * g.ny;
+    bz -= r2 * g.nz;
+  }
+  return (bx, by, bz);
 }
 
 /// Pure measurements for the report, over the GIVEN state (input planes, or

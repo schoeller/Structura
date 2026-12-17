@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:structura/capture/capture_channel.dart' show MeshCodec;
+import 'package:structura/export/exporters.dart' show MeshExporters;
 import 'package:structura/mesh/regularize.dart';
 import 'package:structura/mesh/straighten.dart';
 import 'package:structura/model/scan.dart';
@@ -134,6 +135,37 @@ void main() {
         processMetricsJson: '{"verticesBefore": 243, "verticesAfter": 243}',
       );
 
+  /// The qualifying room as a `fused-voxels` capture: the cloud carries its
+  /// OWN positions buffer (a copy of [positions] — never the mesh's) plus
+  /// the per-point arrays the plugin produces (CONTRACT v2 sections 1–2).
+  Scan fusedScan({
+    required List<double> positions,
+    Uint8List? colors,
+    Float32List? confidence,
+    Uint32List? sampleCount,
+    Uint8List? pointClass,
+    String id = 'straighten-fused',
+  }) =>
+      Scan(
+        id: id,
+        createdAt: DateTime(2026, 1, 1),
+        quality: CaptureQuality.lidar,
+        name: 'Fused probe',
+        preset: ScanPreset.room,
+        gravityAligned: true,
+        mesh: roomMesh(),
+        planes: roomPlanes(),
+        loop: const ScanLoopInfo(closed: true, driftMeters: 0.05, pathMeters: 9),
+        pointCloudOrigin: PointCloudOrigin.fusedVoxels,
+        pointCloud: PointCloud(
+          positions: Float32List.fromList(positions),
+          colors: colors,
+          confidence: confidence,
+          sampleCount: sampleCount,
+          pointClass: pointClass,
+        ),
+      );
+
   group('straightenRoom (pure scan-level policy)', () {
     test('non-qualifying scans pass through as the SAME instance', () {
       // Object/outdoor presets never straighten.
@@ -226,29 +258,185 @@ void main() {
       );
     });
 
-    test('the points-unchanged key: present for fused-voxels, absent else', () {
-      // A `fused-voxels` scan keeps its plugin points verbatim (the snap is
-      // non-rigid and mesh-only) — the metrics SAY so, and the metrics
-      // reader surfaces the flag.
-      final fused = qualifyingScan()
-        ..pointCloudOrigin = PointCloudOrigin.fusedVoxels;
-      final fusedResult = straightenRoom(fused, RegularizeOptions());
-      expect(fusedResult.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
-      final decodedFused = jsonOf(fusedResult.processMetricsJson!);
-      expect(decodedFused['straightenedPointsUnchanged'], true);
-      expect(
-        straightenMetricsOf(fusedResult)!.pointsUnchanged,
-        isTrue,
+    test('a fused-voxels scan\'s points follow the snap: a point at the '
+        'position of a snapped mesh vertex lands exactly where the vertex '
+        'lands', () {
+      // The cloud carries a COPY of every mesh vertex position (its own
+      // buffer, as a plugin produces) plus one far-away point (kept — the
+      // next test). The pass must move the copies with the vertices, under
+      // the SAME per-position rule: bit-for-bit the same landing spots.
+      final vertexPositions = roomMesh().positions;
+      final scan = fusedScan(
+        positions: [...vertexPositions, 5, 5, 5],
       );
+      final result = straightenRoom(scan, RegularizeOptions());
+      final out = result.pointCloud!.positions;
+      final meshOut = result.mesh.positions;
+      // The fixture IS 2° out of vertical: the mesh really moved.
+      expect(
+        straightenMetricsOf(result)!.movedVertices,
+        greaterThan(0),
+      );
+      expect(out.length, meshOut.length + 3);
+      for (var v = 0; v < meshOut.length; v++) {
+        expect(out[v], meshOut[v],
+            reason: 'cloud point $v started at mesh vertex $v\'s position '
+                'and must land EXACTLY where the vertex lands',);
+      }
+    });
 
-      // Every other scan re-derives its cloud from the straightened mesh:
-      // no such key — today's metrics shape is unchanged (M1).
+    test('a point farther than snapDistance from every eligible plane is '
+        'kept verbatim', () {
+      // (5, 5, 5) is ≥ 4 m from every plane of the 2 m room — far outside
+      // the 0.03 m snap band and every footprint.
+      final scan = fusedScan(positions: [5, 5, 5]);
+      final result = straightenRoom(scan, RegularizeOptions());
+      expect(result.pointCloud!.positions, [5, 5, 5]);
+      final metrics = straightenMetricsOf(result)!;
+      expect(metrics.straightenedPoints, 0);
+      expect(metrics.straightenedPointsMaxDisplacementMeters, 0.0);
+    });
+
+    test('colours, confidence, sampleCount, pointClass and origin ride '
+        'through unchanged', () {
+      final n = roomMesh().vertexCount;
+      final colors = Uint8List.fromList(
+          List.generate((n + 1) * 4, (i) => (i * 7) % 256),);
+      final confidence =
+          Float32List.fromList(List.generate(n + 1, (i) => i / (n + 1)));
+      final sampleCount =
+          Uint32List.fromList(List.generate(n + 1, (i) => i * 3));
+      final pointClass = Uint8List.fromList(
+          List.generate(n + 1, (i) => i % 2 == 0 ? 0 : 32),);
+      final scan = fusedScan(
+        positions: [...roomMesh().positions, 5, 5, 5],
+        colors: colors,
+        confidence: confidence,
+        sampleCount: sampleCount,
+        pointClass: pointClass,
+      );
+      final result = straightenRoom(scan, RegularizeOptions());
+      final cloud = result.pointCloud!;
+      expect(result.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+      expect(cloud.colors, colors);
+      expect(cloud.confidence, confidence);
+      expect(cloud.sampleCount, sampleCount);
+      expect(cloud.pointClass, pointClass);
+      // The SAME instances: the pass must never rebuild the arrays.
+      expect(identical(cloud.colors, colors), isTrue);
+      expect(identical(cloud.confidence, confidence), isTrue);
+      expect(identical(cloud.sampleCount, sampleCount), isTrue);
+      expect(identical(cloud.pointClass, pointClass), isTrue);
+    });
+
+    test('the point metrics: present for fused-voxels, absent — with '
+        'today\'s bytes — for every other scan', () {
+      // A `fused-voxels` scan: both keys with real counts, and #57's stale
+      // key gone.
+      final fusedResult = straightenRoom(
+        fusedScan(positions: [...roomMesh().positions]),
+        RegularizeOptions(),
+      );
+      final decodedFused = jsonOf(fusedResult.processMetricsJson!);
+      final metrics = straightenMetricsOf(fusedResult)!;
+      expect(decodedFused['straightenedPoints'], greaterThan(0));
+      expect(decodedFused['straightenedPoints'], metrics.straightenedPoints);
+      expect(decodedFused['straightenedPointsMaxDisplacement'], isA<num>());
+      expect(decodedFused.containsKey('straightenedPointsUnchanged'), isFalse,
+          reason: '#57\'s stale key must not survive the new pass',);
+      expect(metrics.straightenedPoints, isNotNull);
+      expect(metrics.straightenedPointsMaxDisplacementMeters, isNotNull);
+
+      // A `processedMesh` scan: NO point keys — and its cloud is re-derived
+      // from the mesh (the wild cloud below must be neither carried nor
+      // snapped), mesh and metrics byte-identical to a run of the same
+      // input through the pass without extra positions (the old path; the
+      // cross-run digest in dart2/LOG.md pins this against #57's build).
       final plain = qualifyingScan()
-        ..pointCloudOrigin = PointCloudOrigin.processedMesh;
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh
+        ..pointCloud = PointCloud(positions: Float32List.fromList([99, 99, 99]));
       final plainResult = straightenRoom(plain, RegularizeOptions());
       final decodedPlain = jsonOf(plainResult.processMetricsJson!);
+      expect(decodedPlain.containsKey('straightenedPoints'), isFalse);
+      expect(decodedPlain.containsKey('straightenedPointsMaxDisplacement'),
+          isFalse,);
       expect(decodedPlain.containsKey('straightenedPointsUnchanged'), isFalse);
-      expect(straightenMetricsOf(plainResult)!.pointsUnchanged, isFalse);
+      expect(straightenMetricsOf(plainResult)!.straightenedPoints, isNull);
+      // The cloud IS the straightened mesh's vertices (shared buffer).
+      expect(plainResult.pointCloud!.positions.length,
+          plainResult.mesh.positions.length,);
+      expect(
+        identical(plainResult.pointCloud!.positions,
+            plainResult.mesh.positions,),
+        isTrue,
+        reason: 'cloudFromMesh shares the mesh positions buffer',
+      );
+      // …and equal to the bare regularizeRoom run (no extra positions).
+      final bare = regularizeRoom(
+        plain.mesh,
+        plain.planes,
+        RegularizeOptions()..gravityAligned = true,
+      );
+      expect(plainResult.mesh.positions.length, bare.mesh.positions.length);
+      for (var i = 0; i < bare.mesh.positions.length; i++) {
+        expect(plainResult.mesh.positions[i], bare.mesh.positions[i]);
+      }
+      expect(decodedPlain['straightenedVertices'], bare.movedVertices);
+      expect(decodedPlain['straightenedMaxDisplacementMeters'],
+          bare.maxDisplacementMeters,);
+    });
+
+    test('a straightened fused-voxels scan exports the same classes and '
+        'sample counts as before the pass', () {
+      final n = roomMesh().vertexCount;
+      final before = fusedScan(
+        positions: [...roomMesh().positions, 5, 5, 5],
+        sampleCount: Uint32List.fromList(List.generate(n + 1, (i) => 100 + i)),
+        pointClass: Uint8List.fromList(
+            List.generate(n + 1, (i) => i % 3 == 0 ? 32 : 0),),
+      );
+      final after = straightenRoom(before, RegularizeOptions());
+      // The PLY cloud export carries sample_count (uint32) and
+      // classification (uchar) per point — here with no colours and no
+      // confidence, the body stride is 12 + 4 + 1 = 17 bytes.
+      Uint8List plyOf(Scan s) => MeshExporters.encodePlyCloud(
+            s.pointCloud!,
+            origin: PointCloudOrigin.fusedVoxels,
+          );
+      // Byte offset where the binary body starts (after 'end_header\n').
+      int bodyStart(Uint8List ply) {
+        const marker = [0x65, 0x6e, 0x64, 0x5f, 0x68, 0x65, 0x61, 0x64,
+          0x65, 0x72, 0x0a,]; // 'end_header\n'
+        outer:
+        for (var i = 0; i + marker.length <= ply.length; i++) {
+          for (var j = 0; j < marker.length; j++) {
+            if (ply[i + j] != marker[j]) continue outer;
+          }
+          return i + marker.length;
+        }
+        fail('the PLY export has no end_header');
+      }
+      Uint32List samplesOf(Uint8List ply) {
+        final start = bodyStart(ply);
+        final out = Uint32List(n + 1);
+        for (var i = 0; i <= n; i++) {
+          final bd = ByteData.sublistView(ply, start + i * 17 + 12);
+          out[i] = bd.getUint32(0, Endian.little);
+        }
+        return out;
+      }
+      Uint8List classesOf(Uint8List ply) {
+        final start = bodyStart(ply);
+        final out = Uint8List(n + 1);
+        for (var i = 0; i <= n; i++) {
+          out[i] = ply[start + i * 17 + 16];
+        }
+        return out;
+      }
+      expect(classesOf(plyOf(after)), classesOf(plyOf(before)));
+      expect(samplesOf(plyOf(after)), samplesOf(plyOf(before)));
+      // Sanity: the fixtures really carry classes the export must preserve.
+      expect(classesOf(plyOf(before)), before.pointCloud!.pointClass);
     });
 
     test('a corrupt prior metrics JSON never throws', () {
@@ -423,10 +611,11 @@ void main() {
       expect(find.text('Undo straighten'), findsOneWidget);
     });
 
-    testWidgets('fused-voxels scan: the result says the points were left as '
-        'captured', (tester) async {
-      // The scan qualifies (mesh + gravity + ≥3 planes) but its points are
-      // the scan itself: the snap straightens only the by-product mesh.
+    testWidgets('fused-voxels scan: straightens like any other — today\'s '
+        'result toast (its "N points" are mesh vertices)', (tester) async {
+      // The scan qualifies (mesh + gravity + ≥3 planes) and its points ARE
+      // the scan: they follow the snap now, so the result toast is the same
+      // for every origin — vertex count and shift, nothing about points.
       final fused = await pumpSavedScan(
         tester,
         qualifyingScan(id: 'straighten-fv')
@@ -446,18 +635,21 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.textContaining(straightenPointsUnchangedSentence),
+        find.textContaining(RegExp('Straightened \\d+ points')),
         findsOneWidget,
-        reason: 'a fused-voxels scan states that its points were kept',
+        reason: 'the result toast is today\'s for every origin — vertex '
+            'count and shift, nothing about points',
       );
-      // The points themselves travelled through untouched.
+      // The points themselves follow the straightened mesh (see the unit
+      // tests above); the scan keeps its origin statement.
       expect(fused.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
     });
 
-    testWidgets('processed-mesh scan: the result carries no points sentence',
-        (tester) async {
+    testWidgets('processed-mesh scan: the same result toast, nothing about '
+        'points', (tester) async {
       // A processed-mesh scan re-derives its cloud from the straightened
-      // mesh — the result reports the shift and nothing about points.
+      // mesh — the result reports the shift and nothing about points (the
+      // #57 sentence is gone for every origin).
       final plain = await pumpSavedScan(
         tester,
         qualifyingScan(id: 'straighten-pm')
@@ -479,11 +671,6 @@ void main() {
       expect(
         find.textContaining(RegExp('Straightened \\d+ points')),
         findsOneWidget,
-      );
-      expect(
-        find.textContaining(straightenPointsUnchangedSentence),
-        findsNothing,
-        reason: 'only a fused-voxels scan carries the points sentence',
       );
       expect(plain.pointCloudOrigin, PointCloudOrigin.processedMesh);
     });
