@@ -1103,60 +1103,20 @@ class StructuraCapturePlugin(private val activity: Activity) :
       result.error("replay-failed", "No recording path given.", null)
       return
     }
-    val overrides = ReplayOverrides(
-        integrationMode = (call.argument<String>("integrationMode"))?.let { mode ->
-          try {
-            IntegrationMode.valueOf(mode)
-          } catch (e: IllegalArgumentException) {
-            result.error("replay-failed", "unknown integrationMode: $mode", null)
-            return
-          }
-        },
-        voxelSizeMeters = (call.argument<Any>("voxelSize") as? Number)?.toFloat(),
-        minDepthMeters = (call.argument<Any>("minDepth") as? Number)?.toFloat(),
-        maxDepthMeters = (call.argument<Any>("maxDepth") as? Number)?.toFloat(),
-        maxWeight = (call.argument<Any>("maxWeight") as? Number)?.toFloat(),
-        minConfidence = (call.argument<Any>("minConfidence") as? Number)?.toInt(),
-        incidenceEnabled = (call.argument<Any>("incidenceEnabled") as? Boolean),
-        minIncidenceCos = (call.argument<Any>("minIncidenceCos") as? Number)?.toFloat(),
-        edgePolicy = (call.argument<String>("edgePolicy"))?.let { policy ->
-          try {
-            DepthEdgePolicy.valueOf(policy)
-          } catch (e: IllegalArgumentException) {
-            result.error("replay-failed", "unknown edgePolicy: $policy", null)
-            return
-          }
-        },
-        edgeWeight = (call.argument<Any>("edgeWeight") as? Number)?.toFloat(),
-        depthStepPixels = (call.argument<Any>("depthStep") as? Number)?.toInt(),
-        edgeThresholdRelative = (call.argument<Any>("edgeThresholdRelative") as? Number)?.toFloat(),
-        edgeThresholdMinMeters = (call.argument<Any>("edgeThresholdMinMeters") as? Number)?.toFloat(),
-        missingConfidenceWeight = (call.argument<Any>("missingConfidenceWeight") as? Number)?.toFloat(),
-        distanceWeightEnabled = (call.argument<Any>("distanceWeightEnabled") as? Boolean),
-        distanceWeightStartMeters = (call.argument<Any>("distanceWeightStartMeters") as? Number)?.toFloat(),
-        distanceWeightEndMeters = (call.argument<Any>("distanceWeightEndMeters") as? Number)?.toFloat(),
-        distanceWeightFloor = (call.argument<Any>("distanceWeightFloor") as? Number)?.toFloat(),
-        rejectStalePoseDepthPairs = (call.argument<Any>("rejectStalePoseDepthPairs") as? Boolean),
-        // Contract section 5, D-6: the replay-side confidence-mode and voxel-cap
-        // overrides. An invalid value is REFUSED here with a typed error —
-        // never guessed.
-        confidenceMode = (call.argument<String>("confidenceMode"))?.let { mode ->
-          try {
-            ConfidenceMode.valueOf(mode)
-          } catch (e: IllegalArgumentException) {
-            result.error("replay-failed", "unknown confidenceMode: $mode (use HARD or SOFT)", null)
-            return
-          }
-        },
-        voxelCap = (call.argument<Any>("voxelCap") as? Number)?.toInt()?.let { cap ->
-          if (cap <= 0) {
-            result.error("replay-failed", "voxelCap must be an integer above 0: $cap", null)
-            return
-          }
-          cap
-        },
-        poseCorrection = (call.argument<Any>("poseCorrection") as? Boolean),
-    )
+    // F-3: one pure parser for every override — a wrongly-typed argument is
+    // a typed error, never "absent" (a string voxelCap must not silently run
+    // uncapped; a string poseCorrection must not silently run uncorrected).
+    // An explicit null counts as absent.
+    val args: Map<String, Any?> = when (val raw = call.arguments) {
+      is Map<*, *> -> raw.mapKeys { it.key.toString() }
+      else -> emptyMap()
+    }
+    val overrides = try {
+      parseReplayOverrides(args)
+    } catch (e: ReplayArgsException) {
+      result.error("replay-failed", e.message, null)
+      return
+    }
     Thread {
       val reply: Map<String, Any> = try {
         val source = RecordingReader.open(path, RecordingReader.ReadMode.STRICT)

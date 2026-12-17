@@ -1,7 +1,10 @@
 package com.sinhaankur.structura
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -147,6 +150,41 @@ class ReplayOverridesV6Test {
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun replayArgsOfTheWrongTypeAreRefusedNotDropped() {
+        // Review F-3: a wrong type is a typed error, never silently "absent"
+        // (the old `as?` parsing turned a string voxelCap into "absent" and a
+        // string poseCorrection into the default false).
+        fun refused(vararg pairs: Pair<String, Any?>): String =
+            assertThrows(ReplayArgsException::class.java) {
+                parseReplayOverrides(linkedMapOf(*pairs))
+            }.message!!
+        // voxelCap: a string, 1.9 and a bool are all refused.
+        assertEquals("voxelCap must be a whole number: 12", refused("voxelCap" to "12"))
+        assertEquals("voxelCap must be a whole number: 1.9", refused("voxelCap" to 1.9))
+        assertEquals("voxelCap must be a whole number: true", refused("voxelCap" to true))
+        // poseCorrection: a string and 1 are refused.
+        assertEquals("poseCorrection must be a bool: true", refused("poseCorrection" to "true"))
+        assertEquals("poseCorrection must be a bool: 1", refused("poseCorrection" to 1))
+        // The argument path's existing typed refusals stand unchanged.
+        assertEquals("voxelCap must be an integer above 0: 0", refused("voxelCap" to 0))
+        assertEquals("unknown confidenceMode: SIDEWAYS (use HARD or SOFT)",
+            refused("confidenceMode" to "SIDEWAYS"))
+        // An explicit null counts as absent.
+        val absent = parseReplayOverrides(linkedMapOf("voxelCap" to null, "poseCorrection" to null))
+        assertNull(absent.voxelCap)
+        assertNull(absent.poseCorrection)
+        assertFalse(absent.any)
+        // The whole number 2.0 IS a whole number; a Long rides through; the
+        // accepted types parse into the overrides.
+        assertEquals(2, parseReplayOverrides(mapOf("voxelCap" to 2.0)).voxelCap)
+        val parsed = parseReplayOverrides(
+            mapOf("voxelCap" to 40L, "poseCorrection" to true, "voxelSize" to 0.03))
+        assertEquals(40, parsed.voxelCap)
+        assertEquals(true, parsed.poseCorrection)
+        assertEquals(0.03f, parsed.voxelSizeMeters)
     }
 
     /** The packet with a v6 pose-fix section whose corrected pose is the
