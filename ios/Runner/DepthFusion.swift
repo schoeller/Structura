@@ -608,13 +608,29 @@ enum FloorEstimator {
 
 /// One mesh face's WORLD-frame centroid and its raw `ARMeshClassification`
 /// value (the plugin reads the rawValue straight out of the geometry's
-/// `classification` source: one NS_ENUM integer per face).
+/// `classification` source: one byte per face, Apple's documented layout —
+/// see `rawFaceClass` below).
 struct MeshFaceClass {
   var cx: Float
   var cy: Float
   var cz: Float
   /// ARMeshClassification rawValue (see the table above).
   var arClass: Int32
+
+  /// The raw class of ONE face, read from the classification source's raw
+  /// bytes: ONE `UInt8` at `faceIndex * stride`. Apple's page for
+  /// `ARMeshGeometry.classification` ("Classification for each face in the
+  /// mesh") reads it exactly this way; the earlier `Int64` read assumed 8
+  /// bytes per face and mis-read this layout. NOT MEASURED: the stride and
+  /// format a phone really reports (no phone has reported a layout that is
+  /// not one 1-byte component per vector yet) — such a layout returns nil
+  /// and the caller skips the anchor's faces.
+  static func rawFaceClass(_ base: UnsafeRawPointer, faceIndex: Int,
+                           bytesPerComponent: Int, componentsPerVector: Int,
+                           stride: Int) -> UInt8? {
+    guard bytesPerComponent == 1, componentsPerVector == 1 else { return nil }
+    return base.load(fromByteOffset: faceIndex * stride, as: UInt8.self)
+  }
 }
 
 enum PointClassifier {
