@@ -167,7 +167,7 @@ String encodePtsPointCloud(Scan scan) {
         '32+ app-only), verbatim');
   }
   if (hasSamples) {
-    out.writeln('// sample_count: raw depth samples fused into the point');
+    out.writeln('// sample_count: samples or observations fused into the point');
   }
   final origin = scan.pointCloudOrigin;
   if (origin != null) {

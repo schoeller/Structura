@@ -99,7 +99,7 @@ enum PointCloudOrigin {
       PointCloudOrigin.processedMesh =>
         'derived from the processed mesh ($count points), $tail',
       PointCloudOrigin.fusedVoxels =>
-        'fused voxel means of the whole scan ($count points), $tail',
+        'fused voxel points of the whole scan ($count points), $tail',
     };
   }
 }
