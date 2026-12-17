@@ -45,8 +45,12 @@ let settings = Str1Settings(
   edgeThresholdMinMeters: 0.006, missingConfidenceWeight: 0.5,
   rejectStalePoseDepthPairs: true, confidenceSoft: false,
   confidenceSoftExponent: 1.0, confidenceSoftFloor: 0.05,
-  distanceWeightEnabled: false, distanceWeightStartMeters: 0,
-  distanceWeightEndMeters: 0, distanceWeightFloor: 0)
+  // VERSION 5 distance weight: the switch is off (iOS runs none) but the
+  // band is Android's own default 4 / 6 / 0.25 — the reader's CaptureSettings
+  // constructor demands start > 0, end ≥ start and floor in 0..1
+  // (FusionCore.kt:402–408); a 0/0/0 band makes it refuse the whole header.
+  distanceWeightEnabled: false, distanceWeightStartMeters: 4,
+  distanceWeightEndMeters: 6, distanceWeightFloor: 0.25)
 
 // The contract 4b header JSON the harness writes (the plugin builds its own
 // from the start arguments; the key set is the same).
