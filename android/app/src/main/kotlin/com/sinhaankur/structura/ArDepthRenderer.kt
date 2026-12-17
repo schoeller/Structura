@@ -625,12 +625,13 @@ class ArDepthRenderer(
                   StmCodec.encodeStm1(
                       result.mesh.positions, result.mesh.normals,
                       result.mesh.indices, result.mesh.colors),
-                  StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
+                  StmCodec.encodeStc1(result.cloudPositions, result.cloudColors, result.cloudSamples),
                   planesJson,
                   loopJson,
-                  withCameraConfig(diag),
+                  withCloudPoints(withCameraConfig(diag), result.cloudCount),
                   features.first,
-                  features.second)
+                  features.second,
+                  result.cloudCount)
             }
           }
 
@@ -672,12 +673,13 @@ class ArDepthRenderer(
                 StmCodec.encodeStm1(
                     result.mesh.positions, result.mesh.normals,
                     result.mesh.indices, result.mesh.colors),
-                StmCodec.encodeStc1(result.cloudPositions, result.cloudColors),
+                StmCodec.encodeStc1(result.cloudPositions, result.cloudColors, result.cloudSamples),
                 planesJson,
                 loopJson,
-                withCameraConfig(diag),
+                withCloudPoints(withCameraConfig(diag), result.cloudCount),
                 features.first,
-                features.second)
+                features.second,
+                result.cloudCount)
           }
         }
 
@@ -903,6 +905,12 @@ class ArDepthRenderer(
     return if (diagnosticsJson.startsWith("{")) "{$cam,${diagnosticsJson.substring(1)}"
     else diagnosticsJson
   }
+
+  /** Prepend the finished cloud's point count to the diagnostics object
+   *  (contract section 1: the diagnostics report the cloud they belong to). */
+  private fun withCloudPoints(diagnosticsJson: String, cloudPoints: Int): String =
+    if (diagnosticsJson.startsWith("{")) "{\"cloudPoints\":$cloudPoints,${diagnosticsJson.substring(1)}"
+    else diagnosticsJson
 
   // ── camera background ────────────────────────────────────────────────────
 

@@ -623,7 +623,7 @@ object ScanFusionSelfTest {
         }
         val coherentOk = coherent.cloudCount == mesh.vertexCount &&
             total > 0 && nearSurface == total
-        val blob = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors)
+        val blob = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors, coherent.cloudSamples)
         val bd = java.nio.ByteBuffer.wrap(blob).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         val magic = bd.int; val pCount = bd.int; val flags = bd.int
         // And the mesh blob parses losslessly.
@@ -654,7 +654,7 @@ object ScanFusionSelfTest {
         // the encoded blobs and the final counts stay live for the digests.
         val replaySettings = grid.settings
         val directMesh = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
-        val directCloud = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors)
+        val directCloud = StmCodec.encodeStc1(coherent.cloudPositions, coherent.cloudColors, coherent.cloudSamples)
         val peakVoxels = grid.voxels.size
         val finalVertices = mesh.vertexCount
         val finalTriangles = mesh.triangleCount
