@@ -885,9 +885,12 @@ do {
     }
     checks += 2
     // Face 3's own byte is 0 while the array holds classified faces beside
-    // it (2 at face 2, 7 at face 4) — the old 8-byte little-endian read
-    // folded those neighbour bytes into face 3's value; the one-byte read
-    // must answer exactly its own byte.
+    // it (2 at face 2, 7 at face 4). The old 8-byte little-endian read at
+    // stride 1 would start at byte 3 of this 9-byte array and run one byte
+    // PAST it — undefined behaviour, not a folded value. The in-bounds fold
+    // is face 1 (checked above): bytes 1–8 read as one little-endian
+    // integer, 0x0300000700020001, which is not 1. The one-byte read
+    // answers exactly the face's own byte.
     guard read(3) == 0 else {
       harnessFail("face-class: face 3 reads \(String(describing: read(3))), want 0")
     }
