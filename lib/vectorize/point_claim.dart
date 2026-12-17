@@ -86,8 +86,10 @@ PointCloud? claimPlaneClasses(Scan scan) {
       final r = residualOf(footprints[k].fit, x, y, z);
       if (!r.isFinite) continue;
       final a = r.abs();
-      if (a > pointClaimBandMeters) continue; // strict: ties keep the FIRST
+      if (a > pointClaimBandMeters) continue;
       if (!footprints[k].contains(x, y, z)) continue;
+      // strict: ties keep the FIRST — `bestAbs < 0 ||` below, not `<`,
+      // keeps the earlier plane's code when two planes tie exactly.
       if (bestAbs < 0 || a < bestAbs) {
         bestAbs = a;
         bestCode = codes[k];
