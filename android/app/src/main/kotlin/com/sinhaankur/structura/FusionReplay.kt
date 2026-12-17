@@ -156,6 +156,108 @@ class ReplayOverrides(
 }
 
 /**
+ * Thrown when a replay-argument map carries a value of the wrong type or an
+ * invalid value (review finding F-3). The plugin maps the message to
+ * `result.error` — the arguments are never silently dropped: `as?` used to
+ * turn a string `voxelCap` into "absent" (the replay ran UNCAPPED) and a
+ * string `poseCorrection` into the default false (the opposite of the
+ * caller's intent).
+ */
+class ReplayArgsException(message: String) : IllegalArgumentException(message)
+
+/**
+ * One pure parser for EVERY replay override (review finding F-3): the
+ * `replayRecording` argument map (without `path`) as data. A value of the
+ * wrong type is a typed [ReplayArgsException], never "absent"; an explicit
+ * null counts as absent.
+ *
+ * Accepted types (StandardMethodCodec: Dart int → Int/Long, double → Double,
+ * bool → Boolean, String → String):
+ *  - whole-number keys (`minConfidence`, `depthStep`, `liveSnapshotFrames`,
+ *    `voxelCap`): Int/Long, or a Double/Float that IS a whole number (1.9
+ *    is refused — "must be a whole number");
+ *  - numeric keys: any Number;
+ *  - boolean keys: Boolean only (`"true"` and `1` are refused — "must be a
+ *    bool");
+ *  - enum keys (`integrationMode`, `edgePolicy`, `confidenceMode`): String
+ *    only, and it must name a constant (unknown → the argument path's
+ *    typed error).
+ * `voxelCap` must additionally be above 0 (same error as before).
+ */
+fun parseReplayOverrides(args: Map<String, Any?>): ReplayOverrides {
+    fun whole(key: String): Int? = when (val v = args[key]) {
+        null -> null
+        is Int -> v
+        is Long -> if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt()
+        else throw ReplayArgsException("$key must be a whole number: $v")
+        is Double -> if (v == kotlin.math.floor(v) && v >= Int.MIN_VALUE && v <= Int.MAX_VALUE) v.toInt()
+        else throw ReplayArgsException("$key must be a whole number: $v")
+        is Float -> if (v == kotlin.math.floor(v) && v >= Int.MIN_VALUE && v <= Int.MAX_VALUE) v.toInt()
+        else throw ReplayArgsException("$key must be a whole number: $v")
+        else -> throw ReplayArgsException("$key must be a whole number: $v")
+    }
+
+    fun num(key: String): Float? = when (val v = args[key]) {
+        null -> null
+        is Number -> v.toFloat()
+        else -> throw ReplayArgsException("$key must be a number: $v")
+    }
+
+    fun bool(key: String): Boolean? = when (val v = args[key]) {
+        null -> null
+        is Boolean -> v
+        else -> throw ReplayArgsException("$key must be a bool: $v")
+    }
+
+    fun str(key: String): String? = when (val v = args[key]) {
+        null -> null
+        is String -> v
+        else -> throw ReplayArgsException("$key must be a string: $v")
+    }
+
+    fun <E : Enum<E>> enum(key: String, values: Array<E>, unknown: (String) -> String): E? {
+        val v = str(key) ?: return null
+        return values.firstOrNull { it.name == v } ?: throw ReplayArgsException(unknown(v))
+    }
+
+    val cap = whole("voxelCap")
+    if (cap != null && cap <= 0) {
+        throw ReplayArgsException("voxelCap must be an integer above 0: $cap")
+    }
+    return ReplayOverrides(
+        integrationMode = enum("integrationMode", IntegrationMode.values()) {
+            "unknown integrationMode: $it"
+        },
+        voxelSizeMeters = num("voxelSize"),
+        minDepthMeters = num("minDepth"),
+        maxDepthMeters = num("maxDepth"),
+        maxWeight = num("maxWeight"),
+        minConfidence = whole("minConfidence"),
+        incidenceEnabled = bool("incidenceEnabled"),
+        minIncidenceCos = num("minIncidenceCos"),
+        edgePolicy = enum("edgePolicy", DepthEdgePolicy.values()) { "unknown edgePolicy: $it" },
+        edgeWeight = num("edgeWeight"),
+        depthStepPixels = whole("depthStep"),
+        edgeThresholdRelative = num("edgeThresholdRelative"),
+        edgeThresholdMinMeters = num("edgeThresholdMinMeters"),
+        missingConfidenceWeight = num("missingConfidenceWeight"),
+        confidenceMode = enum("confidenceMode", ConfidenceMode.values()) {
+            "unknown confidenceMode: $it (use HARD or SOFT)"
+        },
+        confidenceSoftExponent = num("confidenceSoftExponent"),
+        confidenceSoftFloor = num("confidenceSoftFloor"),
+        distanceWeightEnabled = bool("distanceWeightEnabled"),
+        distanceWeightStartMeters = num("distanceWeightStartMeters"),
+        distanceWeightEndMeters = num("distanceWeightEndMeters"),
+        distanceWeightFloor = num("distanceWeightFloor"),
+        rejectStalePoseDepthPairs = bool("rejectStalePoseDepthPairs"),
+        liveSnapshotFrames = whole("liveSnapshotFrames"),
+        voxelCap = cap,
+        poseCorrection = bool("poseCorrection"),
+    )
+}
+
+/**
  * One deterministic live-snapshot summary of a replay (Phase 3 GOAL B): the
  * sequence number and content digest of one snapshot the replay took at the
  * recording's live-snapshot cadence — the same (seq, point bytes) pairs live
