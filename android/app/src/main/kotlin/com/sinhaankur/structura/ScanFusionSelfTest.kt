@@ -43,7 +43,7 @@ import kotlin.math.sqrt
  *   stage                        live set (after GC)   notes
  *   ───────────────────────────  ───────────────────  ───────────────────────────
  *   frames (render + analytic)   ≈ 0.9 MB             53.6 kB depth + hit map per frame
- *   grid after 7-frame fusion    ≈ 10.5 MB            93,099 voxels × ≈118 B/voxel
+ *   grid after 7-frame fusion    ≈ 10.5 MB            93,099 voxels × ≈118 B/voxel (measured before the sample-count field — see below)
  *   extractAll #1 → mesh         ≈ +1.0 MB            19,193 verts / 37,012 tris retained
  *   stage-5 edge map (transient) ≈ +4.3 MB            scoped; freed when the stage ends
  *   extractAll #2 (coherence)    ≈ +0.4 MB            cloud == the mesh's vertices
@@ -52,10 +52,14 @@ import kotlin.math.sqrt
  *   peak after the reductions    ≈ 16 MB live         one grid, one extraction at a time
  *
  * Bytes per TSDF voxel ([TsdfGrid] stores HashMap<Long, Voxel>): the [Voxel]
- * object ≈ 48 B (header + 6 floats + bool, padded), the boxed Long key ≈ 16 B,
- * the HashMap.Node ≈ 32 B, and the table slot + rehash headroom ≈ 16–26 B →
- * ≈ 100–125 B per voxel; measured 118 B/voxel for this scene. The PRODUCTION
- * voxel cap (1.5 M) therefore costs ≈ 180 MB of Java heap when full — two full
+ * object ≈ 48 B (header + 6 floats + bool + the Int sample count, padded),
+ * the boxed Long key ≈ 16 B, the HashMap.Node ≈ 32 B, and the table slot +
+ * rehash headroom ≈ 16–26 B → ≈ 110–125 B per voxel. "Measured 118 B/voxel"
+ * was measured BEFORE the sample-count field existed (the Voxel then had no
+ * `samples` Int); no JVM test of this repository prints bytes per voxel, so
+ * the figure for the current layout is NOT MEASURED. The PRODUCTION
+ * voxel cap (1.5 M) therefore costs ≈ 180 MB of Java heap when full at the
+ * pre-field figure — two full
  * grids must never coexist, and this test's first symptom was not the doubling
  * at all: the stage blocks' `run { … }` RESOLVED TO THIS OBJECT'S MEMBER
  * run(voxelMeters, onLog) (Kotlin members shadow kotlin.run, and the stage
