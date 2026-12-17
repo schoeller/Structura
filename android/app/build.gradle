@@ -14,6 +14,15 @@ def ciStorePassword = System.getenv("STRUCTURA_STORE_PASSWORD")
 def ciKeyAlias = System.getenv("STRUCTURA_KEY_ALIAS")
 def ciKeyPassword = System.getenv("STRUCTURA_KEY_PASSWORD")
 
+// The phase 0 replay sweep (Phase0SweepTest) replays multi-hundred-MB
+// recordings on the test JVM and needs a raised heap. CI never sets the
+// variable, so CI's heap stays exactly as it is today (unset = Gradle
+// default). Set STRUCTURA_TEST_HEAP (e.g. 12g) for a local sweep run.
+def sweepHeap = System.getenv("STRUCTURA_TEST_HEAP")
+if (sweepHeap != null) {
+    tasks.withType(Test).configureEach { maxHeapSize = sweepHeap }
+}
+
 android {
     namespace = "com.sinhaankur.structura"
     // 36 = Android 16. AGP 8.9.1+ is required for compileSdk 36 (see settings.gradle).

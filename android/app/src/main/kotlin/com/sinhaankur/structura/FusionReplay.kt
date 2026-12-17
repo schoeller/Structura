@@ -212,6 +212,15 @@ object FusionReplay {
         /** Frames whose integration used a recorded corrected pose (the
          *  `poseCorrection` override on, section present — contract 6). */
         val poseCorrectedFrames: Int = 0,
+        /** Depth pixels that passed the per-pixel gates (range, confidence,
+         *  incidence, edge) across all integrated frames — the replay's
+         *  denominator for the fused share. 0 when nothing integrated. */
+        val validDepthPixels: Long = 0,
+        /** Voxel-level updates applied (new + refined) — the engine's
+         *  "observation" count. A pixel ray can observe SEVERAL band voxels,
+         *  so this is NOT the valid-pixel count; the fused share in the
+         *  phase 0 sweep reports both. */
+        val observations: Long = 0,
     ) {
         val meshSha256: String? get() = result?.meshSha256()
         val cloudSha256: String? get() = result?.cloudSha256()
@@ -241,6 +250,8 @@ object FusionReplay {
             b.append(",\"appliedSettings\":${appliedSettings.toJson()}")
             b.append(",\"overrides\":$overridesJson")
             b.append(",\"poseCorrectedFrames\":$poseCorrectedFrames")
+            b.append(",\"validDepthPixels\":$validDepthPixels")
+            b.append(",\"observations\":$observations")
             failureCode?.let { b.append(",\"failureCode\":\"$it\"") }
             failureMessage?.let {
                 b.append(",\"failure\":\"${it.replace("\"", "'")}\"")
@@ -379,7 +390,8 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "no-frames",
                 "No depth frames were integrated — nothing to extract.",
                 recordingSettings, applied, overrides.toJson(),
-                0, integrationMs, 0f, truncated, liveSnapshots, poseCorrectedFrames)
+                0, integrationMs, 0f, truncated, liveSnapshots, poseCorrectedFrames,
+                grid.depthStats.validPixels, grid.integrationStats.observations)
         }
         val extractionStarted = System.nanoTime()
         val fr = try {
@@ -391,7 +403,8 @@ object FusionReplay {
                 "${t.javaClass.simpleName}: ${t.message}",
                 recordingSettings, applied, overrides.toJson(),
                 grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
-                poseCorrectedFrames)
+                poseCorrectedFrames,
+                grid.depthStats.validPixels, grid.integrationStats.observations)
         }
         val extractMs = (System.nanoTime() - extractionStarted) / 1e6f
         if (fr.mesh.triangleCount == 0) {
@@ -401,13 +414,15 @@ object FusionReplay {
                     "(${fr.mesh.skippedCells} cells had unobserved corners).",
                 recordingSettings, applied, overrides.toJson(),
                 grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
-                poseCorrectedFrames)
+                poseCorrectedFrames,
+                grid.depthStats.validPixels, grid.integrationStats.observations)
         }
         return Result(
             frames, integrated, failed, staleSkipped, fr, null, null,
             recordingSettings, applied, overrides.toJson(),
             grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
-            poseCorrectedFrames)
+            poseCorrectedFrames,
+            grid.depthStats.validPixels, grid.integrationStats.observations)
     }
 
     /**
