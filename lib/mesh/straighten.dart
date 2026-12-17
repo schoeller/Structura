@@ -44,6 +44,13 @@ const String planeSourceFitted = 'fitted';
 /// Plane-source value written when the detected planes drove the pass.
 const String planeSourceDetected = 'detected';
 
+/// Written into processMetricsJson (`true`) ONLY for a `fused-voxels` scan
+/// (CONTRACT v2 section 1): the snap is a non-rigid, mesh-only rewrite, so
+/// the scan's plugin points travel through the pass UNCHANGED and the
+/// metrics say so. Every other scan re-derives its cloud from the
+/// straightened mesh and carries NO such key (today's output unchanged).
+const String straightenedPointsUnchangedKey = 'straightenedPointsUnchanged';
+
 /// Why "Straighten walls" is unavailable for [scan], or null when the scan
 /// qualifies. The viewer surfaces the reason verbatim as the disabled
 /// button's tooltip — it must stay honest and specific.
@@ -118,6 +125,7 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
         scan.processMetricsJson,
         r,
         useFitted ? planeSourceFitted : planeSourceDetected,
+        pointsUnchanged: pointsAreTheScan,
       ),
     ),
     // The fitted objects and the straightened mesh agree by construction —
@@ -136,6 +144,7 @@ class StraightenMetrics {
     required this.movedVertices,
     required this.maxDisplacementMeters,
     required this.planeSource,
+    this.pointsUnchanged = false,
   });
 
   /// Vertices snapped onto a straightened plane ([RegularizeVerb.snap]).
@@ -148,6 +157,11 @@ class StraightenMetrics {
   /// ([planeSourceFitted]) or the recorded structural planes
   /// ([planeSourceDetected]).
   final String planeSource;
+
+  /// True ONLY for a `fused-voxels` scan: the plugin points are the scan's
+  /// geometry (CONTRACT v2 section 1) and the mesh-only snap left them
+  /// verbatim — the result message states it. False otherwise.
+  final bool pointsUnchanged;
 }
 
 /// Reads [straightenMetricsOf] back out of a scan's processMetricsJson —
@@ -170,6 +184,7 @@ StraightenMetrics? straightenMetricsOf(Scan scan) {
           decoded[straightenedPlaneSourceKey] is String
               ? decoded[straightenedPlaneSourceKey] as String
               : planeSourceDetected,
+      pointsUnchanged: decoded[straightenedPointsUnchangedKey] == true,
     );
   } catch (_) {
     return null;
@@ -192,12 +207,15 @@ RegularizeOptions _withGravity(RegularizeOptions o, bool gravityAligned) =>
 /// Keep the original processing counts and ADD the straighten record — the
 /// audit trail must show both what processing did and what straightening did
 /// after it. A corrupt prior JSON starts a fresh map instead of throwing.
-/// [planeSource] records which snap targets drove the pass.
+/// [planeSource] records which snap targets drove the pass. [pointsUnchanged]
+/// adds [straightenedPointsUnchangedKey] ONLY for a `fused-voxels` scan —
+/// every other scan's metrics stay byte-for-byte today's shape.
 Map<String, dynamic> _mergeMetrics(
   String? priorJson,
   RegularizeResult r,
-  String planeSource,
-) {
+  String planeSource, {
+  required bool pointsUnchanged,
+}) {
   Map<String, dynamic> merged = {};
   if (priorJson != null) {
     try {
@@ -211,5 +229,6 @@ Map<String, dynamic> _mergeMetrics(
   merged[straightenedVerticesKey] = r.movedVertices;
   merged[straightenedMaxDisplacementKey] = r.maxDisplacementMeters;
   merged[straightenedPlaneSourceKey] = planeSource;
+  if (pointsUnchanged) merged[straightenedPointsUnchangedKey] = true;
   return merged;
 }

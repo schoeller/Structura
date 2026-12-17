@@ -226,6 +226,31 @@ void main() {
       );
     });
 
+    test('the points-unchanged key: present for fused-voxels, absent else', () {
+      // A `fused-voxels` scan keeps its plugin points verbatim (the snap is
+      // non-rigid and mesh-only) — the metrics SAY so, and the metrics
+      // reader surfaces the flag.
+      final fused = qualifyingScan()
+        ..pointCloudOrigin = PointCloudOrigin.fusedVoxels;
+      final fusedResult = straightenRoom(fused, RegularizeOptions());
+      expect(fusedResult.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+      final decodedFused = jsonOf(fusedResult.processMetricsJson!);
+      expect(decodedFused['straightenedPointsUnchanged'], true);
+      expect(
+        straightenMetricsOf(fusedResult)!.pointsUnchanged,
+        isTrue,
+      );
+
+      // Every other scan re-derives its cloud from the straightened mesh:
+      // no such key — today's metrics shape is unchanged (M1).
+      final plain = qualifyingScan()
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh;
+      final plainResult = straightenRoom(plain, RegularizeOptions());
+      final decodedPlain = jsonOf(plainResult.processMetricsJson!);
+      expect(decodedPlain.containsKey('straightenedPointsUnchanged'), isFalse);
+      expect(straightenMetricsOf(plainResult)!.pointsUnchanged, isFalse);
+    });
+
     test('a corrupt prior metrics JSON never throws', () {
       final scan = qualifyingScan()..processMetricsJson = '{broken';
       final result = straightenRoom(scan, RegularizeOptions());
@@ -396,6 +421,71 @@ void main() {
         expect(await ScanStore.hasStraightenBackup(scan.id), isTrue);
       });
       expect(find.text('Undo straighten'), findsOneWidget);
+    });
+
+    testWidgets('fused-voxels scan: the result says the points were left as '
+        'captured', (tester) async {
+      // The scan qualifies (mesh + gravity + ≥3 planes) but its points are
+      // the scan itself: the snap straightens only the by-product mesh.
+      final fused = await pumpSavedScan(
+        tester,
+        qualifyingScan(id: 'straighten-fv')
+          ..pointCloudOrigin = PointCloudOrigin.fusedVoxels,
+      );
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
+        await tester.tap(find.text('Straighten walls'));
+        var waited = 0;
+        while (find.textContaining('Straightened').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining(straightenPointsUnchangedSentence),
+        findsOneWidget,
+        reason: 'a fused-voxels scan states that its points were kept',
+      );
+      // The points themselves travelled through untouched.
+      expect(fused.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+    });
+
+    testWidgets('processed-mesh scan: the result carries no points sentence',
+        (tester) async {
+      // A processed-mesh scan re-derives its cloud from the straightened
+      // mesh — the result reports the shift and nothing about points.
+      final plain = await pumpSavedScan(
+        tester,
+        qualifyingScan(id: 'straighten-pm')
+          ..pointCloudOrigin = PointCloudOrigin.processedMesh,
+      );
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
+        await tester.tap(find.text('Straighten walls'));
+        var waited = 0;
+        while (find.textContaining('Straightened').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining(RegExp('Straightened \\d+ points')),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(straightenPointsUnchangedSentence),
+        findsNothing,
+        reason: 'only a fused-voxels scan carries the points sentence',
+      );
+      expect(plain.pointCloudOrigin, PointCloudOrigin.processedMesh);
     });
 
     testWidgets('undo restores the original mesh bytes and clears the backup',
