@@ -108,10 +108,44 @@ void main() {
         reason: 'the cloud and the mesh are ONE surface',
       );
       expect(cloud.colors.length, cloud.count * 4);
+      // The sample-count section (STC1 flag 0x4): one u32 per point, every
+      // point observed at least once (contract section 2).
+      expect(cloud.hasSampleCount, isTrue);
+      expect(cloud.sampleCount!.length, cloud.count);
+      expect(cloud.sampleCount!.every((s) => s >= 1), isTrue);
       final dims = cloud.dimensions();
       expect(dims.x, closeTo(0.42, 0.04));
       expect(dims.y, closeTo(0.17, 0.04));
       expect(dims.z, closeTo(0.29, 0.04));
+    },
+    skip: !haveFixtures,
+  );
+
+  test(
+    'fused-voxels origin: processing keeps the cloud and its sample counts',
+    () async {
+      final cloud = MeshCodec.decodeCloud(cloudBlob.readAsBytesSync());
+      final mesh = MeshCodec.decodeMesh(meshBlob.readAsBytesSync());
+      final raw = Scan(
+        id: 'fixture',
+        createdAt: DateTime.fromMillisecondsSinceEpoch(0),
+        quality: CaptureQuality.depthFromMotion,
+        mesh: mesh,
+        pointCloud: cloud,
+        pointCloudOrigin: PointCloudOrigin.fusedVoxels,
+      );
+      final processed = await ScanProcessor.process(raw);
+      // "Points are the scan": the fused-voxels cloud is the scan's
+      // geometry, so processing keeps it — same points, same per-point
+      // sample counts, same origin statement (contract section 1).
+      expect(processed.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+      expect(processed.pointCloud, same(raw.pointCloud));
+      expect(processed.pointCloud!.hasSampleCount, isTrue);
+      expect(processed.pointCloud!.sampleCount, same(cloud.sampleCount));
+      expect(
+        processed.pointCloud!.sampleCount!.every((s) => s >= 1),
+        isTrue,
+      );
     },
     skip: !haveFixtures,
   );

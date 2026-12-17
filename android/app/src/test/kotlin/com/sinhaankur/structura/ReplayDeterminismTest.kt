@@ -387,7 +387,10 @@ class ReplayDeterminismTest {
         val mesh = fr.mesh
 
         val meshBlob = StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors)
-        val cloudBlob = StmCodec.encodeStc1(fr.cloudPositions, fr.cloudColors)
+        // The production cloud shape (contract section 2): colours AND the
+        // per-point sample count, flags 0x1 | 0x4, sections in the order
+        // positions, colours, sample count.
+        val cloudBlob = StmCodec.encodeStc1(fr.cloudPositions, fr.cloudColors, fr.cloudSamples)
         File(out, "mesh.stm1").writeBytes(meshBlob)
         File(out, "cloud.stc1").writeBytes(cloudBlob)
         RecordingWriter(File(out, "frames.str1").absolutePath).use { w ->
