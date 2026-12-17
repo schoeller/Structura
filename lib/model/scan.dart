@@ -34,12 +34,14 @@ extension CaptureQualityLabel on CaptureQuality {
 /// (with per-point confidence) — see
 /// `ios/Runner/StructuraCapturePlugin.swift` (`fuseCloudToBlob`, fed from
 /// `lastFrame` only) — while Android's native STC1 is the whole fused
-/// TSDF surface (no per-point confidence). EITHER WAY, post-capture
+/// TSDF surface (no per-point confidence). For BOTH of those, post-capture
 /// processing ([ScanProcessor.process] / the viewer's Optimize, merge,
 /// straighten and undo paths) REPLACES the saved cloud with the processed
 /// mesh's vertices (`cloudFromMesh`), which carry no confidence at all.
-/// The saved cloud is therefore described by the value stored here, never
-/// by the capture quality label.
+/// For [fusedVoxels] the opposite holds: the cloud IS the scan's geometry,
+/// so processing keeps it untouched (the mesh is the by-product). The saved
+/// cloud is therefore described by the value stored here, never by the
+/// capture quality label.
 enum PointCloudOrigin {
   /// The native iOS STC1: points unprojected from the LAST camera frame's
   /// `sceneDepth` only — one field of view, per-point confidence kept.
@@ -52,7 +54,17 @@ enum PointCloudOrigin {
 
   /// The processed mesh's vertices ([cloudFromMesh] and the viewer's
   /// Optimize / merge / straighten / undo paths) — no per-point confidence.
-  processedMesh;
+  processedMesh,
+
+  /// The plugin's fused voxel cloud — "points are the scan": the mean of
+  /// every valid depth sample per 1 cm voxel over the whole recording
+  /// (iOS), or the fused field's surface vertices with their observation
+  /// counts (Android), handed over with the result-map key
+  /// `pointCloudOrigin: 'fused-voxels'`. These points keep their per-point
+  /// arrays (confidence, sample count, class) and are NOT replaced by the
+  /// mesh's vertices anywhere in the pipeline — the mesh stays the
+  /// by-product. Never written for a cloud of zero points.
+  fusedVoxels;
 
   /// The name written to scan.json / review bundles / export headers.
   /// Kebab-case, stable across releases — a persisted value, not [name].
@@ -60,6 +72,7 @@ enum PointCloudOrigin {
         PointCloudOrigin.lastFrameDepth => 'last-frame-depth',
         PointCloudOrigin.fusedDepth => 'fused-depth',
         PointCloudOrigin.processedMesh => 'processed-mesh',
+        PointCloudOrigin.fusedVoxels => 'fused-voxels',
       };
 
   /// Tolerant parse of a persisted [wireName]: unknown, null or empty →
@@ -85,6 +98,8 @@ enum PointCloudOrigin {
         'fused depth of the whole scan ($count points), $tail',
       PointCloudOrigin.processedMesh =>
         'derived from the processed mesh ($count points), $tail',
+      PointCloudOrigin.fusedVoxels =>
+        'fused voxel means of the whole scan ($count points), $tail',
     };
   }
 }
@@ -209,13 +224,28 @@ class MeshData {
 }
 
 /// A colored point cloud — the raw fusion product before/besides meshing.
+///
+/// Two optional per-point arrays ride alongside the classic buffers:
+/// [sampleCount] (STC1 flag `0x4`) and [pointClass] (STC1 flag `0x8`, the
+/// app's class vocabulary — 0 none, 2 floor, 11 road, 32 wall, 33 ceiling,
+/// 34 door, 35 window, 36 unclassified plane, 37 sheet pile, 38 furniture).
+/// An array is kept only when it covers EVERY point: a buffer of any other
+/// length is stored as null, so consumers can index per point without a
+/// length re-check. Every copy and transform helper of this class carries
+/// the arrays through unchanged (a rigid motion moves points, not their
+/// attributes); a copy that rebuilds the cloud from a mesh ([cloudFromMesh])
+/// naturally carries none.
 class PointCloud {
   PointCloud({
     required this.positions,
     Uint8List? colors,
     Float32List? confidence,
+    Uint32List? sampleCount,
+    Uint8List? pointClass,
   })  : colors = colors ?? Uint8List(0),
-        confidence = confidence ?? Float32List(0);
+        confidence = confidence ?? Float32List(0),
+        sampleCount = _exactLength32(sampleCount, positions.length ~/ 3),
+        pointClass = _exactLength8(pointClass, positions.length ~/ 3);
 
   /// 3 floats / point (x, y, z) metres.
   final Float32List positions;
@@ -226,8 +256,70 @@ class PointCloud {
   /// 1 float / point in [0, 1] — sensor confidence; may be empty.
   final Float32List confidence;
 
+  /// 1 uint32 / point — the number of raw depth samples averaged into the
+  /// point (iOS) or the number of observations the fusion made of the
+  /// surface there (Android); null when the cloud carries none.
+  final Uint32List? sampleCount;
+
+  /// 1 uint8 / point — the app's point-class code (see [PointCloudOrigin]
+  /// and the class doc); null when the cloud carries none.
+  final Uint8List? pointClass;
+
+  /// [v] exactly when it holds one entry per point, else null — a
+  /// mismatched tail is worse than no data.
+  static Uint32List? _exactLength32(Uint32List? v, int count) =>
+      (v != null && v.length == count) ? v : null;
+
+  /// [v] exactly when it holds one entry per point, else null.
+  static Uint8List? _exactLength8(Uint8List? v, int count) =>
+      (v != null && v.length == count) ? v : null;
+
   int get count => positions.length ~/ 3;
   bool get isEmpty => positions.isEmpty;
+
+  /// Whether the cloud carries a sample count for every point.
+  bool get hasSampleCount => sampleCount != null;
+
+  /// Whether the cloud carries a class for every point.
+  bool get hasPointClass => pointClass != null;
+
+  /// A copy of this cloud, every array carried over verbatim. Pass a
+  /// replacement buffer only when it matches the new [positions]; buffers
+  /// of a foreign length are dropped ([_exactLength32]/[_exactLength8]).
+  PointCloud copyWith({
+    Float32List? positions,
+    Uint8List? colors,
+    Float32List? confidence,
+    Uint32List? sampleCount,
+    Uint8List? pointClass,
+  }) =>
+      PointCloud(
+        positions: positions ?? this.positions,
+        colors: colors ?? this.colors,
+        confidence: confidence ?? this.confidence,
+        sampleCount: sampleCount ?? this.sampleCount,
+        pointClass: pointClass ?? this.pointClass,
+      );
+
+  /// A rigid transform of every point through [t] (rotation + translation,
+  /// the same [Matrix4] applied to the mesh's vertices). The per-point
+  /// arrays — colours, confidence, sample count, class — are carried
+  /// UNCHANGED: a rigid motion moves points, not their attributes.
+  PointCloud transformedBy(Matrix4 t) {
+    final out = Float32List(positions.length);
+    final v = Vector3.zero();
+    for (var i = 0; i < count; i++) {
+      v
+        ..x = positions[i * 3]
+        ..y = positions[i * 3 + 1]
+        ..z = positions[i * 3 + 2];
+      t.transform3(v);
+      out[i * 3] = v.x;
+      out[i * 3 + 1] = v.y;
+      out[i * 3 + 2] = v.z;
+    }
+    return copyWith(positions: out);
+  }
 
   /// Bounding-box dimensions (metres): width (x), height (y), depth (z).
   Vector3 dimensions() {
