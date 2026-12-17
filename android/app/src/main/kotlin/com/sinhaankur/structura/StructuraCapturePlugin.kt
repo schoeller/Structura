@@ -1143,6 +1143,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
         val report: String
         val mesh: ByteArray
         val cloud: ByteArray
+        var cloudPoints = 0
         source.use { src ->
           // The recording's header JSON (v6) is the DEFAULT for the three
           // contract keys; an explicit replay argument (above) wins over it.
@@ -1172,9 +1173,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
             return@Thread
           }
           mesh = StmCodec.encodeStm1(fr.mesh.positions, fr.mesh.normals, fr.mesh.indices, fr.mesh.colors)
-          cloud = StmCodec.encodeStc1(fr.cloudPositions, fr.cloudColors)
+          cloud = StmCodec.encodeStc1(fr.cloudPositions, fr.cloudColors, fr.cloudSamples)
+          cloudPoints = fr.cloudCount
         }
-        mapOf(
+        val out = linkedMapOf<String, Any>(
             "id" to ("replay-" + UUID.randomUUID().toString()),
             "quality" to "depthFromMotion",
             "gravityAligned" to true,
@@ -1182,6 +1184,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
             "pointCloud" to cloud,
             "replay" to report,
         )
+        // The cloud is the scan's geometry (the Surface Nets vertices of the
+        // fused field, with the per-vertex sample count) only when it holds
+        // at least one point: a zero-point cloud is never "fused-voxels"
+        // (contract section 1).
+        if (cloudPoints > 0) out["pointCloudOrigin"] = "fused-voxels"
+        out
       } catch (t: Throwable) {
         mainHandler.post {
           result.error("replay-failed", "${t.javaClass.simpleName}: ${t.message}", null)
@@ -1375,6 +1383,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
       diagnostics: String? = null,
       featurePointCount: Int = 0,
       featurePoints: ByteArray? = null,
+      cloudPointCount: Int = 0,
     ) {
       if (!beginSettle()) return
       meshBlob = mesh
@@ -1391,6 +1400,11 @@ class StructuraCapturePlugin(private val activity: Activity) :
           "mesh" to mesh,
       )
       cloudBlob?.let { out["pointCloud"] = it }
+      // The cloud carries the sample-count section (flag 0x4, contract
+      // section 2) and is the scan's geometry — the Surface Nets vertices of
+      // the fused field — only when it holds at least one point; with no
+      // point there is no pointCloudOrigin key and today's behaviour stands.
+      if (cloudPointCount > 0) out["pointCloudOrigin"] = "fused-voxels"
       planesJson?.let { out["planes"] = it }
       loopJson?.let { out["loop"] = it }
       diagnosticsJson?.let { out["diagnostics"] = it }

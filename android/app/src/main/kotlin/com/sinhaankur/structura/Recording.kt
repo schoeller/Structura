@@ -46,17 +46,32 @@ object StmCodec {
         return buf.array()
     }
 
-    fun encodeStc1(positions: FloatArray, colors: ByteArray? = null): ByteArray {
+    /** STC1 cloud blob (contract section 2): `u32` magic, `u32` point count,
+     *  `u32` flags, then the sections in the order positions, colours,
+     *  confidence, sample count, classification — little-endian throughout.
+     *  Android writes `0x1 | 0x4` (colours + sample count); a section is
+     *  written only when its array is present and the cloud holds at least
+     *  one point. */
+    fun encodeStc1(
+        positions: FloatArray,
+        colors: ByteArray? = null,
+        samples: IntArray? = null,
+    ): ByteArray {
         require(positions.size % 3 == 0)
         require(colors == null || colors.isEmpty() || colors.size == positions.size / 3 * 4)
+        require(samples == null || samples.isEmpty() || samples.size == positions.size / 3)
         val hasColors = colors != null && colors.isNotEmpty()
-        val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0)
+        val hasSamples = samples != null && samples.isNotEmpty()
+        val flags = (if (hasColors) 0x1 else 0x0) or (if (hasSamples) 0x4 else 0x0)
+        val size = 12 + positions.size * 4 + (if (hasColors) colors.size else 0) +
+            (if (hasSamples) samples.size * 4 else 0)
         val buf = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(0x53544331)
         buf.putInt(positions.size / 3)
-        buf.putInt(if (hasColors) 0x1 else 0x0)
+        buf.putInt(flags)
         for (f in positions) buf.putFloat(f)
         if (hasColors) buf.put(colors)
+        if (hasSamples) for (s in samples) buf.putInt(s)
         return buf.array()
     }
 }
