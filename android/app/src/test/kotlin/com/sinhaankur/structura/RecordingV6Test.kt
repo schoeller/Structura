@@ -306,4 +306,220 @@ class RecordingV6Test {
         }
         assertEquals("voxelCap must be an integer above 0: 0", ex.message)
     }
+
+    // ── F-4: hostile input in the three v6 sections ─────────────────────
+
+    /** The pre-v6 frame layout (everything before the v6 section flags) for
+     *  a 4x4 all-2000 mm packet with [packetId], byte-exact as deserialize
+     *  reads it: the depth plane, then the confidence/yuv/uv flag bytes all
+     *  0 (writeV5File builds the same block). */
+    private fun v5FramePrefix(packetId: Long): ByteBuffer {
+        val w = 4; val h = 4; val stride = w * 2
+        val b = ByteBuffer.allocate(
+            8 * 4 + 4 + 7 * 4 + 4 * 4 + 8 + 1 + 4 * 4 + w * h * 2 + 3)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        b.putLong(packetId)
+        b.putLong(1000); b.putLong(2000); b.putLong(0)
+        b.putInt(TrackingStates.TRACKING)
+        for (v in floatArrayOf(0.5f, 0f, 1f, 0f, 0f, 0f, 1f)) b.putFloat(v)
+        for (v in floatArrayOf(100f, 100f, 2f, 2f)) b.putFloat(v)
+        b.putInt(w); b.putInt(h)
+        b.put(0)                  // no cpu intrinsics
+        b.putInt(w); b.putInt(h); b.putInt(stride); b.putInt(w * h * 2)
+        for (i in 0 until w * h) { b.put(0xD0.toByte()); b.put(0x07) } // 2000 mm
+        b.put(0)                  // no confidence
+        b.put(0)                  // no yuv
+        b.put(0)                  // no uv table
+        return b
+    }
+
+    /** The frame block [v5FramePrefix] + the given trailing bytes (the v6
+     *  section flags and sections under test). */
+    private fun v6BlockBytes(vararg tail: Byte): ByteArray {
+        val out = ByteArrayOutputStream()
+        val p = v5FramePrefix(7)
+        out.write(p.array(), 0, p.position())
+        out.write(tail)
+        return out.toByteArray()
+    }
+
+    /** A hand-built VERSION 6 file: magic/version, the binary settings block
+     *  (the same bytes writeV5File writes), the header JSON behind its i32
+     *  length, then one frame block behind its length + reserved, the CRC32
+     *  and a clean footer. [jsonLenOverride] != null makes the file LIE about
+     *  the JSON length (the declared i32, and NO JSON bytes after it);
+     *  [blockBytesToWrite] < block.size tears the block mid-stream. */
+    private fun writeV6File(
+        block: ByteArray,
+        jsonLenOverride: Int? = null,
+        blockBytesToWrite: Int = block.size,
+    ): File {
+        val file = File.createTempFile("structura-v6-hostile", ".str1")
+        val out = ByteArrayOutputStream()
+        fun i32(v: Int) =
+            out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        fun i64(v: Long) =
+            out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        val s = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+        val mode = "room".toByteArray(Charsets.UTF_8)
+        s.putInt(mode.size); s.put(mode)
+        s.putFloat(0.03f); s.putFloat(0.2f); s.putFloat(12f); s.putFloat(25f)
+        s.putInt(1_500_000); s.putInt(2); s.putInt(64)
+        s.put(1); s.putFloat(0.15f)
+        s.put(0); s.putFloat(0.5f); s.put(1)
+        s.putInt(30)
+        s.putFloat(0.02f); s.putFloat(0.006f); s.putFloat(0.5f); s.put(0)
+        s.put(0); s.putFloat(1f); s.putFloat(0.05f)
+        s.put(1); s.putFloat(4f); s.putFloat(6f); s.putFloat(0.25f)
+        i32(Recording.MAGIC); i32(Recording.VERSION)
+        i32(s.position()); out.write(s.array(), 0, s.position())
+        val json = """{"voxelCap":4096,"confidenceMode":"HARD"}""".toByteArray(Charsets.UTF_8)
+        if (jsonLenOverride == null) {
+            i32(json.size); out.write(json)
+        } else {
+            i32(jsonLenOverride)
+        }
+        i32(block.size); i32(0)
+        out.write(block, 0, minOf(blockBytesToWrite, block.size))
+        i64(crc32(block, 0, block.size))
+        i32(Recording.FOOTER)
+        file.writeBytes(out.toByteArray())
+        return file
+    }
+
+    /** The light section, byte-exact as serialize writes it (52 bytes). */
+    private fun lightSectionBytes(): ByteArray {
+        val b = ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(2)               // lightMode (AMBIENT_INTENSITY)
+        b.putFloat(0.63f)         // ambient intensity
+        b.putFloat(0f)            // colour temperature
+        for (v in floatArrayOf(0.9f, 1f, 1.1f)) b.putFloat(v) // rgb (linear)
+        b.putLong(14_000L)        // exposure ns
+        b.putFloat(0f)            // exposure offset
+        b.putInt(100)             // ISO
+        b.putInt(1)               // AWB mode
+        for (v in floatArrayOf(0.3127f, 0.329f)) b.putFloat(v) // neutral
+        return b.array()
+    }
+
+    /** The pose-fix section, byte-exact as serialize writes it (52 bytes). */
+    private fun poseFixSectionBytes(): ByteArray {
+        val b = ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN)
+        for (v in floatArrayOf(0.1f, 0f, 0f, 0f, 0f, 0f, 1f)) b.putFloat(v)
+        for (v in floatArrayOf(0f, 1f, 0f)) b.putFloat(v)
+        b.putFloat(-1f)
+        b.putInt(0)               // source
+        b.putInt(0)               // inliers
+        return b.array()
+    }
+
+    /** The second-depth section: 32-byte header ([usedBytes] can lie about
+     *  the data length) + [dataLen] data bytes. */
+    private fun secondDepthSectionBytes(dataLen: Int, usedBytes: Int = dataLen): ByteArray {
+        val b = ByteBuffer.allocate(32 + dataLen).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(4); b.putInt(4)  // width, height
+        b.putInt(8)               // rowStride
+        b.putInt(usedBytes)
+        for (v in floatArrayOf(100f, 100f, 2f, 2f)) b.putFloat(v) // fx fy cx cy
+        repeat(dataLen) { b.put((it * 3 + 1).toByte()) }
+        return b.array()
+    }
+
+    /** One byte truncated off a section is refused as a MALFORMED FRAME — a
+     *  RecordingException ("malformed frame N"), not EOF, not an escaping
+     *  IllegalArgumentException (review F-4). */
+    @Test
+    fun truncatedSectionIsRefusedAsMalformedFrame() {
+        val cases = listOf(
+            "light" to (byteArrayOf(1) + lightSectionBytes().copyOf(51)),
+            "pose-fix" to (byteArrayOf(0, 1) + poseFixSectionBytes().copyOf(51)),
+            "second-depth" to
+                (byteArrayOf(0, 0, 1) + secondDepthSectionBytes(32).copyOfRange(0, 32 + 31)),
+        )
+        for ((name, tail) in cases) {
+            val file = writeV6File(v6BlockBytes(*tail))
+            try {
+                val ex = assertThrows(RecordingException::class.java) {
+                    RecordingReader.read(file.absolutePath)
+                }
+                assertTrue(
+                    "$name: wrong message: ${ex.message}",
+                    ex.message!!.startsWith("malformed frame"))
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    /** A section flag byte is 0 (absent) or 1 (present) — anything else is
+     *  refused instead of silently dropping the section (review F-4; the
+     *  reader used to treat 2 as "absent"). */
+    @Test
+    fun sectionFlagByteOtherThanZeroOrOneIsRefused() {
+        val file = writeV6File(v6BlockBytes(2))
+        try {
+            val ex = assertThrows(RecordingException::class.java) {
+                RecordingReader.read(file.absolutePath)
+            }
+            assertTrue(
+                "wrong message: ${ex.message}",
+                ex.message!!.contains("light-section flag 2"))
+        } finally {
+            file.delete()
+        }
+    }
+
+    /** A header JSON length of 0, negative or oversized is refused at read
+     *  time, before any frame (review F-4). */
+    @Test
+    fun hostileHeaderJsonLengthIsRefused() {
+        for (len in listOf(0, -5, 64_000_001)) {
+            val file = writeV6File(v6BlockBytes(0, 0, 0), jsonLenOverride = len)
+            try {
+                val ex = assertThrows(RecordingException::class.java) {
+                    RecordingReader.read(file.absolutePath)
+                }
+                assertEquals("corrupt header json length", ex.message)
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    /** A second-depth `usedBytes` that is a legal RANGE value but lies about
+     *  the block's remaining bytes is refused as a malformed frame — never a
+     *  short buffer handed back as data (review F-4). */
+    @Test
+    fun secondDepthUsedBytesBeyondTheBlockIsRefused() {
+        val file = writeV6File(v6BlockBytes(0, 0, 1) + secondDepthSectionBytes(8, usedBytes = 512))
+        try {
+            val ex = assertThrows(RecordingException::class.java) {
+                RecordingReader.read(file.absolutePath)
+            }
+            assertTrue(
+                "wrong message: ${ex.message}",
+                ex.message!!.startsWith("malformed frame"))
+        } finally {
+            file.delete()
+        }
+    }
+
+    /** A v6 block torn mid-stream reads as `truncated == true` in recover
+     *  mode (no packet, no crash) and is refused in STRICT mode (review
+     *  F-4; RECOVER_INCOMPLETE behaviour unchanged). */
+    @Test
+    fun tornV6BlockInRecoverModeReportsTruncated() {
+        val block = v6BlockBytes(0, 0, 0)
+        val file = writeV6File(block, blockBytesToWrite = block.size / 2)
+        try {
+            val data = RecordingReader.readRecovering(file.absolutePath)
+            assertTrue(data.truncated)
+            assertEquals(0, data.packets.size)
+            assertThrows(RecordingException::class.java) {
+                RecordingReader.read(file.absolutePath)
+            }
+        } finally {
+            file.delete()
+        }
+    }
 }
