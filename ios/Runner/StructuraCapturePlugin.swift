@@ -1642,6 +1642,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// fused scan sits at one level even when single-frame fits wobble.
   /// `nil` → corrections turn only (no shift) until the first fit lands.
   private var floorReferenceHeight: Float?
+  /// Fused frames whose applied correction came from each source code
+  /// (contract 4a: 1 the frame's own depth, 2 the platform's horizontal
+  /// plane, 0 carried over) — the diagnostics' "frames with a correction,
+  /// by source". Counted at the FUSION call site of `updateFloor`, one
+  /// entry per fused frame, so the three entries sum to ≤ `framesFused`
+  /// (frames before the first estimate correct nothing). Main thread only,
+  /// like the rest of the floor state.
+  private var floorFramesBySource = [Int32](repeating: 0, count: 3)
 
   /// Per-frame fusion feed (I-2): at most 10 fused frames per second,
   /// .normal-tracking only, frames that carry LiDAR depth only — a .limited
@@ -1670,6 +1678,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         qx: input.qx, qy: input.qy, qz: input.qz, qw: input.qw,
         anchors: frame.anchors)
       reference = floorReferenceHeight
+      if let f = floor { floorFramesBySource[Int(f.source)] += 1 }
     }
     enqueueFusionJob(fuser, frame, input, floor: floor, referenceHeight: reference)
   }
@@ -2203,14 +2212,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
           "\"points\":\(s.voxels)," +
           "\"refusedVoxels\":\(s.refusedVoxels)," +
           "\"poseCorrection\":\(poseCorrection ? "true" : "false")")
-      // I-3 floor state: what the last estimate was and what height every
-      // frame's correction shares.
+      // I-3 floor state: the last estimate and the "frames with a
+      // correction, by source" counts (index = contract 4a source code
+      // 0/1/2; the three entries sum to ≤ framesFused — see the counter's
+      // comment), plus the height every frame's correction shares.
       if let fit = lastFloorFit {
         fusionJson += ",\"floorSource\":\(fit.source)," +
             "\"floorInliers\":\(fit.inliers)," +
+            "\"floorFrames\":[\(floorFramesBySource[0]),\(floorFramesBySource[1]),\(floorFramesBySource[2])]," +
             "\"floorReferenceHeight\":\(floorReferenceHeight.map { String($0) } ?? "null")}"
       } else {
-        fusionJson += ",\"floorSource\":null,\"floorReferenceHeight\":null}"
+        fusionJson += ",\"floorSource\":null,\"floorFrames\":[0,0,0],\"floorReferenceHeight\":null}"
       }
     }
     return "{\"settings\":\(settingsJson())," +
