@@ -308,9 +308,12 @@ for frameIndex in 1...3 {
     guard floatCount >= 0 else { harnessFail("frame \(frameIndex): negative uv grid") }
     p += 4 + floatCount * 4
   }
-  // VERSION 6: the three trailing flag bytes sit exactly here — after the
-  // last existing section (the depth-to-camera table), in contract 4a order:
-  // hasLight, hasPoseFix, hasDepth2.
+  // VERSION 6 (contract 4a): three sequential sections, each introduced by
+  // its own flag byte AFTER the last existing section (the depth-to-camera
+  // table): u8 hasLight [1: 52 bytes], u8 hasPoseFix [1: 52 bytes],
+  // u8 hasDepth2 [1: i32 w, i32 h, i32 rowStride, i32 usedBytes, 4×f32
+  // intrinsics, data]. The flag bytes are adjacent only when sections are
+  // absent.
   guard p + 3 <= payloadEnd else {
     harnessFail("frame \(frameIndex): no room for the three flag bytes")
   }
@@ -320,12 +323,11 @@ for frameIndex in 1...3 {
   case 2: expected = (1, 0, 1)
   default: expected = (0, 0, 0)
   }
-  let got = (b[p], b[p + 1], b[p + 2])
-  guard got == expected else {
-    harnessFail("frame \(frameIndex): flags \(got) != \(expected)")
+  let hasLight = b[p]; p += 1
+  guard hasLight == expected.0 else {
+    harnessFail("frame \(frameIndex): hasLight \(hasLight) != \(expected.0)")
   }
-  p += 3
-  if got.0 == 1 {
+  if hasLight == 1 {
     // Light section: 52 bytes. Fixed offsets: lightMode i32 @0,
     // ambientIntensity f32 @4, colorTemperature f32 @8, rgbCorrection f32×3
     // @12, exposureNanos i64 @24, exposureOffset f32 @32, sensitivityIso i32
@@ -341,8 +343,16 @@ for frameIndex in 1...3 {
     }
     p += 52
   }
-  if got.1 == 1 { p += 52 } // pose-correction section (flag 0 in this harness)
-  if got.2 == 1 {
+  let hasPoseFix = b[p]; p += 1
+  guard hasPoseFix == expected.1 else {
+    harnessFail("frame \(frameIndex): hasPoseFix \(hasPoseFix) != \(expected.1)")
+  }
+  if hasPoseFix == 1 { p += 52 } // pose-correction section (flag 0 in this harness)
+  let hasDepth2 = b[p]; p += 1
+  guard hasDepth2 == expected.2 else {
+    harnessFail("frame \(frameIndex): hasDepth2 \(hasDepth2) != \(expected.2)")
+  }
+  if hasDepth2 == 1 {
     let w2 = Int(i32at(p))
     let h2 = Int(i32at(p + 4))
     let rs2 = Int(i32at(p + 8))
