@@ -885,6 +885,73 @@ class Scan {
   /// geometry.
   List<MeasuredSpan> spans;
 
+  /// A copy of this scan with every position scaled by [factor] about the
+  /// world origin — the reference-distance scale calibration the viewer's
+  /// `_calibrateScale` applies. The mesh's vertices are scaled into a new
+  /// buffer; the point cloud is scaled ONCE: when the cloud shares the
+  /// mesh's positions buffer (today's mesh-derived clouds do —
+  /// `cloudFromMesh` passes the mesh's own `Float32List` through), the
+  /// already-scaled mesh buffer is reused for the cloud too, so a calibrated
+  /// scan's geometry is `factor ×` the original, never `factor² ×`. A cloud
+  /// with its own buffer (a `fused-voxels` scan) is scaled separately. The
+  /// per-point arrays — colours, confidence, sample count, class — the
+  /// origin, the calibration, spans and every other field ride through
+  /// unchanged (a uniform scale moves positions, not attributes; normals are
+  /// directions and stay). The structural planes are scaled via
+  /// [ScanPlaneInfo.scaledBy] so centres, extents and outlines move with the
+  /// geometry.
+  ///
+  /// Pure: reads `this`, returns a new [Scan]; nothing shared with the
+  /// receiver is mutated.
+  Scan scaledBy(double factor) {
+    final oldMesh = mesh;
+    final meshPositions = Float32List(oldMesh.positions.length);
+    for (var i = 0; i < meshPositions.length; i++) {
+      meshPositions[i] = oldMesh.positions[i] * factor;
+    }
+    final newMesh = MeshData(
+      positions: meshPositions,
+      indices: oldMesh.indices,
+      normals: oldMesh.normals,
+      colors: oldMesh.colors,
+    );
+    final oldCloud = pointCloud;
+    final PointCloud? newCloud;
+    if (oldCloud == null) {
+      newCloud = null;
+    } else {
+      // The cloud's positions ARE the mesh's buffer on today's mesh-derived
+      // clouds (`cloudFromMesh`): reuse the scaled buffer — scaling the cloud
+      // separately would scale the SAME floats a second time (×factor²).
+      final cloudPositions =
+          identical(oldCloud.positions, oldMesh.positions)
+              ? meshPositions
+              : _scaleF32(oldCloud.positions, factor);
+      newCloud = oldCloud.copyWith(positions: cloudPositions);
+    }
+    return Scan(
+      id: id,
+      createdAt: createdAt,
+      quality: quality,
+      mesh: newMesh,
+      pointCloud: newCloud,
+      name: name,
+      gravityAligned: gravityAligned,
+      geo: geo,
+      preset: preset,
+      planes: [for (final plane in planes) plane.scaledBy(factor)],
+      loop: loop,
+      calibration: calibration,
+      diagnosticsJson: diagnosticsJson,
+      recordingPath: recordingPath,
+      processMetricsJson: processMetricsJson,
+      primitives: primitives,
+      pointCloudOrigin: pointCloudOrigin,
+      spans: List.of(spans),
+      loopPoses: loopPoses,
+    );
+  }
+
   /// Stored camera poses for the loop-seam measurement
   /// ([LoopSeamMeasurement.fromPoses]). DATA SEAM, not built end-to-end:
   /// NO build writes this today. The iPhone plugin keeps no pose history
@@ -898,6 +965,15 @@ class Scan {
   /// built; the field stays null and the seam is only measurable once it
   /// exists (Android keeps its own native seam measurement in [loop]).
   final List<LoopSeamPose>? loopPoses;
+}
+
+/// A new [Float32List] with every entry of [src] multiplied by [factor].
+Float32List _scaleF32(Float32List src, double factor) {
+  final out = Float32List(src.length);
+  for (var i = 0; i < src.length; i++) {
+    out[i] = src[i] * factor;
+  }
+  return out;
 }
 
 /// Where a scan was taken, and how its ARCore world frame sits on the Earth.

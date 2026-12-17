@@ -212,20 +212,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
     // Scale ALL geometry consistently (about the world origin): mesh, cloud
     // AND the ARCore plane products (centres + world-space polygons) — a
     // calibration that moves the mesh but leaves the plane outlines behind
-    // would make the two structural products disagree.
-    for (var i = 0; i < _scan.mesh.positions.length; i++) {
-      _scan.mesh.positions[i] *= factor;
-    }
-    final cloud = _scan.pointCloud;
-    if (cloud != null) {
-      for (var i = 0; i < cloud.positions.length; i++) {
-        cloud.positions[i] *= factor;
-      }
-    }
-    for (var i = 0; i < _scan.planes.length; i++) {
-      _scan.planes[i] = _scan.planes[i].scaledBy(factor);
-    }
+    // would make the two structural products disagree. [Scan.scaledBy]
+    // owns the rule: the shared mesh/cloud positions buffer of today's
+    // mesh-derived clouds is scaled ONCE, not once per consumer.
+    final scaled = _scan.scaledBy(factor);
     setState(() {
+      _scan.mesh = scaled.mesh;
+      _scan.pointCloud = scaled.pointCloud;
+      _scan.planes = scaled.planes;
       _scan.calibration = ScanCalibration(
         referenceMeters: reference,
         measuredMeters: measured,
