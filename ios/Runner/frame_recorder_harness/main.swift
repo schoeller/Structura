@@ -858,6 +858,71 @@ do {
   print("harness fusion + floor assertions: OK (16 groups)")
 }
 
+// ── the face-class RAW read (review M1): ARMeshGeometry.classification is
+// ONE UInt8 per face (Apple's documented read: the byte at the face's
+// index), not an 8-byte NS_ENUM integer — checked here on a plain byte
+// array, no ARKit needed. ──
+do {
+  var checks = 0
+  let bytes: [UInt8] = [0, 1, 2, 0, 7, 0, 0, 0, 3]
+  bytes.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+    let base = buf.baseAddress!
+    func read(_ face: Int, bpc: Int = 1, cpv: Int = 1, stride: Int = 1) -> UInt8? {
+      MeshFaceClass.rawFaceClass(base, faceIndex: face, bytesPerComponent: bpc,
+                                 componentsPerVector: cpv, stride: stride)
+    }
+    guard read(1) == 1 else {
+      harnessFail("face-class: face 1 reads \(String(describing: read(1))), want 1")
+    }
+    guard read(4) == 7 else {
+      harnessFail("face-class: face 4 reads \(String(describing: read(4))), want 7")
+    }
+    checks += 2
+    // Face 3's own byte is 0 while the array holds classified faces beside
+    // it (2 at face 2, 7 at face 4) — the old 8-byte little-endian read
+    // folded those neighbour bytes into face 3's value; the one-byte read
+    // must answer exactly its own byte.
+    guard read(3) == 0 else {
+      harnessFail("face-class: face 3 reads \(String(describing: read(3))), want 0")
+    }
+    checks += 1
+    // The last byte of the buffer reads fine (the old 8-byte read overran
+    // the buffer's final faces).
+    guard read(8) == 3 else {
+      harnessFail("face-class: face 8 reads \(String(describing: read(8))), want 3")
+    }
+    checks += 1
+    // A layout that is not one 1-byte component per vector → nil (the
+    // plugin then skips the anchor's faces; no phone has reported such a
+    // layout yet).
+    guard read(0, bpc: 8) == nil else {
+      harnessFail("face-class: bytesPerComponent 8 must give nil")
+    }
+    guard read(0, cpv: 2) == nil else {
+      harnessFail("face-class: componentsPerVector 2 must give nil")
+    }
+    checks += 2
+    // The stride is honoured: 2 bytes per face, the class in the first.
+    let wide: [UInt8] = [0, 99, 1, 99, 2]
+    wide.withUnsafeBytes { (w: UnsafeRawBufferPointer) in
+      guard MeshFaceClass.rawFaceClass(w.baseAddress!, faceIndex: 2,
+                                       bytesPerComponent: 1,
+                                       componentsPerVector: 1,
+                                       stride: 2) == 2 else {
+        harnessFail("face-class: stride-2 face 2 reads wrong, want 2")
+      }
+    }
+    checks += 1
+    // The contract codes of a byte-read wall (raw 1) and floor (raw 2).
+    guard PointClassifier.contractCode(forARClass: Int32(read(1)!)) == 32,
+          PointClassifier.contractCode(forARClass: Int32(read(2)!)) == 2 else {
+      harnessFail("face-class: contract codes of raw 1/2 wrong, want 32/2")
+    }
+    checks += 2
+  }
+  print("harness face-class read: OK (\(checks) checks)")
+}
+
 // ── the pose-correction SECTION bytes (I-3, contract 4a): a SECOND, tiny
 // recording whose one frame carries hasPoseFix = 1 — byte-walked here.
 // Frames 1–3 of the main sample above stay byte-stable (the Android JVM

@@ -2030,7 +2030,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// only (reads ARKit's metal buffers); called from `snapshotForResult`
   /// before the encode moves to the background.
   /// The per-face class lives in the geometry's `classification` source: one
-  /// `ARMeshClassification` (an NS_ENUM NSInteger, 8 bytes) per face — an
+  /// UInt8 byte per face (Apple's `ARMeshGeometry.classification` layout,
+  /// read by `MeshFaceClass.rawFaceClass`; a layout that is not one byte
+  /// per component returns nil and this anchor contributes no faces) — an
   /// ARKit without classification data (or an anchor without it) contributes
   /// no faces and the points stay at code 0. The indices are little-endian
   /// `bytesPerIndex`-byte integers, exactly what the mesh snapshot's
@@ -2083,10 +2085,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         guard ok else { continue }
         let n = Float(perPrim)
         let c = world * simd_float4(sumX / n, sumY / n, sumZ / n, 1)
-        let raw = cBase.advanced(by: fi * clsStride)
-          .assumingMemoryBound(to: Int64.self).pointee
+        // One byte per face (Apple's documented classification layout); a
+        // layout that is not one 1-byte component per vector → skip this
+        // anchor's faces (no phone has reported one).
+        guard let raw = MeshFaceClass.rawFaceClass(
+          UnsafeRawPointer(cBase), faceIndex: fi,
+          bytesPerComponent: clsBuf.bytesPerComponent,
+          componentsPerVector: clsBuf.componentsPerVector,
+          stride: clsStride) else { continue }
         out.append(MeshFaceClass(cx: c.x, cy: c.y, cz: c.z,
-                                 arClass: Int32(truncatingIfNeeded: raw)))
+                                 arClass: Int32(raw)))
       }
     }
     return out
