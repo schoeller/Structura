@@ -503,11 +503,20 @@ class MeshExporters {
   /// confidence gets the values here too, not just the comment line),
   /// `sample_count` (PLY `uint`, 4 bytes little-endian) and `classification`
   /// (PLY `uchar`). Each is appended to the vertex element only when the
-  /// cloud carries it. Standard PLY readers ignore unknown properties;
-  /// MeshLab/CloudCompare list them as custom vertex scalars.
+  /// cloud carries it — carried meaning the buffer covers every point: a
+  /// SHORTER one is treated as absent (the same degrade LAS and PTS
+  /// apply) instead of throwing RangeError (colours are 4 bytes per
+  /// point, confidence 1 float per point). It cannot come from a file or
+  /// the channel
+  /// (decodeCloud sizes every array at exactly the point count); only an
+  /// in-process `copyWith(positions: …)` can produce the mismatch.
+  /// Standard PLY readers ignore unknown properties;
+  /// MeshLab/CloudCompare list them as custom vertex scalars (NOT MEASURED
+  /// — third-party behaviour, taken from their documentation, not run
+  /// here).
   static Uint8List encodePlyCloud(PointCloud c, {PointCloudOrigin? origin}) {
-    final hasColors = c.colors.isNotEmpty;
-    final hasConfidence = c.confidence.isNotEmpty;
+    final hasColors = c.colors.length >= c.count * 4;
+    final hasConfidence = c.confidence.length >= c.count;
     final hasSamples = c.sampleCount != null;
     final hasClass = c.pointClass != null;
     final header = StringBuffer()

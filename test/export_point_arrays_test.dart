@@ -226,7 +226,9 @@ void main() {
       final text = String.fromCharCodes(ply);
       expect(text, contains('property uint sample_count'));
       expect(text, contains('property uchar classification'));
-      // Property ORDER: colour, then sample_count, then classification.
+      // Property ORDER: colour, confidence, sample_count, classification —
+      // confidence sits between colour and sample_count (the codec's
+      // section order, asserted by the offsets below).
       final redAt = text.indexOf('property uchar red');
       final samplesAt = text.indexOf('property uint sample_count');
       final classAt = text.indexOf('property uchar classification');
@@ -267,6 +269,158 @@ void main() {
       expect(text, isNot(contains('classification')));
       expect(text, contains('property float x'));
       expect(text, contains('property uchar red'));
+    });
+  });
+
+  group('PLY: every property combination', () {
+    // D-1d follow-up (review MINOR 2): the writer above pins two
+    // combinations only. This table drives EVERY combination the writer
+    // can emit: the header's property lines in the codec's section order,
+    // body.length == count × stride, and every field read back per vertex.
+
+    const positions = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]; // two points
+    const colors = [10, 20, 30, 255, 40, 50, 60, 255];
+    const confidence = [0.25, 0.75];
+    const samples = [7, 4294967295];
+    const classes = [2, 32];
+
+    /// Build a cloud carrying exactly the arrays [with] names.
+    PointCloud cloudWith(Set<String> with_) => PointCloud(
+          positions: Float32List.fromList(positions),
+          colors: with_.contains('color')
+              ? Uint8List.fromList(colors)
+              : Uint8List(0),
+          confidence: with_.contains('confidence')
+              ? Float32List.fromList(confidence)
+              : Float32List(0),
+          sampleCount: with_.contains('samples')
+              ? Uint32List.fromList(samples)
+              : null,
+          pointClass:
+              with_.contains('class') ? Uint8List.fromList(classes) : null,
+        );
+
+    /// (name, array set, stride, expected property lines in order)
+    final cases = <(String, Set<String>, int, List<String>)>[
+      (
+        'all four arrays',
+        {'color', 'confidence', 'samples', 'class'},
+        24,
+        [
+          'property float x',
+          'property uchar red',
+          'property float confidence',
+          'property uint sample_count',
+          'property uchar classification',
+        ],
+      ),
+      (
+        'colour + confidence',
+        {'color', 'confidence'},
+        19,
+        ['property float x', 'property uchar red', 'property float confidence'],
+      ),
+      (
+        'colour + sample_count',
+        {'color', 'samples'},
+        19,
+        ['property float x', 'property uchar red', 'property uint sample_count'],
+      ),
+      (
+        'confidence without colour',
+        {'confidence'},
+        16,
+        ['property float x', 'property float confidence'],
+      ),
+      (
+        'colour only',
+        {'color'},
+        15,
+        ['property float x', 'property uchar red'],
+      ),
+      (
+        'positions only',
+        {},
+        12,
+        ['property float x'],
+      ),
+    ];
+
+    for (final (name, with_, stride, props) in cases) {
+      test(name, () {
+        final ply = MeshExporters.encodePlyCloud(cloudWith(with_));
+        final text = String.fromCharCodes(ply);
+
+        // Property lines present, absent ones absent, in section order.
+        var at = -1;
+        for (final prop in props) {
+          final next = text.indexOf(prop);
+          expect(next, greaterThan(at), reason: '$prop in order');
+          at = next;
+        }
+        for (final absent in props.isEmpty
+            ? <String>[]
+            : [
+                if (!with_.contains('color')) 'property uchar red',
+                if (!with_.contains('confidence')) 'property float confidence',
+                if (!with_.contains('samples')) 'property uint sample_count',
+                if (!with_.contains('class')) 'property uchar classification',
+              ]) {
+          expect(text, isNot(contains(absent)));
+        }
+        expect(text, contains('element vertex 2'));
+
+        // Binary body: exactly count × stride bytes, every field per vertex.
+        final headerEnd = text.indexOf('end_header') + 'end_header\n'.length;
+        expect(ply.length - headerEnd, 2 * stride, reason: 'body length');
+        final bd = ByteData.sublistView(ply, headerEnd);
+        for (var i = 0; i < 2; i++) {
+          var o = i * stride;
+          expect(bd.getFloat32(o, Endian.little), positions[i * 3],
+              reason: 'vertex $i x',);
+          expect(bd.getFloat32(o + 4, Endian.little), positions[i * 3 + 1],
+              reason: 'vertex $i y',);
+          expect(bd.getFloat32(o + 8, Endian.little), positions[i * 3 + 2],
+              reason: 'vertex $i z',);
+          o += 12;
+          if (with_.contains('color')) {
+            expect(bd.getUint8(o), colors[i * 4], reason: 'vertex $i r');
+            expect(bd.getUint8(o + 1), colors[i * 4 + 1], reason: 'vertex $i g');
+            expect(bd.getUint8(o + 2), colors[i * 4 + 2], reason: 'vertex $i b');
+            o += 3;
+          }
+          if (with_.contains('confidence')) {
+            expect(bd.getFloat32(o, Endian.little), confidence[i],
+                reason: 'vertex $i confidence',);
+            o += 4;
+          }
+          if (with_.contains('samples')) {
+            expect(bd.getUint32(o, Endian.little), samples[i],
+                reason: 'vertex $i sample count',);
+            o += 4;
+          }
+          if (with_.contains('class')) {
+            expect(bd.getUint8(o), classes[i], reason: 'vertex $i class');
+          }
+        }
+      });
+    }
+
+    test('a SHORT buffer degrades to absent — no RangeError (MINOR 1)', () {
+      // Only an in-process copyWith(positions: …) can produce the mismatch;
+      // the writer degrades exactly like LAS and PTS instead of throwing.
+      final ragged = PointCloud(
+        positions: Float32List.fromList(positions),
+        colors: Uint8List.fromList(colors.sublist(0, 4)), // 1 point of colour
+        confidence: Float32List.fromList([0.25]), // 1 point of confidence
+      );
+      final ply = MeshExporters.encodePlyCloud(ragged);
+      final text = String.fromCharCodes(ply);
+      expect(text, contains('element vertex 2'));
+      expect(text, isNot(contains('confidence')));
+      expect(text, isNot(contains('property uchar red')));
+      final headerEnd = text.indexOf('end_header') + 'end_header\n'.length;
+      expect(ply.length - headerEnd, 2 * 12);
     });
   });
 
