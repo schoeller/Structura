@@ -348,7 +348,7 @@ class CaptureChannel {
         : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
     final quality = _qualityFromString(r['quality'] as String?);
     final cloud = cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null;
-    final (origin, diagnosticsJson) = _resolveCloudOrigin(
+    final (origin, diagnosticsJson, _) = _resolveCloudOrigin(
       r: r,
       inferred: quality == CaptureQuality.lidar
           ? PointCloudOrigin.lastFrameDepth
@@ -425,7 +425,7 @@ class CaptureChannel {
     final cloud = (r['pointCloud'] as Uint8List?) != null
         ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
         : null;
-    final (origin, diagnosticsJson) = _resolveCloudOrigin(
+    final (origin, diagnosticsJson, annotations) = _resolveCloudOrigin(
       r: r,
       // Replay runs the shared production fusion (Android only) — without a
       // `pointCloudOrigin` key the cloud is the fused TSDF surface, exactly
@@ -434,6 +434,12 @@ class CaptureChannel {
       cloud: cloud,
       diagnosticsJson: reportRaw,
     );
+    // The notes the scan's diagnostics carry land in the report too (review
+    // finding N4): the replay report and the scan must never disagree about
+    // why the origin statement differs from the plugin's claim.
+    if (report != null && annotations != null) {
+      report.addAll(annotations);
+    }
     return ReplayOutcome(
       report: report,
       scan: Scan(
@@ -646,7 +652,23 @@ String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
 /// [diagnosticsJson] re-encoded with one added `pointCloudOriginRefused`
 /// entry, or a fresh diagnostics object when there was none — so the audit
 /// trail shows why the origin statement differs from the plugin's claim.
-(PointCloudOrigin, String?) _resolveCloudOrigin({
+/// When the plugin's `diagnostics` was NOT a JSON object, its raw text is
+/// kept beside the note (`pointCloudOriginRefusedRawDiagnostics`) instead
+/// of being dropped (review finding N3).
+///
+/// A cloud blob that carries the sample-count/class arrays (flags `0x4` /
+/// `0x8`) WITHOUT the `pointCloudOrigin` key is handled exactly as today —
+/// the origin is inferred, and the arrays cannot survive processing because
+/// no scan of today's origins may keep them — but it leaves a
+/// `pointCloudArraysWithoutOrigin` note in the diagnostics, so the audit
+/// trail says why a plugin's arrays were not honoured (review finding N5).
+///
+/// Returns `(origin, diagnosticsJson, annotations)`: the resolved origin,
+/// the diagnostics JSON to persist, and the notes ADDED here as a map —
+/// `replayRecording` merges the same notes into [ReplayOutcome.report] so
+/// the replay report and the scan's diagnostics never disagree (review
+/// finding N4).
+(PointCloudOrigin, String?, Map<String, String>?) _resolveCloudOrigin({
   required Map<Object?, Object?> r,
   required PointCloudOrigin inferred,
   required PointCloud? cloud,
@@ -656,22 +678,57 @@ String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
     final named = r['pointCloudOrigin'].toString();
     final nonEmpty = cloud != null && !cloud.isEmpty;
     if (named == PointCloudOrigin.fusedVoxels.wireName && nonEmpty) {
-      return (PointCloudOrigin.fusedVoxels, diagnosticsJson);
+      return (PointCloudOrigin.fusedVoxels, diagnosticsJson, null);
     }
     if (named == PointCloudOrigin.fusedVoxels.wireName) {
       const note = "plugin key pointCloudOrigin='fused-voxels' refused: "
           'the cloud is empty; origin inferred instead';
-      final annotated = <String, dynamic>{
-        ...?_tryDecodeJsonObject(diagnosticsJson),
-        'pointCloudOriginRefused': note,
-      };
-      return (inferred, jsonEncode(annotated));
+      final (encoded, added) = _noteDiagnostics(
+        diagnosticsJson,
+        'pointCloudOriginRefused',
+        note,
+      );
+      return (inferred, encoded, added);
     }
     // The three wire names of today (which no plugin writes — the contract
     // reserves the key for `fused-voxels`) and unknown values: behave as
     // today, the inference of the calling path wins.
+  } else if (cloud != null &&
+      (cloud.hasSampleCount || cloud.hasPointClass)) {
+    const note = 'the cloud blob carried the sample-count/class arrays '
+        '(flags 0x4/0x8) without a pointCloudOrigin key: the origin was '
+        "inferred and the arrays are not honoured — only a scan the plugin "
+        "names 'fused-voxels' keeps them";
+    final (encoded, added) = _noteDiagnostics(
+      diagnosticsJson,
+      'pointCloudArraysWithoutOrigin',
+      note,
+    );
+    return (inferred, encoded, added);
   }
-  return (inferred, diagnosticsJson);
+  return (inferred, diagnosticsJson, null);
+}
+
+/// Writes one diagnostic note INTO a diagnostics JSON payload: beside the
+/// keys of a JSON object, or as a fresh object when there was none. When
+/// the payload is NOT a JSON object (corrupt, or another JSON shape), its
+/// raw text is kept beside the note under `<key>RawDiagnostics` instead of
+/// being dropped. Returns the re-encoded JSON and the notes actually added.
+(String, Map<String, String>) _noteDiagnostics(
+  String? diagnosticsJson,
+  String key,
+  String note,
+) {
+  final prior = _tryDecodeJsonObject(diagnosticsJson);
+  final annotated = <String, dynamic>{
+    ...?prior,
+    key: note,
+    if (prior == null &&
+        diagnosticsJson != null &&
+        diagnosticsJson.trim().isNotEmpty)
+      '${key}RawDiagnostics': diagnosticsJson,
+  };
+  return (jsonEncode(annotated), {key: note});
 }
 
 /// Tolerant decode of a diagnostics/report string that should be a JSON

@@ -46,6 +46,16 @@ void main() {
         ),
       );
 
+  /// Today's cloud shape: positions + colour + confidence, NO sample-count /
+  /// class arrays (today's plugins never send flags 0x4/0x8).
+  Uint8List arrayLessCloudBlob() => MeshCodec.encodeCloud(
+        PointCloud(
+          positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+          colors: Uint8List.fromList([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]),
+          confidence: Float32List.fromList([0.5, 0.75, 1.0]),
+        ),
+      );
+
   test("finish + 'fused-voxels' (non-empty cloud) → fusedVoxels, arrays kept",
       () async {
     reply('finish', {
@@ -164,7 +174,9 @@ void main() {
       'id': 'absent-1',
       'quality': 'lidar',
       'mesh': meshBlob(),
-      'pointCloud': cloudBlob(),
+      // Today's cloud shape (no 0x4/0x8 arrays): the diagnostics of today
+      // stay untouched. An array blob without the key is N5, tested below.
+      'pointCloud': arrayLessCloudBlob(),
       'diagnostics': '{"frames":3}',
     });
     final scan = await CaptureChannel.instance.finish().then((r) => r.scan);
@@ -196,5 +208,78 @@ void main() {
         .replayRecording('/tmp/none.str1')
         .then((r) => r.scan!);
     expect(scan2.pointCloudOrigin, PointCloudOrigin.fusedDepth);
+  });
+
+  test('N3: a refusal over a NON-JSON diagnostics keeps the raw text beside '
+      'the note', () async {
+    reply('finish', {
+      'id': 'fv-n3',
+      'quality': 'lidar',
+      'mesh': meshBlob(),
+      'pointCloudOrigin': 'fused-voxels', // no cloud at all → refused
+      'diagnostics': 'not json at all',
+    });
+    final scan = await CaptureChannel.instance.finish().then((r) => r.scan);
+    final d = scan.diagnosticsJson!;
+    expect(d, contains('pointCloudOriginRefused'));
+    expect(
+      d,
+      contains('pointCloudOriginRefusedRawDiagnostics'),
+    );
+    expect(
+      d,
+      contains('not json at all'),
+      reason: 'the plugin payload is kept, never dropped',
+    );
+  });
+
+  test('N4: the refusal note lands in ReplayOutcome.report as well as in '
+      'scan.diagnosticsJson', () async {
+    reply('replayRecording', {
+      'id': 'rp-n4',
+      'quality': 'depthFromMotion',
+      'mesh': meshBlob(),
+      'pointCloudOrigin': 'fused-voxels', // no cloud at all → refused
+      'replay': '{"meshSha256":"abc","appliedRecipe":{}}',
+    });
+    final outcome =
+        await CaptureChannel.instance.replayRecording('/tmp/none.str1');
+    expect(outcome.error, isNull);
+    expect(outcome.report, isNotNull);
+    expect(outcome.report!['meshSha256'], 'abc');
+    expect(outcome.report!['pointCloudOriginRefused'], contains('refused'));
+    expect(
+      outcome.scan!.diagnosticsJson,
+      contains('pointCloudOriginRefused'),
+    );
+  });
+
+  test('N5: arrays without the origin key: today\'s handling plus a '
+      'pointCloudArraysWithoutOrigin note', () async {
+    reply('finish', {
+      'id': 'fv-n5',
+      'quality': 'lidar',
+      'mesh': meshBlob(),
+      'pointCloud': cloudBlob(), // flags 0x4 + 0x8, NO origin key
+      'diagnostics': '{"frames":3}',
+    });
+    final scan = await CaptureChannel.instance.finish().then((r) => r.scan);
+    // Today's handling: the origin is inferred, nothing throws.
+    expect(scan.pointCloudOrigin, PointCloudOrigin.lastFrameDepth);
+    final d = scan.diagnosticsJson!;
+    expect(d, contains('"frames":3'), reason: 'prior keys survive');
+    expect(d, contains('pointCloudArraysWithoutOrigin'));
+
+    // An arrays-LESS cloud without the key: no note — today's wire is
+    // untouched.
+    reply('finish', {
+      'id': 'fv-n5b',
+      'quality': 'lidar',
+      'mesh': meshBlob(),
+      'pointCloud': arrayLessCloudBlob(),
+    });
+    final plain = await CaptureChannel.instance.finish().then((r) => r.scan);
+    expect(plain.pointCloudOrigin, PointCloudOrigin.lastFrameDepth);
+    expect(plain.diagnosticsJson, isNull);
   });
 }
