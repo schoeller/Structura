@@ -1775,6 +1775,7 @@ class ArDepthRenderer(
             val fplane = fimg.planes[0]
             if (fplane.pixelStride != 2) {
               FusionLog.w(TAG, "full depth pixelStride=${fplane.pixelStride} unsupported — no second depth")
+              plugin.secondDepthSkipped.incrementAndGet()
             } else {
               fullDepthW = fimg.width
               fullDepthH = fimg.height
@@ -1785,6 +1786,7 @@ class ArDepthRenderer(
               if (fullDepthBuf == null) {
                 fullDepthW = 0; fullDepthH = 0; fullDepthStride = 0; fullDepthBytes = 0
                 FusionLog.w(TAG, "buffer pool could not serve the second depth — frame records without it")
+                plugin.secondDepthSkipped.incrementAndGet()
               } else {
                 copyInto(fullDepthBuf.buffer, fplane.buffer, fullDepthBytes)
                 // The full depth image shares the camera texture's field of

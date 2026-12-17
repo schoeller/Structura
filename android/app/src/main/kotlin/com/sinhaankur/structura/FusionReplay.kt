@@ -46,6 +46,14 @@ class ReplayOverrides(
      *  present (contract section 6); frames without a section keep their own
      *  pose. Absent → false unless the recording's header JSON says true. */
     val poseCorrection: Boolean? = null,
+    /** Absent-explicit keys that the recording's v6 header supplied as the
+     *  replay default ([withHeaderDefaults], review finding F-9). They ride
+     *  in the merged fields, but they are reported ONLY under
+     *  [headerDefaultsJson] — [toJson] skips them so `overrides` stays
+     *  "what was passed". */
+    private val headerDefaultKeys: Set<String> = emptySet(),
+    /** JSON of exactly [headerDefaultKeys] with the header's values. */
+    val headerDefaultsJson: String = "{}",
 ) {
     val any: Boolean
         get() = integrationMode != null || voxelSizeMeters != null ||
@@ -72,6 +80,21 @@ class ReplayOverrides(
         // too, with the same typed error, before any frame integrates.
         h?.replayRefusal?.let { throw ReplayHeaderRefused(it) }
         if (h == null) return this
+        // F-9: a key the header supplies (no explicit argument) is a DEFAULT:
+        // it rides in the merged field, is reported under headerDefaultsJson,
+        // and is NOT listed in overrides toJson.
+        val defaults = LinkedHashMap<String, String>()
+        if (confidenceMode == null && h.confidenceMode != null) {
+            defaults["confidenceMode"] = "\"${h.confidenceMode}\""
+        }
+        if (voxelCap == null && h.voxelCap != null) {
+            defaults["voxelCap"] = "${h.voxelCap}"
+        }
+        if (poseCorrection == null && h.poseCorrection != null) {
+            defaults["poseCorrection"] = "${h.poseCorrection}"
+        }
+        val defaultsJson = defaults.entries
+            .joinToString(separator = ",", prefix = "{", postfix = "}") { (k, v) -> "\"$k\":$v" }
         return ReplayOverrides(
             integrationMode, voxelSizeMeters, minDepthMeters, maxDepthMeters,
             maxWeight, minConfidence, incidenceEnabled, minIncidenceCos,
@@ -84,6 +107,7 @@ class ReplayOverrides(
             rejectStalePoseDepthPairs, liveSnapshotFrames,
             voxelCap ?: h.voxelCap,
             poseCorrection ?: h.poseCorrection,
+            defaults.keys, defaultsJson,
         )
     }
 
@@ -139,7 +163,10 @@ class ReplayOverrides(
         edgeThresholdRelative?.let { put("edgeThresholdRelative", "$it") }
         edgeThresholdMinMeters?.let { put("edgeThresholdMinMeters", "$it") }
         missingConfidenceWeight?.let { put("missingConfidenceWeight", "$it") }
-        confidenceMode?.let { put("confidenceMode", "\"$it\"") }
+        // F-9: skipped when the header supplied it as the default.
+        if (confidenceMode != null && "confidenceMode" !in headerDefaultKeys) {
+            put("confidenceMode", "\"$confidenceMode\"")
+        }
         confidenceSoftExponent?.let { put("confidenceSoftExponent", "$it") }
         confidenceSoftFloor?.let { put("confidenceSoftFloor", "$it") }
         distanceWeightEnabled?.let { put("distanceWeightEnabled", "$it") }
@@ -148,8 +175,14 @@ class ReplayOverrides(
         distanceWeightFloor?.let { put("distanceWeightFloor", "$it") }
         rejectStalePoseDepthPairs?.let { put("rejectStalePoseDepthPairs", "$it") }
         liveSnapshotFrames?.let { put("liveSnapshotFrames", "$it") }
-        voxelCap?.let { put("voxelCap", "$it") }
-        poseCorrection?.let { put("poseCorrection", "$it") }
+        // F-9: a key the header supplied as the default is reported under
+        // headerDefaults, not here — `overrides` lists only what was passed.
+        if (voxelCap != null && "voxelCap" !in headerDefaultKeys) {
+            put("voxelCap", "$voxelCap")
+        }
+        if (poseCorrection != null && "poseCorrection" !in headerDefaultKeys) {
+            put("poseCorrection", "$poseCorrection")
+        }
         b.append("}")
         return b.toString()
     }
@@ -310,6 +343,10 @@ object FusionReplay {
         /** The effective settings (provenance + overrides) actually applied. */
         val appliedSettings: CaptureSettings,
         val overridesJson: String,
+        /** F-9: the v6 header's values used as replay defaults — the keys
+         *  absent-explicit at [ReplayOverrides.withHeaderDefaults] and
+         *  present in the header. "{}" when no header defaulted anything. */
+        val headerDefaultsJson: String = "{}",
         val voxels: Int,
         /** Total packet integration time, excluding extraction. */
         val integrationMs: Float,
@@ -363,6 +400,7 @@ object FusionReplay {
             b.append(",\"recordingSettings\":${recordingSettings.toJson()}")
             b.append(",\"appliedSettings\":${appliedSettings.toJson()}")
             b.append(",\"overrides\":$overridesJson")
+            b.append(",\"headerDefaults\":$headerDefaultsJson")
             b.append(",\"poseCorrectedFrames\":$poseCorrectedFrames")
             b.append(",\"validDepthPixels\":$validDepthPixels")
             b.append(",\"observations\":$observations")
@@ -503,7 +541,7 @@ object FusionReplay {
             return Result(
                 frames, integrated, failed, staleSkipped, null, "no-frames",
                 "No depth frames were integrated — nothing to extract.",
-                recordingSettings, applied, overrides.toJson(),
+                recordingSettings, applied, overrides.toJson(), overrides.headerDefaultsJson,
                 0, integrationMs, 0f, truncated, liveSnapshots, poseCorrectedFrames,
                 grid.depthStats.validPixels, grid.integrationStats.observations)
         }
@@ -515,7 +553,7 @@ object FusionReplay {
             return Result(
                 frames, integrated, failed, staleSkipped, null, "extract-failed",
                 "${t.javaClass.simpleName}: ${t.message}",
-                recordingSettings, applied, overrides.toJson(),
+                recordingSettings, applied, overrides.toJson(), overrides.headerDefaultsJson,
                 grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
                 poseCorrectedFrames,
                 grid.depthStats.validPixels, grid.integrationStats.observations)
@@ -526,14 +564,14 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "extract-empty",
                 "Surface Nets produced no triangles from ${grid.voxels.size} voxels " +
                     "(${fr.mesh.skippedCells} cells had unobserved corners).",
-                recordingSettings, applied, overrides.toJson(),
+                recordingSettings, applied, overrides.toJson(), overrides.headerDefaultsJson,
                 grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
                 poseCorrectedFrames,
                 grid.depthStats.validPixels, grid.integrationStats.observations)
         }
         return Result(
             frames, integrated, failed, staleSkipped, fr, null, null,
-            recordingSettings, applied, overrides.toJson(),
+            recordingSettings, applied, overrides.toJson(), overrides.headerDefaultsJson,
             grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
             poseCorrectedFrames,
             grid.depthStats.validPixels, grid.integrationStats.observations)
