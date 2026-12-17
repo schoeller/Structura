@@ -166,13 +166,17 @@ class SampleCountTest {
      *  multiset (four of each value — x/y/z parity flips with every index
      *  step, and the eight corners cover both parities exactly four times),
      *  so the expected vertex count is independent of WHICH cell produced
-     *  the vertex: mean (a·4 + b·4)/8, rounded half-up, never the sum. */
+     *  the vertex: mean (a·4 + b·4)/8, rounded half-up, never the sum.
+     *  The rows with a .5 mean pin the rule: 1.5 → 2, 3.5 → 4 and 2.5 → 3
+     *  all round half-UP — the 2.5 row is the one half-to-even would decide
+     *  differently (2), so it is what proves the rounding is half-up. */
     @Test
     fun vertexCountIsTheRoundedMeanOfItsCornersNotTheSum() {
         val cases = listOf(
             1 to 3, // mean 2.0 → 2 (a sum would say 16)
             1 to 2, // mean 1.5 → 2 (half-up rounding; a sum would say 12)
             2 to 5, // mean 3.5 → 4 (half-up rounding)
+            1 to 4, // mean 2.5 → 3 (half-up rounds the tie UP; half-even would say 2)
         )
         for ((a, b) in cases) {
             val expected = Math.round((a * 4f + b * 4f) / 8f)

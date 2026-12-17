@@ -1299,7 +1299,12 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         var hasColor = false
         var r = 0f; var g = 0f; var b = 0f
         /** Observations the integration made of this voxel: ONE OBSERVATION
-         *  is one depth sample's update of one voxel in the truncation band.
+         *  is one UPDATE of one voxel in the truncation band — not one
+         *  depth sample. In the default RAY_BAND mode one depth sample can
+         *  update the same voxel more than once (its ray marches in steps
+         *  of half a voxel and integrates at every step); only VOXEL_CENTER
+         *  counts one per voxel, pixel and frame. No factor between the two
+         *  counts is stated: none is measured.
          *  Creation counts its first observation (the sample that opened the
          *  voxel), every [blendSdf] call counts one more, in both branches —
          *  below the weight cap and at it (a saturated voxel keeps
@@ -1308,9 +1313,12 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
          *  STC1 sample-count section (contract section 2) via
          *  [SurfaceExtractor], which writes the rounded mean of a Surface
          *  Nets cell's eight corners per vertex. Layout: 4 logical bytes;
-         *  the object's 8-byte field padding absorbs them on ART (and on
-         *  HotSpot without compressed oops), so the live fusion on a phone
-         *  does not grow by this field. */
+         *  that the object's 8-byte field padding absorbs them on ART (and
+         *  on HotSpot without compressed oops) is an argument from the
+         *  DECLARED LAYOUT, NOT MEASURED on a device — on a 64-bit ART
+         *  process the live fusion does not grow by this field under that
+         *  argument; a 32-bit process gains 4 bytes per voxel, 6 MB at the
+         *  production cap of 1.5 million voxels (the same arithmetic). */
         var samples = 0
     }
 
