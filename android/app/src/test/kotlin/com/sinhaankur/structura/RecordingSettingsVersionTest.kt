@@ -134,14 +134,15 @@ class RecordingSettingsVersionTest {
     }
 
     @Test
-    fun newRecordingsCarrySettingsVersion5() {
-        assertEquals(5, Recording.VERSION)
+    fun newRecordingsCarrySettingsVersion6() {
+        assertEquals(6, Recording.VERSION)
         assertEquals(4, Recording.VERSION_4)
+        assertEquals(5, Recording.VERSION_5)
         val file = tempRecording("structura-settings-version")
         try {
             RecordingWriter(file.absolutePath).use { it.writeSettings(CaptureSettings()) }
             val version = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
-            assertEquals(Recording.VERSION_5, version)
+            assertEquals(Recording.VERSION_6, version)
         } finally {
             cleanup(file)
         }

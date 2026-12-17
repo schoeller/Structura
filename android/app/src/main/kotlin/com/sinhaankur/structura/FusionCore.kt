@@ -909,6 +909,39 @@ class RawFramePacket(
         private set
     private val releasedOnce = AtomicBoolean(false)
 
+    /**
+     * A copy of this packet with the pose substituted — the replay's
+     * pose-correction path (contract section 6): every buffer reference is
+     * SHARED (release either copy, never both), only the pose differs.
+     */
+    fun withPose(pose: FramePose): RawFramePacket = RawFramePacket(
+        packetId = packetId,
+        frameTimestampNanos = frameTimestampNanos,
+        depthTimestampNanos = depthTimestampNanos,
+        cameraTimestampNanos = cameraTimestampNanos,
+        trackingState = trackingState,
+        pose = pose,
+        depthIntrinsics = depthIntrinsics,
+        cpuIntrinsics = cpuIntrinsics,
+        depth = depth,
+        depthWidth = depthWidth,
+        depthHeight = depthHeight,
+        depthRowStride = depthRowStride,
+        confidence = confidence,
+        confidenceRowStride = confidenceRowStride,
+        cameraYuv = cameraYuv,
+        depthToCameraPixels = depthToCameraPixels,
+        settings = settings,
+        light = light,
+        poseFix = poseFix,
+        fullDepth = fullDepth,
+        fullDepthWidth = fullDepthWidth,
+        fullDepthHeight = fullDepthHeight,
+        fullDepthRowStride = fullDepthRowStride,
+        fullDepthUsedBytes = fullDepthUsedBytes,
+        fullDepthIntrinsics = fullDepthIntrinsics,
+    )
+
     /** Nanosecond submit timestamp, written by the GL thread before enqueue. */
     @Volatile var enqueuedAtNanos: Long = 0L
 
