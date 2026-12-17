@@ -536,6 +536,108 @@ void main() {
       );
       expect(await ScanStore.hasStraightenBackup(scan.id), isFalse);
     });
+
+    test('a fused-voxels backup archives the cloud as a third file; the '
+        'load restores every array; the delete removes the file', () async {
+      final n = roomMesh().vertexCount;
+      final List<double> positions = [...roomMesh().positions, 5, 5, 5];
+      final colors = Uint8List.fromList(
+          List.generate((n + 1) * 4, (i) => (i * 7) % 256),);
+      final confidence =
+          Float32List.fromList(List.generate(n + 1, (i) => i / (n + 1)));
+      final sampleCount =
+          Uint32List.fromList(List.generate(n + 1, (i) => i * 3));
+      final pointClass = Uint8List.fromList(
+          List.generate(n + 1, (i) => i % 2 == 0 ? 0 : 32),);
+      final scan = fusedScan(
+        id: 'straighten-fv-store',
+        positions: positions,
+        colors: colors,
+        confidence: confidence,
+        sampleCount: sampleCount,
+        pointClass: pointClass,
+      );
+      await ScanStore.save(scan);
+      final preCloud = scan.pointCloud!;
+
+      await ScanStore.saveStraightenBackup(
+        scan,
+        planes: List.of(scan.planes),
+        processMetricsJson: scan.processMetricsJson,
+      );
+      // The third file sits beside mesh.raw.stm1 + straighten.json and
+      // carries the cloud in the SAME codec as the scan's own cloud.stc1.
+      final cloudFile =
+          File('${(await ScanStore.root()).path}/${scan.id}/cloud.raw.stc1');
+      expect(await cloudFile.exists(), isTrue,
+          reason: 'a fused-voxels backup must archive the cloud',);
+      expect(
+        await cloudFile.length(),
+        MeshCodec.encodeCloud(preCloud).length,
+        reason: 'the backup cloud costs the STC1 bytes of the cloud itself',
+      );
+
+      final backup = await ScanStore.loadStraightenBackup(scan.id);
+      expect(backup, isNotNull);
+      final restored = backup!.cloud;
+      expect(restored, isNotNull,
+          reason: 'the archived cloud must come back with the mesh',);
+      expect(restored!.positions.length, preCloud.positions.length);
+      for (var i = 0; i < preCloud.positions.length; i++) {
+        expect(restored.positions[i], preCloud.positions[i],
+            reason: 'position float $i must be exactly the original value',);
+      }
+      expect(restored.count, preCloud.count);
+      expect(restored.colors, colors);
+      expect(restored.confidence, confidence);
+      expect(restored.sampleCount, sampleCount);
+      expect(restored.pointClass, pointClass);
+
+      await ScanStore.deleteStraightenBackup(scan.id);
+      expect(await cloudFile.exists(), isFalse,
+          reason: 'deleteStraightenBackup removes the cloud file too',);
+      expect(await ScanStore.loadStraightenBackup(scan.id), isNull);
+    });
+
+    test('a backup of a scan of ANOTHER origin holds no cloud', () async {
+      final scan = qualifyingScan(id: 'straighten-pm-store')
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh;
+      await ScanStore.save(scan);
+      await ScanStore.saveStraightenBackup(
+        scan,
+        planes: List.of(scan.planes),
+        processMetricsJson: scan.processMetricsJson,
+      );
+      final cloudFile =
+          File('${(await ScanStore.root()).path}/${scan.id}/cloud.raw.stc1');
+      expect(await cloudFile.exists(), isFalse,
+          reason: 'only a fused-voxels scan has points to archive — every '
+              'other origin re-derives its cloud from the restored mesh',);
+      final backup = await ScanStore.loadStraightenBackup(scan.id);
+      expect(backup, isNotNull);
+      expect(backup!.cloud, isNull);
+    });
+
+    test('a backup WITHOUT the cloud file (written by an older version) '
+        'loads exactly as before — no cloud, not an error', () async {
+      final scan = fusedScan(
+          id: 'straighten-fv-old', positions: [...roomMesh().positions],);
+      await ScanStore.save(scan);
+      await ScanStore.saveStraightenBackup(
+        scan,
+        planes: List.of(scan.planes),
+        processMetricsJson: scan.processMetricsJson,
+      );
+      // Simulate the older format: only mesh.raw.stm1 + straighten.json.
+      final cloudFile =
+          File('${(await ScanStore.root()).path}/${scan.id}/cloud.raw.stc1');
+      await cloudFile.delete();
+      final backup = await ScanStore.loadStraightenBackup(scan.id);
+      expect(backup, isNotNull);
+      expect(backup!.cloud, isNull,
+          reason: 'an old backup loads exactly as before this change',);
+      expect(backup.mesh.positions.length, roomMesh().positions.length);
+    });
   });
 
   group('viewer "Straighten walls" action', () {
@@ -719,6 +821,152 @@ void main() {
       });
       // The action is "Straighten walls" again.
       expect(find.text('Straighten walls'), findsOneWidget);
+    });
+
+    testWidgets('fused-voxels scan: undo gives the ORIGINAL points back',
+        (tester) async {
+      // Since E-2 the straighten snaps a fused-voxels scan's plugin points;
+      // the undo must therefore give the backed-up cloud back — every
+      // position exactly as it was, the per-point arrays with it, the
+      // origin still fusedVoxels.
+      final n = roomMesh().vertexCount;
+      final prePositions = Float32List.fromList(
+        [...roomMesh().positions, 5, 5, 5],
+      );
+      final preColors = Uint8List.fromList(
+          List.generate((n + 1) * 4, (i) => (i * 7) % 256),);
+      final preConfidence =
+          Float32List.fromList(List.generate(n + 1, (i) => i / (n + 1)));
+      final preSamples =
+          Uint32List.fromList(List.generate(n + 1, (i) => i * 3));
+      final preClass = Uint8List.fromList(
+          List.generate(n + 1, (i) => i % 2 == 0 ? 0 : 32),);
+      final scan = await pumpSavedScan(
+        tester,
+        fusedScan(
+          id: 'straighten-fv-undo',
+          positions: [...prePositions],
+          colors: preColors,
+          confidence: preConfidence,
+          sampleCount: preSamples,
+          pointClass: preClass,
+        ),
+      );
+
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
+        await tester.tap(find.text('Straighten walls'));
+        var waited = 0;
+        while (find.textContaining('Straightened').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      // The snap really moved the points, so the restore below is tested
+      // against a genuinely straightened state.
+      var movedPoints = 0;
+      final snapped = scan.pointCloud!.positions;
+      expect(snapped.length, prePositions.length);
+      for (var i = 0; i < prePositions.length; i++) {
+        if (snapped[i] != prePositions[i]) movedPoints++;
+      }
+      expect(movedPoints, greaterThan(0),
+          reason: 'the straighten must have snapped points for the undo to '
+              'have something to restore',);
+
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Undo straighten'));
+        await tester.tap(find.text('Undo straighten'));
+        var waited = 0;
+        while (find.textContaining('Straighten undone').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      // On screen: the exact original positions, arrays and origin.
+      final cloud = scan.pointCloud!;
+      expect(cloud.positions.length, prePositions.length);
+      for (var i = 0; i < prePositions.length; i++) {
+        expect(cloud.positions[i], prePositions[i],
+            reason: 'position float $i must be exactly the pre-straighten '
+                'value after the undo',);
+      }
+      expect(cloud.colors, preColors);
+      expect(cloud.confidence, preConfidence);
+      expect(cloud.sampleCount, preSamples);
+      expect(cloud.pointClass, preClass);
+      expect(scan.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+      // On disk: the saved scan holds the restored cloud and no backup.
+      await tester.runAsync(() async {
+        final reloaded = await ScanStore.load(scan.id);
+        final rc = reloaded.pointCloud!;
+        expect(rc.positions.length, prePositions.length);
+        for (var i = 0; i < prePositions.length; i++) {
+          expect(rc.positions[i], prePositions[i]);
+        }
+        expect(rc.colors, preColors);
+        expect(rc.pointClass, preClass);
+        expect(reloaded.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
+        expect(await ScanStore.hasStraightenBackup(scan.id), isFalse);
+      });
+    });
+
+    testWidgets('processed-mesh scan: undo keeps today\'s behaviour — the '
+        'cloud is re-derived from the RESTORED mesh', (tester) async {
+      // A scan of another origin has nothing to restore: its cloud is a
+      // by-product of the mesh, so the undo re-derives it from the
+      // restored mesh (never the straightened one).
+      final mesh = roomMesh();
+      final prePositions = Float32List.fromList(mesh.positions);
+      final scan = qualifyingScan(id: 'straighten-pm-undo')
+        ..pointCloudOrigin = PointCloudOrigin.processedMesh
+        ..pointCloud = PointCloud(
+          positions: prePositions,
+          colors: mesh.colors,
+        );
+      await pumpSavedScan(tester, scan);
+
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Straighten walls'));
+        await tester.tap(find.text('Straighten walls'));
+        var waited = 0;
+        while (find.textContaining('Straightened').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(() async {
+        await tester.ensureVisible(find.text('Undo straighten'));
+        await tester.tap(find.text('Undo straighten'));
+        var waited = 0;
+        while (find.textContaining('Straighten undone').evaluate().isEmpty &&
+            waited < 200) {
+          await tester.pump(const Duration(milliseconds: 50));
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          waited++;
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(scan.pointCloudOrigin, PointCloudOrigin.processedMesh);
+      expect(scan.pointCloud!.positions.length, prePositions.length);
+      for (var i = 0; i < prePositions.length; i++) {
+        expect(scan.pointCloud!.positions[i], prePositions[i],
+            reason: 'the undo must re-derive the cloud from the restored '
+                '(pre-straighten) mesh',);
+      }
     });
 
     testWidgets('not gravity-aligned: disabled with the honest reason',

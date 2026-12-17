@@ -923,10 +923,22 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (!mounted) return;
 
     // The state Undo must restore — captured BEFORE anything is replaced.
+    // The cloud rides along ONLY for a fused-voxels scan with points (the
+    // straighten snaps those points, so undo must give them back); holding
+    // the old instance is safe — the pass builds its result as a copy
+    // (copyWith at straighten.dart:122 into a fresh positions array), it
+    // never mutates the old cloud in place. Every other origin re-derives
+    // its cloud from the restored mesh, so there is nothing to hold.
+    final cloud = _scan.pointCloud;
     final backup = StraightenBackup(
       mesh: _scan.mesh,
       planes: List.of(_scan.planes),
       processMetricsJson: _scan.processMetricsJson,
+      cloud: (_scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels &&
+              cloud != null &&
+              !cloud.isEmpty)
+          ? cloud
+          : null,
     );
     final result = straightenRoom(_scan, RegularizeOptions());
     final metrics = straightenMetricsOf(result);
@@ -954,10 +966,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _scan.planes = List.of(result.planes);
       _scan.pointCloud = result.pointCloud;
       // The straighten's own statement, not a blanket processedMesh: a
-      // fused-voxels scan's plugin points travel through the pass untouched
-      // (non-rigid, mesh-only snap) and stay fusedVoxels ("points are the
-      // scan", CONTRACT v2 section 1); every other scan re-derives its
-      // cloud from the straightened mesh — processedMesh.
+      // fused-voxels scan's plugin points follow the snap (the pass hands
+      // them through the same per-vertex rule — straighten.dart:112,122),
+      // and the undo restores them from the backup; every other scan
+      // re-derives its cloud from the straightened mesh — processedMesh.
       _scan.pointCloudOrigin = result.pointCloudOrigin;
       _scan.processMetricsJson = result.processMetricsJson;
       _drift = DeDrift.analyze(result.mesh);
@@ -1003,11 +1015,19 @@ class _ViewerScreenState extends State<ViewerScreen> {
       if (restored.planes.isNotEmpty) {
         _scan.planes = List.of(restored.planes);
       }
-      // Points are the scan (CONTRACT v2 section 1): the straighten never
-      // rewrote a fused-voxels scan's plugin points (non-rigid, mesh-only
-      // pass), so the undo restores only the by-product mesh — the points
-      // and their fused-voxels statement stay exactly as they are.
-      if (_scan.pointCloudOrigin != PointCloudOrigin.fusedVoxels) {
+      // Points are the scan (CONTRACT v2 section 1): since E-2 the
+      // straighten snaps a fused-voxels scan's plugin points, so the undo
+      // restores them from the backup — positions exactly as they were,
+      // colours, confidence, sample count and class with them; the origin
+      // stays fusedVoxels. A backup of an older version holds no cloud
+      // (that version's pass had not touched the points), so the cloud
+      // stays exactly as it is. A scan of any other origin re-derives its
+      // cloud from the restored mesh — processedMesh, as before.
+      if (_scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels) {
+        if (restored.cloud != null) {
+          _scan.pointCloud = restored.cloud;
+        }
+      } else {
         _scan.pointCloud = cloudFromMesh(restored.mesh);
         _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
       }
