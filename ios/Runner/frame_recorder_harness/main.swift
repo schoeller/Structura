@@ -969,33 +969,39 @@ do {
   p += 1
   guard pb[p] == 1 else { harnessFail("pose-fix: hasPoseFix \(pb[p]), want 1") }
   p += 1
+  // The 52 pose-correction bytes follow THEIR OWN flag byte — the round-2
+  // lesson: the three flags are adjacent only when ALL sections are absent,
+  // and here the pose section sits between its flag and the depth2 flag.
+  let ps = p
+  p += 52
   guard pb[p] == 0 else { harnessFail("pose-fix: hasDepth2 \(pb[p]), want 0") }
   p += 1
-  // The 52 pose-correction bytes: correctedPose f32×7, floorNormal f32×3,
-  // floorOffset f32, source i32, inliers i32.
-  guard p + 52 == pPayloadEnd else {
-    harnessFail("pose-fix: section is not exactly the last 52 bytes (at \(p), end \(pPayloadEnd))")
+  // Section + the three flag bytes must end the payload exactly.
+  guard p == pPayloadEnd else {
+    harnessFail("pose-fix: walked to \(p), block ends at \(pPayloadEnd)")
   }
-  guard papprox(pf32(p), 0.2), papprox(pf32(p + 4), 1.2 - 0.42),
-        papprox(pf32(p + 8), -3.0) else {
-    harnessFail("pose-fix: corrected translation \(pf32(p))/\(pf32(p+4))/\(pf32(p+8))")
+  // correctedPose f32×7, floorNormal f32×3, floorOffset f32, source i32,
+  // inliers i32 (read at ps).
+  guard papprox(pf32(ps), 0.2), papprox(pf32(ps + 4), 1.2 - 0.42),
+        papprox(pf32(ps + 8), -3.0) else {
+    harnessFail("pose-fix: corrected translation \(pf32(ps))/\(pf32(ps+4))/\(pf32(ps+8))")
   }
-  guard papprox(pf32(p + 12), 0), papprox(pf32(p + 16), 0),
-        papprox(pf32(p + 20), 0), papprox(pf32(p + 24), 1) else {
+  guard papprox(pf32(ps + 12), 0), papprox(pf32(ps + 16), 0),
+        papprox(pf32(ps + 20), 0), papprox(pf32(ps + 24), 1) else {
     harnessFail("pose-fix: corrected quaternion is not identity")
   }
-  guard papprox(pf32(p + 28), 0), papprox(pf32(p + 32), 1),
-        papprox(pf32(p + 36), 0) else {
-    harnessFail("pose-fix: floorNormal \(pf32(p+28))/\(pf32(p+32))/\(pf32(p+36)), want 0/1/0")
+  guard papprox(pf32(ps + 28), 0), papprox(pf32(ps + 32), 1),
+        papprox(pf32(ps + 36), 0) else {
+    harnessFail("pose-fix: floorNormal \(pf32(ps+28))/\(pf32(ps+32))/\(pf32(ps+36)), want 0/1/0")
   }
-  guard papprox(pf32(p + 40), 0.42) else {
-    harnessFail("pose-fix: floorOffset \(pf32(p + 40)), want 0.42")
+  guard papprox(pf32(ps + 40), 0.42) else {
+    harnessFail("pose-fix: floorOffset \(pf32(ps + 40)), want 0.42")
   }
-  guard pi32(p + 44) == 1 else {
-    harnessFail("pose-fix: source \(pi32(p + 44)), want 1")
+  guard pi32(ps + 44) == 1 else {
+    harnessFail("pose-fix: source \(pi32(ps + 44)), want 1")
   }
-  guard pi32(p + 48) == 48 else {
-    harnessFail("pose-fix: inliers \(pi32(p + 48)), want 48")
+  guard pi32(ps + 48) == 48 else {
+    harnessFail("pose-fix: inliers \(pi32(ps + 48)), want 48")
   }
   guard pu32(pPayloadEnd + 8) == Str1Format.footer else {
     harnessFail("pose-fix: no clean footer at \(pPayloadEnd + 8)")
