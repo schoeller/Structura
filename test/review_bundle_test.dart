@@ -563,7 +563,8 @@ void main() {
   });
 
   test('a fused-voxels cloud WITHOUT the optional arrays: points.ply carries '
-      'positions (+confidence) only', () async {
+      'positions only (no confidence, no sample_count, no classification)',
+      () async {
     final fused = fullScan()
       ..pointCloudOrigin = PointCloudOrigin.fusedVoxels
       ..pointCloud = PointCloud(
@@ -579,6 +580,8 @@ void main() {
         entryOf(archive, 'points.ply')!.content as List<int>;
     final ply = utf8.decode(plyBytes, allowMalformed: true);
     expect(ply, contains('element vertex 2'));
+    expect(ply, contains('property float x'));
+    expect(ply, isNot(contains('property float confidence')));
     expect(ply, isNot(contains('sample_count')));
     expect(ply, isNot(contains('classification')));
   });
