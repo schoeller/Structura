@@ -390,12 +390,22 @@ void main() {
   group('scan.json is written atomically', () {
     Future<File> metaFile() async =>
         File('${(await ScanStore.root()).path}/test-1/scan.json');
-    File tmpFile(Directory root) => File('${root.path}/test-1/scan.json.tmp');
+
+    /// Any temp leftover of scan.json under [writeAtomically]'s per-call
+    /// unique name (`scan.json.<pid>.<serial>.tmp`) — files a finished save
+    /// must never leave behind.
+    List<String> tmpLeftovers(Directory root) => Directory(
+          p.join(root.path, 'test-1'),
+        )
+            .listSync()
+            .map((e) => e.path.split(Platform.pathSeparator).last)
+            .where((n) => RegExp(r'^scan\.json\.\d+\.\d+\.tmp$').hasMatch(n))
+            .toList();
 
     test('save lands the metadata via a temp file + rename: no .tmp is left '
         'behind and nothing else in the directory changed', () async {
       await ScanStore.save(makeScan());
-      expect(tmpFile(tmp).existsSync(), isFalse);
+      expect(tmpLeftovers(tmp), isEmpty);
       final names = Directory(p.join(tmp.path, 'test-1'))
           .listSync()
           .map((e) => e.path.split(Platform.pathSeparator).last)
@@ -415,7 +425,7 @@ void main() {
     test('rename also leaves no temp file behind', () async {
       await ScanStore.save(makeScan());
       await ScanStore.rename('test-1', 'Renamed');
-      expect(tmpFile(tmp).existsSync(), isFalse);
+      expect(tmpLeftovers(tmp), isEmpty);
       expect((await ScanStore.load('test-1')).name, 'Renamed');
     });
 
@@ -426,12 +436,13 @@ void main() {
         () => ScanStore.rename('test-1', 'Fallback name'),
         createFile: (path) => _FlakyFile(
           path,
-          failWrites: (p) => p.endsWith('scan.json.tmp'),
+          failWrites: (p) =>
+              RegExp(r'scan\.json\.\d+\.\d+\.tmp$').hasMatch(p),
         ),
       );
       final j = json.decode(await (await metaFile()).readAsString());
       expect(j['name'], 'Fallback name');
-      expect(tmpFile(tmp).existsSync(), isFalse);
+      expect(tmpLeftovers(tmp), isEmpty);
     });
 
     test('a write that fails entirely leaves the previous scan.json intact '
@@ -445,7 +456,9 @@ void main() {
           () => ScanStore.save(makeScan()..name = 'Never written'),
           createFile: (path) => _FlakyFile(
             path,
-            failWrites: (p) => p.contains('scan.json'),
+            failWrites: (p) =>
+                p.endsWith('scan.json') ||
+                RegExp(r'scan\.json\.\d+\.\d+\.tmp$').hasMatch(p),
           ),
         ),
         throwsA(isA<FileSystemException>()),
@@ -453,9 +466,125 @@ void main() {
 
       final after = await (await metaFile()).readAsString();
       expect(after, before, reason: 'the previous metadata is untouched');
-      expect(tmpFile(tmp).existsSync(), isFalse);
+      expect(tmpLeftovers(tmp), isEmpty);
       final list = await ScanStore.list();
       expect(list.single.name, 'Test scan');
+    });
+  });
+
+  group('overlapping saves of one scan (unique temp names)', () {
+    /// A scan whose geometry differs from [makeScan]'s, so a torn or
+    /// half-rotated state is detectable byte-for-byte.
+    Scan makeBigScan({String id = 'race-1'}) {
+      const n = 400;
+      final mesh = MeshData(
+        positions:
+            Float32List.fromList(List.generate(n * 3, (i) => (i % 17) * 0.25)),
+        indices:
+            Uint32List.fromList(List.generate((n - 2) * 3, (i) => (i * 7) % n)),
+      );
+      return makeScan(id: id)
+        ..mesh = mesh
+        ..pointCloud = PointCloud(
+          positions:
+              Float32List.fromList(List.generate(n * 3, (i) => 1 + i * 0.5)),
+          colors: Uint8List.fromList(List.generate(n * 4, (i) => i % 256)),
+        );
+    }
+
+    bool sameBytes(List<int> a, List<int> b) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+
+    bool sameMeshBytes(MeshData a, MeshData b) =>
+        sameBytes(MeshCodec.encodeMesh(a), MeshCodec.encodeMesh(b));
+
+    test('several unawaited saves while load() hammers: no throw, every '
+        'field complete or absent, the disk ends on the last save', () async {
+      final id = 'race-1';
+      final first = makeScan(id: id);
+      await ScanStore.save(first); // a complete state before the race
+      final last = makeBigScan(id: id);
+      final lastMeshBytes = MeshCodec.encodeMesh(last.mesh);
+
+      // Three saves of the SAME final state, started without awaiting —
+      // each holds a temp file + rename in flight at once.
+      final saves = <Future<String>>[
+        ScanStore.save(last),
+        ScanStore.save(last),
+        ScanStore.save(last),
+      ];
+
+      // 200 loads DURING the saves: none may throw, and every field comes
+      // back complete — one of the two complete states (the pre-race one or
+      // the final one) — or absent (empty/null). Never a half-written
+      // mixture: for the atomically written scan.json that means the name
+      // is always the real one (a torn scan.json would degrade to the
+      // identity stub name 'Scan').
+      var completeLoads = 0;
+      for (var i = 0; i < 200; i++) {
+        final loaded = await ScanStore.load(id);
+        expect(loaded.name, 'Test scan',
+            reason: 'scan.json is only ever renamed complete — load $i saw '
+                'metadata that is neither the old nor the new state',);
+        final m = loaded.mesh;
+        if (m.positions.isEmpty) {
+          expect(m.indices, isEmpty,
+              reason: 'an absent mesh is empty everywhere — never partial');
+        } else {
+          expect(
+            sameMeshBytes(m, last.mesh) || sameMeshBytes(m, first.mesh),
+            isTrue,
+            reason: 'a present mesh must be ONE COMPLETE state — the '
+                'pre-race one or the final one (load $i)',
+          );
+          completeLoads++;
+        }
+        final c = loaded.pointCloud;
+        if (c != null && !c.isEmpty) {
+          expect(
+            sameBytes(MeshCodec.encodeCloud(c),
+                    MeshCodec.encodeCloud(last.pointCloud!)) ||
+                sameBytes(MeshCodec.encodeCloud(c),
+                    MeshCodec.encodeCloud(first.pointCloud!)),
+            isTrue,
+            reason: 'a present cloud must be ONE COMPLETE state — the '
+                'pre-race one or the final one (load $i)',
+          );
+        }
+      }
+      expect(completeLoads, greaterThan(0),
+          reason: 'the pre-race complete state must be readable throughout',);
+
+      // The racing saves all succeed, and afterwards the disk holds the
+      // last save — byte-exact, with no temp leftover beside it.
+      for (final f in saves) {
+        await f;
+      }
+      final finalScan = await ScanStore.load(id);
+      expect(
+        sameBytes(MeshCodec.encodeMesh(finalScan.mesh), lastMeshBytes),
+        isTrue,
+        reason: 'after the saves the disk holds the last save',
+      );
+      expect(
+        sameBytes(
+          MeshCodec.encodeCloud(finalScan.pointCloud!),
+          MeshCodec.encodeCloud(last.pointCloud!),
+        ),
+        isTrue,
+      );
+      expect(finalScan.name, 'Test scan');
+      final leftovers = Directory(p.join(tmp.path, id))
+          .listSync()
+          .map((e) => e.path.split(Platform.pathSeparator).last)
+          .where((n) => n.endsWith('.tmp'))
+          .toList();
+      expect(leftovers, isEmpty, reason: 'no temp file survives the saves');
     });
   });
 
@@ -475,9 +604,13 @@ void main() {
         reason: 'a corrupt file is never rewritten into a half-true scan',
       );
       expect(
-        File(p.join((await ScanStore.root()).path, 'test-1', 'scan.json.tmp'))
-            .existsSync(),
-        isFalse,
+        Directory(p.join((await ScanStore.root()).path, 'test-1'))
+            .listSync()
+            .map((e) => e.path.split(Platform.pathSeparator).last)
+            .where((n) => n.endsWith('.tmp')),
+        isEmpty,
+        reason: 'the atomic rename of a corrupt scan.json leaves no temp '
+            'file behind either',
       );
     });
 
@@ -489,7 +622,6 @@ void main() {
       await ScanStore.rename('test-1', 'Renamed');
       expect(await meta.readAsString(), '[1, 2, 3]');
     });
-
     test('a corrupt scan.geojson does not undo the rename', () async {
       await ScanStore.save(makeScan());
       final geo = File('${(await ScanStore.root()).path}/test-1/scan.geojson');
