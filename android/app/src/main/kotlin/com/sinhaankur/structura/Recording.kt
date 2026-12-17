@@ -132,9 +132,13 @@ object Recording {
 /**
  * The STR1 v6 header JSON (contract 4b), reduced to the keys Android reads
  * back into a replay: `voxelCap` (int), `confidenceMode` ("HARD" or "SOFT"),
- * `poseCorrection` (bool). A reader ignores keys (and values) it does not
- * know, so a null field means "absent or unparsable" and the replay keeps
- * the file's binary settings for it. The JSON is one FLAT object of numbers,
+ * `poseCorrection` (bool). A reader ignores KEYS (and unparsable values) it
+ * does not know, so a null field means "absent or unparsable" and the replay
+ * keeps the file's binary settings for it — with one exception, review
+ * finding F-2: a `voxelCap` of 0 or less and an unknown `confidenceMode` are
+ * kept (raw) so the replay can REFUSE them with the same typed error the
+ * argument path uses, before any frame integrates (see
+ * [RecordingHeader.replayRefusal]). The JSON is one FLAT object of numbers,
  * booleans and quoted strings — the only shape any writer produces
  * ([CaptureSettings.toJson] on Android, the contract's fixed key set on iOS)
  * — parsed here without a JSON library so the JVM reader stays dependency-free.
@@ -142,14 +146,34 @@ object Recording {
 class RecordingHeader(
     val voxelCap: Int?,
     val confidenceMode: ConfidenceMode?,
+    /** The raw string of an unknown `confidenceMode`; null when the value is
+     *  absent or a known HARD/SOFT (the replay refuses the unknown ones). */
+    val confidenceModeRaw: String?,
     val poseCorrection: Boolean?,
     /** The exact bytes the file carried, for provenance and diagnostics. */
     val rawJson: String,
 ) {
+    /**
+     * The replay's typed refusal for this header (review F-2), or null when
+     * the replay may apply it. One value, two entry paths (replay argument
+     * and header default), one behaviour: the message is exactly the error
+     * the argument path refuses with (plugin `replayRecording`: `voxelCap`
+     * above 0, `confidenceMode` HARD/SOFT).
+     */
+    val replayRefusal: String?
+        get() {
+            val cap = voxelCap
+            if (cap != null && cap <= 0) return "voxelCap must be an integer above 0: $cap"
+            val raw = confidenceModeRaw
+            if (raw != null) return "unknown confidenceMode: $raw (use HARD or SOFT)"
+            return null
+        }
+
     companion object {
         fun parse(json: String): RecordingHeader {
             var voxelCap: Int? = null
             var confidenceMode: ConfidenceMode? = null
+            var confidenceModeRaw: String? = null
             var poseCorrection: Boolean? = null
             var i = 0
             while (i < json.length) {
@@ -173,7 +197,8 @@ class RecordingHeader(
                         confidenceMode = try {
                             ConfidenceMode.valueOf(value)
                         } catch (_: IllegalArgumentException) {
-                            FusionLog.w("Recording", "header confidenceMode '$value' unknown — ignored")
+                            confidenceModeRaw = value // F-2: kept for the replay's refusal
+                            FusionLog.w("Recording", "header confidenceMode '$value' unknown — refused at replay")
                             null
                         }
                     }
@@ -190,12 +215,13 @@ class RecordingHeader(
                                 FusionLog.w("Recording", "header voxelCap '$value' unparsable — ignored")
                             }
                         }
+                        // F-5 lands later; the bare-value parse stays as it is for now.
                         "poseCorrection" -> poseCorrection = value == "true"
                     }
                     i = end
                 }
             }
-            return RecordingHeader(voxelCap, confidenceMode, poseCorrection, json)
+            return RecordingHeader(voxelCap, confidenceMode, confidenceModeRaw, poseCorrection, json)
         }
     }
 }

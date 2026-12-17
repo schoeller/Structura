@@ -1166,7 +1166,15 @@ class StructuraCapturePlugin(private val activity: Activity) :
         source.use { src ->
           // The recording's header JSON (v6) is the DEFAULT for the three
           // contract keys; an explicit replay argument (above) wins over it.
-          val effectiveOverrides = overrides.withHeaderDefaults(src.header)
+          // F-2: a header whose voxelCap/confidenceMode the argument path
+          // would refuse is refused here with the SAME typed error, before
+          // any frame integrates.
+          val effectiveOverrides = try {
+            overrides.withHeaderDefaults(src.header)
+          } catch (e: ReplayHeaderRefused) {
+            mainHandler.post { result.error("replay-failed", e.message, null) }
+            return@Thread
+          }
           val outcome = FusionReplay.replaySequential(src, effectiveOverrides)
           report = outcome.reportJson()
           val fr = outcome.result

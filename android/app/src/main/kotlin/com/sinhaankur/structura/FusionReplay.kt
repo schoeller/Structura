@@ -1,6 +1,15 @@
 package com.sinhaankur.structura
 
 /**
+ * Thrown when a recording's v6 header JSON carries a value the replay must
+ * REFUSE (review finding F-2): a `voxelCap` of 0 or less, or an unknown
+ * `confidenceMode`. The message is the SAME typed error the replay-argument
+ * path refuses with — one value, two entry paths, one behaviour — and the
+ * refusal happens before any frame integrates.
+ */
+class ReplayHeaderRefused(message: String) : IllegalArgumentException(message)
+
+/**
  * ReplayOverrides — ablation settings applied at replay time WITHOUT touching
  * the recording. Applied to BOTH the grid and every packet's effective
  * settings (integration reads the effective settings, never the packet's
@@ -59,6 +68,9 @@ class ReplayOverrides(
      * (and no pose correction). Older files carry no header and are unaffected.
      */
     fun withHeaderDefaults(h: RecordingHeader?): ReplayOverrides {
+        // F-2: a header value the argument path would refuse is refused here
+        // too, with the same typed error, before any frame integrates.
+        h?.replayRefusal?.let { throw ReplayHeaderRefused(it) }
         if (h == null) return this
         return ReplayOverrides(
             integrationMode, voxelSizeMeters, minDepthMeters, maxDepthMeters,
