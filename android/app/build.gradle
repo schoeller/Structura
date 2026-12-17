@@ -20,6 +20,15 @@ def ciKeyPassword = System.getenv("STRUCTURA_KEY_PASSWORD")
 // default). Set STRUCTURA_TEST_HEAP (e.g. 12g) for a local sweep run.
 def sweepHeap = System.getenv("STRUCTURA_TEST_HEAP")
 if (sweepHeap != null) {
+    // F-8: a typo'd value (e.g. "12GB" or "1.5g") fails at CONFIGURATION
+    // time, naming the variable, the value and the accepted form — not
+    // minutes into a sweep as an obscure worker failure.
+    if (!(sweepHeap =~ /^[0-9]+[kKmMgG]?$/).matches()) {
+        throw new GradleException(
+            "STRUCTURA_TEST_HEAP='${sweepHeap}' is not a valid JVM heap size: " +
+            "expected digits with an optional unit k/K/m/M/g/G, e.g. 12g " +
+            "(accepted form: ^[0-9]+[kKmMgG]?\$)")
+    }
     tasks.withType(Test).configureEach { maxHeapSize = sweepHeap }
 }
 
