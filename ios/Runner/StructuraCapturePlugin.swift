@@ -2104,9 +2104,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   /// Take the result snapshot on the main thread (main thread only).
-  private func snapshotForResult() -> ResultSnapshot {    // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
-    // view that saw it), not just the last frame — so the entire space is colored,
-    // not only the final field of view. Falls back to lastFrame if no keyframes.
+  ///
+  /// Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
+  /// view that saw it), not just the last frame — so the entire space is colored,
+  /// not only the final field of view. Falls back to lastFrame if no keyframes.
+  private func snapshotForResult() -> ResultSnapshot {
     var samplers = keyframes
     if samplers.isEmpty, let f = lastFrame { samplers = [ColorSampler(frame: f, retainPixels: true)] }
     // The point cloud reads the retained frame's depth pixel buffers and a

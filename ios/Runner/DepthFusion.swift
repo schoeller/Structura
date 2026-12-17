@@ -89,9 +89,14 @@ final class VoxelFuser {
   /// Worst-case table size at the DEFAULT cap (12 000 000 voxels): the
   /// table grows by doubling to the next power of two that keeps the load
   /// factor at or under 0.75 — 12 000 000 / 0.75 = 16 000 000 → 2^24 =
-  /// 16 777 216 slots × 52 bytes ≈ 872 MB. A scan only reaches it by
-  /// actually filling 12 M voxels (the plan's 1066 s corridor take fused
-  /// 8.19 M); a short scan never allocates it. NOT MEASURED on a phone.
+  /// 16 777 216 slots. A `Cell` holds 52 bytes of fields; at 8-byte
+  /// alignment its stride is 56, so the full table is ≈ 940 MB — and
+  /// `grow()` keeps the OLD table alive while it rehashes into the new
+  /// one (a transient ≈ 1.41 GB at the last doubling, on top of the
+  /// FusedCloud arrays and the STC1 blob). A scan only reaches the steady
+  /// size by actually filling 12 M voxels (the plan's 1066 s corridor take
+  /// fused 8.19 M); a short scan never allocates it. NOT MEASURED on a phone
+  /// (the layout arithmetic is derived, not compiled).
   struct Cell {
     /// Packed integer voxel key, BIASED +1 (0 = empty slot, see `pack`).
     var key: UInt64 = 0
