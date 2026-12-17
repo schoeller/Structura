@@ -174,13 +174,19 @@ void main() {
     final out = straightenRoom(scan, RegularizeOptions());
 
     expect(out.pointCloudOrigin, PointCloudOrigin.fusedVoxels);
-    expect(
-      identical(out.pointCloud, cloud),
-      isTrue,
-      reason: 'the snap is mesh-only — the points travel through',
-    );
-    expect(out.pointCloud!.sampleCount, cloud.sampleCount);
-    expect(out.pointCloud!.pointClass, cloud.pointClass);
+    // E-2 (points are the scan): for fused-voxels the points FOLLOW the
+    // snap — a copied cloud whose eligible points landed on the straightened
+    // mesh's vertices (the cloud here is one position per mesh vertex), not
+    // the untouched instance.
+    expect(identical(out.pointCloud, cloud), isFalse);
+    expect(out.pointCloud!.positions, out.mesh.positions,
+        reason: 'every point snapped bit-exactly to its mesh vertex',);
+    expect(out.pointCloud!.count, cloud.count);
+    // The arrays ride through as the SAME instances — only positions move.
+    expect(out.pointCloud!.colors, same(cloud.colors));
+    expect(out.pointCloud!.confidence, same(cloud.confidence));
+    expect(out.pointCloud!.sampleCount, same(cloud.sampleCount));
+    expect(out.pointCloud!.pointClass, same(cloud.pointClass));
     // The straightening engaged (metrics recorded, planes adjusted).
     expect(out.processMetricsJson, isNotNull);
     expect(out.processMetricsJson, contains('straighten'));
