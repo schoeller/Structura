@@ -449,7 +449,9 @@ do {
   // 3) The quaternion unprojection, exact: one pixel dead-centre (px = py = 0)
   //    at z = 1 → camera-space (0, 0, −1); rotated 90° about Y
   //    (q = (0, √½, 0, √½)) that lands at world (−1, 0, 0).
-  let q = Float.sqrt(0.5)
+  // √½ through the protocol method (`squareRoot`), not a module function:
+  // the harness compiles on macOS AND the Runner on iOS with one spelling.
+  let q = Float(0.5).squareRoot()
   let p = VoxelFuser.unproject(u: 2, v: 2, z: 1, fx: 1, fy: 1, cx: 2, cy: 2,
                                tx: 0, ty: 0, tz: 0, qx: 0, qy: q, qz: 0, qw: q)
   guard approx(p.0, -1, 1e-6), approx(p.1, 0, 1e-6), approx(p.2, 0, 1e-6) else {
@@ -539,5 +541,75 @@ do {
   guard u32le(stc, 12 + 20) == 7, stc[12 + 24] == 0 else {
     harnessFail("fusion 7: STC1 count/classification bytes wrong")
   }
-  print("harness fusion assertions: OK (7 groups)")
+
+  // 8) THE BRIEF'S HAND-COMPUTED CASE: three samples in two frames, of which
+  //    two fall into ONE voxel. Frame A: width 2 × height 1, depth [1, 1],
+  //    fx = fy = 100, cx = cy = −0.5, identity pose. px = (u + 0.5)/100 ∈
+  //    {0.005, 0.015} → ix = floor(px/0.1) = 0 for both; py = −0.005 →
+  //    iy = floor(−0.05) = −1; z = 1 → iz = floor(−1/0.1) = −10 (0.1 is not
+  //    exactly representable, −1/0.1 ≈ −9.999…, floor −10). ONE voxel.
+  //    Confidence [2, 0] → sample confidences 1.0 and 0.0 — the confidence-0
+  //    sample is STILL a sample (no filter), so the count must be 2 and the
+  //    mean confidence 0.5. Mean position ((0.005 + 0.015)/2, −0.005, −1) =
+  //    (0.01, −0.005, −1). Frame B: the same camera translated tz = +0.5, so
+  //    z → −0.5 and iz = −5: a SECOND voxel; its depth [0.05, 1] has only
+  //    u = 1 inside the window (0.05 < minDepth 0.2 drops u = 0) → ONE
+  //    sample, count 1, mean (0.015, −0.005, −0.5), confidence 1/2 = 0.5.
+  let w2 = 2, h2 = 1
+  let fuser8 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 1000, minDepth: 0.2, maxDepth: 8.0))
+  fuser8.addFrame(depth: [1.0, 1.0], width: w2, height: h2,
+                  fx: 100, fy: 100, cx: -0.5, cy: -0.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: [2, 0], colourAt: { _, _, _ in (10, 20, 30) })
+  fuser8.addFrame(depth: [0.05, 1.0], width: w2, height: h2,
+                  fx: 100, fy: 100, cx: -0.5, cy: -0.5,
+                  tx: 0, ty: 0, tz: 0.5, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: [2, 1], colourAt: { _, _, _ in (200, 100, 50) })
+  let c8 = fuser8.finish()
+  guard c8.pointCount == 2, fuser8.stats.framesFused == 2,
+        fuser8.stats.samples == 3, fuser8.stats.voxels == 2 else {
+    harnessFail("fusion 8: \(c8.pointCount) points, stats \(fuser8.stats), want 2 points / 2 frames / 3 samples / 2 voxels")
+  }
+  // Slot order is table order, not insertion order: find each point BY its
+  // count (2 and 1), then check that point's hand-computed mean.
+  guard let i2 = c8.counts.firstIndex(of: 2), let i1 = c8.counts.firstIndex(of: 1) else {
+    harnessFail("fusion 8: counts \(c8.counts), want exactly one 2 and one 1")
+  }
+  guard approx(c8.positions[i2 * 3], 0.01), approx(c8.positions[i2 * 3 + 1], -0.005),
+        approx(c8.positions[i2 * 3 + 2], -1), approx(c8.confidence[i2], 0.5),
+        c8.colors[i2 * 3] == 10, c8.colors[i2 * 3 + 1] == 20,
+        c8.colors[i2 * 3 + 2] == 30, c8.classification[i2] == 0 else {
+    harnessFail("fusion 8: two-sample voxel is (\(c8.positions[i2 * 3]), \(c8.positions[i2 * 3 + 1]), \(c8.positions[i2 * 3 + 2])) conf \(c8.confidence[i2]), want (0.01, −0.005, −1) conf 0.5")
+  }
+  guard approx(c8.positions[i1 * 3], 0.015), approx(c8.positions[i1 * 3 + 1], -0.005),
+        approx(c8.positions[i1 * 3 + 2], -0.5), approx(c8.confidence[i1], 0.5),
+        c8.colors[i1 * 3] == 200, c8.colors[i1 * 3 + 1] == 100,
+        c8.colors[i1 * 3 + 2] == 50 else {
+    harnessFail("fusion 8: one-sample voxel is (\(c8.positions[i1 * 3]), \(c8.positions[i1 * 3 + 1]), \(c8.positions[i1 * 3 + 2])) conf \(c8.confidence[i1]), want (0.015, −0.005, −0.5) conf 0.5")
+  }
+
+  // 9) A CAP OF 1: one voxel, one refusal — and the surviving voxel keeps
+  //    accumulating: frame A once more → count 2 + 2 = 4, voxels still 1,
+  //    refusedVoxels still 1, mean confidence (1 + 0 + 1 + 0)/4 = 0.5.
+  let fuser9 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 1, minDepth: 0.2, maxDepth: 8.0))
+  fuser9.addFrame(depth: [1.0, 1.0], width: w2, height: h2,
+                  fx: 100, fy: 100, cx: -0.5, cy: -0.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: [2, 0], colourAt: { _, _, _ in (0, 0, 0) })
+  fuser9.addFrame(depth: [0.05, 1.0], width: w2, height: h2,
+                  fx: 100, fy: 100, cx: -0.5, cy: -0.5,
+                  tx: 0, ty: 0, tz: 0.5, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: [2, 1], colourAt: { _, _, _ in (0, 0, 0) })
+  fuser9.addFrame(depth: [1.0, 1.0], width: w2, height: h2,
+                  fx: 100, fy: 100, cx: -0.5, cy: -0.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: [2, 0], colourAt: { _, _, _ in (0, 0, 0) })
+  let c9 = fuser9.finish()
+  guard fuser9.stats.voxels == 1, fuser9.stats.refusedVoxels == 1,
+        c9.pointCount == 1, c9.counts == [4], approx(c9.confidence[0], 0.5) else {
+    harnessFail("fusion 9: cap 1 gives stats \(fuser9.stats), counts \(c9.counts), conf \(c9.confidence), want 1 voxel / 1 refusal / [4] / 0.5")
+  }
+  print("harness fusion assertions: OK (9 groups)")
 }

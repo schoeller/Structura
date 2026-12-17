@@ -2047,6 +2047,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
           "\"framesFused\":\(s.framesFused)," +
           "\"samples\":\(s.samples)," +
           "\"voxels\":\(s.voxels)," +
+          // "points": every occupied voxel emits exactly one mean point at
+          // finish, so the fused cloud's point count IS the voxel count.
+          "\"points\":\(s.voxels)," +
           "\"refusedVoxels\":\(s.refusedVoxels)," +
           "\"poseCorrection\":\(poseCorrection ? "true" : "false")}"
     }
