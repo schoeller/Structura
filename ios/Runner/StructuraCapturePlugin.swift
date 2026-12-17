@@ -2211,7 +2211,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
           // finish, so the fused cloud's point count IS the voxel count.
           "\"points\":\(s.voxels)," +
           "\"refusedVoxels\":\(s.refusedVoxels)," +
-          "\"poseCorrection\":\(poseCorrection ? "true" : "false")")
+          "\"poseCorrection\":\(poseCorrection ? "true" : "false")"
       // I-3 floor state: the last estimate and the "frames with a
       // correction, by source" counts (index = contract 4a source code
       // 0/1/2; the three entries sum to ≤ framesFused — see the counter's
