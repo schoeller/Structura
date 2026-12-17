@@ -1715,19 +1715,14 @@ class ArDepthRenderer(
         try {
           val le = frame.lightEstimate
           if (le.state != com.google.ar.core.LightEstimate.State.NOT_VALID) {
-            // ARCore's colour correction is a linear-light XYZ tristimulus
-            // triple; the STR1 field is LINEAR RGB. Convert XYZ → linear
-            // sRGB with the sRGB primaries matrix:
-            //   R =  3.2406·X − 1.5372·Y − 0.4986·Z
-            //   G = −0.9689·X + 1.8758·Y + 0.0415·Z
-            //   B =  0.0557·X − 0.2040·Y + 1.0570·Z
-            val cc = FloatArray(3)
+            // ARCore reports GAMMA-space RGB scale factors (red, green = 1.0,
+            // blue) plus the pixel intensity in a FOUR-component array. The
+            // STR1 field is LINEAR RGB: each factor to the power 2.2, clamped
+            // at 0 — the conversion lives in FusionCore's
+            // rgbCorrectionFromGamma (CONTRACT.md erratum E-1).
+            val cc = FloatArray(4)
             le.getColorCorrection(cc, 0)
-            val x = cc[0]; val y = cc[1]; val z = cc[2]
-            val linearRgb = floatArrayOf(
-                3.2406f * x - 1.5372f * y - 0.4986f * z,
-                -0.9689f * x + 1.8758f * y + 0.0415f * z,
-                0.0557f * x - 0.2040f * y + 1.0570f * z)
+            val linearRgb = rgbCorrectionFromGamma(cc[0], cc[1], cc[2])
             val meta = try { frame.imageMetadata } catch (_: Exception) { null }
             fun metaLong(key: Int, absent: Long): Long =
                 try { meta?.getLong(key) ?: absent } catch (_: Exception) { absent }

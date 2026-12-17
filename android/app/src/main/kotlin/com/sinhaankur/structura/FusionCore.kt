@@ -727,7 +727,7 @@ class FrameLightSample(
     val ambientIntensity: Float,
     /** Kelvin; 0 when absent (ARCore has no colour temperature). */
     val colorTemperature: Float,
-    /** Colour correction converted to LINEAR RGB (see the renderer). */
+    /** Colour correction converted to LINEAR RGB (see [rgbCorrectionFromGamma]). */
     val rgbCorrection: FloatArray,
     /** Exposure duration, nanoseconds; 0 when absent. */
     val exposureNanos: Long,
@@ -745,6 +745,26 @@ class FrameLightSample(
         require(neutralColorPoint.size == 2) { "neutralColorPoint must hold r and g" }
     }
 }
+
+/**
+ * ARCore colour correction → the STR1 v6 `rgbCorrection` field (linear RGB).
+ *
+ * ARCore `LightEstimate.getColorCorrection(out, 0)` reports THREE GAMMA-space
+ * RGB scale factors (red, green — always 1.0, the reference baseline — blue)
+ * plus the pixel intensity in a FOUR-component array; it is NOT an XYZ
+ * tristimulus and must never be multiplied with a colour matrix. The ARCore
+ * reference (`com.google.ar.core.LightEstimate`) says: "Color correction
+ * values are reported in gamma color space. ... If rendering in linear
+ * space, first convert the values to linear space by rising to the power
+ * 2.2." So: each factor to the power 2.2, clamped at 0 (a negative, NaN or
+ * infinite factor becomes 0) — no matrix (CONTRACT.md erratum E-1).
+ */
+fun rgbCorrectionFromGamma(r: Float, g: Float, b: Float): FloatArray =
+    floatArrayOf(gammaToLinear(r), gammaToLinear(g), gammaToLinear(b))
+
+private fun gammaToLinear(factor: Float): Float =
+    if (!factor.isFinite() || factor <= 0f) 0f
+    else factor.toDouble().pow(2.2).toFloat()
 
 /**
  * Plain per-frame pose correction — the payload of the STR1 v6

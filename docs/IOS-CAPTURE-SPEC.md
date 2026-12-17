@@ -173,14 +173,16 @@ flag (`hasLight`, `hasPoseFix`, `hasDepth2`, in that order):
 
 What Android writes in this round: live capture enables
 `Config.LightEstimationMode.AMBIENT_INTENSITY` and records the **light**
-section on every frame whose estimate is valid (mode 2; the ARCore XYZ
-correction converted to linear RGB with the sRGB primaries matrix; exposure,
-ISO, AWB mode and neutral colour point from `imageMetadata` when available);
-the **second depth** section only when the start argument `recordFullDepth`
-is set (default false) — the full depth image, copied like the fused one;
-the **pose-correction** section is never written (`hasPoseFix = 0` — Android
-has no per-frame floor estimate yet), but the reader consumes it and the
-replay can apply it.
+section on every frame whose estimate is valid (mode 2; the ARCore
+**gamma-space RGB correction factors** (red, green = always 1.0, blue) each
+raised to the power 2.2 into linear RGB — ARCore's correction is not an XYZ
+tristimulus, and `getColorCorrection` writes a four-component array;
+exposure, ISO, AWB mode and neutral colour point from `imageMetadata` when
+available); the **second depth** section only when the start argument
+`recordFullDepth` is set (default false) — the full depth image, copied like
+the fused one; the **pose-correction** section is never written (`hasPoseFix
+= 0` — Android has no per-frame floor estimate yet), but the reader consumes
+it and the replay can apply it.
 
 Replay overrides (the replay call's arguments): `voxelCap` (integer above 0;
 replaces the recording's cap), `confidenceMode` (`HARD`/`SOFT`),
