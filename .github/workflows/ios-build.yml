@@ -86,7 +86,7 @@ jobs:
           # compiled as a plain macOS program. The output is read by a JVM test
           # on the Android side: proof that an iPhone recording is readable.
           mkdir -p /tmp/ios-rec
-          swiftc -O ios/Runner/FrameRecorder.swift ios/Runner/frame_recorder_harness/main.swift -o /tmp/ios-rec/harness
+          swiftc -O ios/Runner/FrameRecorder.swift ios/Runner/DepthFusion.swift ios/Runner/frame_recorder_harness/main.swift -o /tmp/ios-rec/harness
           # The harness takes the path of the recording file to produce.
           /tmp/ios-rec/harness /tmp/ios-rec/ios_sample.str1 | tee /tmp/ios-rec/log.txt
           find /tmp/ios-rec -name '*.str1*' -o -name '*.meta.json' | xargs ls -la

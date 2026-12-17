@@ -109,6 +109,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// the smoothed scene depth as a second depth section per frame, and the
   /// session config requests `.smoothedSceneDepth` frame semantics.
   private var recordSmoothedDepth = false
+  /// The fusion (I-2, contract section 1): the fuser of THIS session and the
+  /// serial queue (OFF the main thread) its jobs run on — one bounded frame
+  /// per job, nothing on the main thread waits for it except the drain a
+  /// finish/checkpoint does before reading the fused cloud. Nil when the
+  /// start argument `fusionVoxelSize` is ≤ 0 (fusion off — the result keeps
+  /// the legacy last-frame cloud). Jobs capture the fuser INSTANCE they were
+  /// made for, so a stale job of a superseded session can never fuse into
+  /// the new session's fuser.
+  private var voxelFuser: VoxelFuser?
+  private let fusionQueue = DispatchQueue(label: "structura.fusion")
 
   // ── what `start` ACTUALLY applied (echoed to the HUD via startInfo) ───────
   /// The explicit capture scope. iOS honours the mode through its depth
@@ -506,6 +516,18 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // startInfo event and diagnostics settings report.
     appliedMinDepth = min(max(appliedMinDepth, 0.05), 8.0)
     appliedMaxDepth = min(max(appliedMaxDepth, appliedMinDepth + 0.1), 8.0)
+    // ── fusion (I-2): on whenever `fusionVoxelSize` > 0 (the default 0.01
+    // turns it on; ≤ 0 switches it off and the result keeps the legacy
+    // last-frame cloud). The fuser's depth window is the APPLIED window
+    // above — the same honest LiDAR reach the legacy cloud applies — so a
+    // fused sample and a legacy sample obey one validity rule.
+    if fusionVoxelSize > 0 {
+      voxelFuser = VoxelFuser(config: VoxelFuser.Config(
+        voxelSize: Float(fusionVoxelSize), voxelCap: voxelCap,
+        minDepth: appliedMinDepth, maxDepth: appliedMaxDepth))
+    } else {
+      voxelFuser = nil
+    }
     keyframeSpacingMeters = appliedMode == "object" ? 0.2
         : (appliedMode == "outdoor" ? 0.5 : 0.35)
     requestedVoxel = args?["voxelSize"] as? Double
@@ -526,6 +548,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     recordingFinalPath = nil
     lastRecordedTimestampNanos = 0
     recordingFrameSeq = 0
+    lastFusedTimestampNanos = 0
     if recordRequested, let dir = recordDir {
       do {
         try FileManager.default.createDirectory(atPath: dir,
@@ -680,6 +703,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     if let rec = frameRecorder {
       recordFrameForRecording(rec, frame)
     }
+
+    // ── fusion (I-2): the fused cloud the result delivers as the scan —
+    // at most 10 fused frames per second (its own throttle, independent of
+    // the recording's), .normal-tracking only, depth-carrying frames only.
+    // see fuseFrame / enqueueFusionJob below.
+    fuseFrame(frame)
 
     // ── session stats (Android SessionStats.onFrame parity) ─────────────────
     // depthSeen here means "this frame carried LiDAR depth" — the iOS stand-in
@@ -1535,6 +1564,140 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       depth2: depth2)
   }
 
+  // MARK: - Fusion (I-2, contract section 1: the scan is the fused voxels)
+
+  /// One frame's fusion job input: plain arrays copied on the main thread
+  /// while ARKit's buffers are alive; the fusion queue reads nothing else.
+  /// The pose is the pose the fusion uses (ARKit's until I-3 corrects it to
+  /// the floor), world-from-camera, translation + quaternion.
+  private struct FusionInput {
+    let depth: [Float]
+    let width: Int
+    let height: Int
+    let fx: Float
+    let fy: Float
+    let cx: Float
+    let cy: Float
+    let tx: Float
+    let ty: Float
+    let tz: Float
+    let qx: Float
+    let qy: Float
+    let qz: Float
+    let qw: Float
+    /// ARKit confidence 0/1/2 per depth pixel, or nil (map absent — every
+    /// sample then counts at confidence 1).
+    let confidence: [UInt8]?
+  }
+
+  /// ARFrame.timestamp (nanos) of the last FUSED frame — the fusion's own
+  /// ≤10 fps throttle, independent of the recording's (a session without a
+  /// recording fuses too; a recording must not change what a fused scan saw).
+  private var lastFusedTimestampNanos: Int64 = 0
+
+  /// Per-frame fusion feed (I-2): at most 10 fused frames per second,
+  /// .normal-tracking only, frames that carry LiDAR depth only — a .limited
+  /// pose would put drifted points into the scan, exactly why the recording
+  /// and the keyframe ring skip them. Builds NO recording sections (no
+  /// DEPTH16, no subsampled YUV, no depth→camera grid — the fusion needs
+  /// none of them) and hands one bounded job to the fusion queue.
+  private func fuseFrame(_ frame: ARFrame) {
+    guard let fuser = voxelFuser else { return }
+    guard isTrackingNormally(frame.camera) else { return }
+    let nanos = Int64(frame.timestamp * 1_000_000_000.0)
+    if lastFusedTimestampNanos != 0
+        && nanos - lastFusedTimestampNanos < 100_000_000 { return }
+    guard let input = makeFusionInput(frame) else { return }
+    lastFusedTimestampNanos = nanos
+    enqueueFusionJob(fuser, frame, input)
+  }
+
+  /// Fusion-only extraction: the plain arrays of ONE frame — Float32-metres
+  /// depth (a private copy: the buffer unlocks when this returns; the job
+  /// runs later, off the main thread), ARKit's confidence map (0/1/2 — iOS
+  /// has one, unlike the Android recordings), the pose and the depth
+  /// intrinsics (the camera intrinsics scaled to THIS depth map's
+  /// resolution — the same values the packet stores).
+  private func makeFusionInput(_ frame: ARFrame) -> FusionInput? {
+    guard #available(iOS 14.0, *) else { return nil }
+    guard let arDepth = frame.sceneDepth ?? frame.smoothedSceneDepth else { return nil }
+    let depthMap = arDepth.depthMap
+    CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+    let dw = CVPixelBufferGetWidth(depthMap)
+    let dh = CVPixelBufferGetHeight(depthMap)
+    guard dw > 0, dh > 0, let dBase = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+    let dRowBytes = CVPixelBufferGetBytesPerRow(depthMap)
+    var depth = [Float](repeating: 0, count: dw * dh)
+    for row in 0..<dh {
+      let src = dBase.advanced(by: row * dRowBytes).assumingMemoryBound(to: Float32.self)
+      depth.replaceSubrange(row * dw..<(row + 1) * dw,
+                            with: UnsafeBufferPointer(start: src, count: dw))
+    }
+    var confidence: [UInt8]?
+    if let confMap = arDepth.confidenceMap {
+      CVPixelBufferLockBaseAddress(confMap, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(confMap, .readOnly) }
+      let cw = CVPixelBufferGetWidth(confMap)
+      let ch = CVPixelBufferGetHeight(confMap)
+      if cw == dw, ch == dh, let cBase = CVPixelBufferGetBaseAddress(confMap) {
+        let cRowBytes = CVPixelBufferGetBytesPerRow(confMap)
+        var conf = [UInt8](repeating: 2, count: dw * dh)
+        for row in 0..<dh {
+          let src = cBase.advanced(by: row * cRowBytes).assumingMemoryBound(to: UInt8.self)
+          conf.replaceSubrange(row * dw..<(row + 1) * dw,
+                               with: UnsafeBufferPointer(start: src, count: dw))
+        }
+        confidence = conf
+      }
+    }
+    let cam = frame.camera
+    let intr = cam.intrinsics
+    let refW = Float(cam.imageResolution.width)
+    let refH = Float(cam.imageResolution.height)
+    let t = cam.transform
+    // The quaternion, extracted the SAME way the recording's packet pose is
+    // (FramePoseRecord.make, Shepperd) — I-3 will swap this for the
+    // floor-corrected pose and the frame block will record both.
+    let pose = FramePoseRecord.make(
+      translation: (t.columns.3.x, t.columns.3.y, t.columns.3.z),
+      r00: t.columns.0.x, r01: t.columns.1.x, r02: t.columns.2.x,
+      r10: t.columns.0.y, r11: t.columns.1.y, r12: t.columns.2.y,
+      r20: t.columns.0.z, r21: t.columns.1.z, r22: t.columns.2.z)
+    return FusionInput(
+      depth: depth, width: dw, height: dh,
+      fx: intr[0][0] * Float(dw) / refW,
+      fy: intr[1][1] * Float(dh) / refH,
+      cx: intr[2][0] * Float(dw) / refW,
+      cy: intr[2][1] * Float(dh) / refH,
+      tx: pose.tx, ty: pose.ty, tz: pose.tz,
+      qx: pose.qx, qy: pose.qy, qz: pose.qz, qw: pose.qw,
+      confidence: confidence)
+  }
+
+  /// Hand ONE frame to the fusion queue. The sampler copies the 640-wide
+  /// colour grid + its depth out of the frame NOW (`retainPixels: true`,
+  /// ~0.66 MB — ARKit recycles the buffers); the job reads only plain data
+  /// and this immutable sampler. The job captures the fuser INSTANCE, so a
+  /// stale job of a superseded session can never fuse into the new
+  /// session's fuser. The grey fallback is the exact one the legacy cloud
+  /// writes for an unseen point (`fuseCloudToBlob`: ?? (128, 128, 128)).
+  private func enqueueFusionJob(_ fuser: VoxelFuser, _ frame: ARFrame,
+                                _ input: FusionInput) {
+    let sampler = ColorSampler(frame: frame, retainPixels: true)
+    fusionQueue.async { [self, fuser, sampler, input] in
+      fuser.addFrame(
+        depth: input.depth, width: input.width, height: input.height,
+        fx: input.fx, fy: input.fy, cx: input.cx, cy: input.cy,
+        tx: input.tx, ty: input.ty, tz: input.tz,
+        qx: input.qx, qy: input.qy, qz: input.qz, qw: input.qw,
+        confidence: input.confidence,
+        colourAt: { x, y, z in
+          sampler.color(atWorld: SIMD3<Float>(x, y, z)) ?? (128, 128, 128)
+        })
+    }
+  }
+
   /// `ARCamera.exposureDuration` (TimeInterval seconds in Swift) as whole
   /// nanoseconds; 0 when the value is not a valid positive time (contract
   /// 4a: "0 when absent").
@@ -1626,6 +1789,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let samplers: [ColorSampler]
     let anchors: [MeshAnchorSnapshot]
     let cloudBlob: Data?
+    /// "fused-voxels" exactly when the fused cloud carries ≥ 1 point and
+    /// replaced `cloudBlob` (contract section 1) — the key is ABSENT
+    /// otherwise, so a fusion-off or empty-fusion result keeps the legacy
+    /// shape Dart already reads.
+    let cloudOrigin: String?
     let planesJson: String?
     let diagnosticsJson: String
     /// The closed `frames.str1` path when a finish linked a healthy recording
@@ -1688,10 +1856,27 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // The point cloud reads the retained frame's depth pixel buffers and a
     // live (non-retained) ColorSampler, so it is fused HERE, on the main
     // thread, exactly as before; only the mesh fusion moves to the background.
-    let cloudBlob = lastFrame.flatMap { fuseCloudToBlob(frame: $0) }
+    var cloudBlob = lastFrame.flatMap { fuseCloudToBlob(frame: $0) }
+    // ── the fused cloud (I-2) REPLACES the last-frame cloud when it has at
+    // least one point (contract section 1): drain the fusion queue first —
+    // its jobs are enqueued from THIS queue (the main thread) and never hop
+    // back, so a sync drain here cannot deadlock — then take the voxel
+    // means. finish() is non-destructive: a checkpoint can come back for
+    // more while the session keeps accumulating. Classification stays 0
+    // until the mesh-face classifier (I-4) runs before the encode.
+    var cloudOrigin: String? = nil
+    if let fuser = voxelFuser {
+      fusionQueue.sync {}
+      let fused = fuser.finish()
+      if fused.pointCount > 0 {
+        cloudBlob = Data(encodeFusedStc1(fused))
+        cloudOrigin = "fused-voxels"
+      }
+    }
     return ResultSnapshot(samplers: samplers,
                           anchors: snapshotMeshAnchors(),
                           cloudBlob: cloudBlob,
+                          cloudOrigin: cloudOrigin,
                           planesJson: buildPlanesJson(),
                           diagnosticsJson: buildDiagnosticsJson(),
                           recordingPath: recordingFinalPath)
@@ -1714,6 +1899,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         if let cloudBlob = snapshot.cloudBlob {
           map["pointCloud"] = FlutterStandardTypedData(bytes: cloudBlob)
         }
+        if let origin = snapshot.cloudOrigin { map["pointCloudOrigin"] = origin }
         if let planesJson = snapshot.planesJson { map["planes"] = planesJson }
         map["diagnostics"] = snapshot.diagnosticsJson
         if let recordingPath = snapshot.recordingPath {
@@ -1849,6 +2035,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   ///                  or null when this session never recorded
   ///                  (Android's last line, same shape and placement last).
   private func buildDiagnosticsJson() -> String {
+    // The fusion block (I-2): what the fuser actually accumulated, plus the
+    // effective configuration — a reader of the diagnostics sees the scan's
+    // true provenance, not just the requested settings. Null when fusion is
+    // off (fusionVoxelSize ≤ 0).
+    var fusionJson = "null"
+    if let fuser = voxelFuser {
+      let s = fuser.stats
+      fusionJson = "{\"voxelSize\":\(fusionVoxelSize)," +
+          "\"voxelCap\":\(voxelCap)," +
+          "\"framesFused\":\(s.framesFused)," +
+          "\"samples\":\(s.samples)," +
+          "\"voxels\":\(s.voxels)," +
+          "\"refusedVoxels\":\(s.refusedVoxels)," +
+          "\"poseCorrection\":\(poseCorrection ? "true" : "false")}"
+    }
     return "{\"settings\":\(settingsJson())," +
         "\"counters\":{\"acquired\":\(frameCount)," +
         "\"integrated\":\(sessionStats.freshDepthFrames)}," +
@@ -1856,6 +2057,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         // closed it before "recording", which made every iPhone diagnostics
         // text invalid JSON and so every iPhone save fail at scan.json.)
         "\"sessionStats\":\(sessionStats.toJson())," +
+        "\"fusion\":\(fusionJson)," +
         "\"recording\":\(recordingStatsForDiagnostics ?? "null")}"
   }
 
