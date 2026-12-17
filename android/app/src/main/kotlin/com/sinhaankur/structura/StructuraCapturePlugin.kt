@@ -565,6 +565,12 @@ class StructuraCapturePlugin(private val activity: Activity) :
    *  continue — the honest gate behind the Dart `resume()` probe. */
   private val checkpointLiveness = CheckpointLiveness()
 
+  /** STR1 v6 second depth section: record the FULL depth image per frame
+   *  (contract section 5, `recordFullDepth`, default false). The GL renderer
+   *  reads this when it builds each packet. */
+  @Volatile var recordFullDepth: Boolean = false
+    private set
+
   fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
     MethodChannel(messenger, "structura/capture").setMethodCallHandler(this)
     EventChannel(messenger, "structura/capture/events").setStreamHandler(this)
@@ -597,7 +603,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
             call.argument<String>("recordDir"),
             call.argument<Boolean>("flatWalls"),
             (call.argument<Any>("distanceWeight") as? Boolean),
-            (call.argument<Any>("liveVectorize") as? Boolean) ?: false)
+            (call.argument<Any>("liveVectorize") as? Boolean) ?: false,
+            (call.argument<Any>("recordFullDepth") as? Boolean) ?: false)
         // Untrusted start numbers are rejected BEFORE anything is torn down
         // or armed — typed, instead of a require-crash on this thread.
         if (settingsError != null) {
@@ -683,6 +690,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     flatWalls: Boolean? = null,
     distanceWeight: Boolean? = null,
     liveVectorize: Boolean = false,
+    recordFullDepth: Boolean = false,
   ): String? {
     // VALIDATION FIRST: a bad voxelSize/minDepth/maxDepth must answer typed
     // and touch NOTHING — the old order tore down the live capture (and let
@@ -692,6 +700,9 @@ class StructuraCapturePlugin(private val activity: Activity) :
     } catch (e: IllegalArgumentException) {
       return e.message ?: "Invalid capture settings."
     }
+    // STR1 v6 second depth section (contract section 5): default false, and a
+    // new scan never inherits the previous session's choice.
+    this.recordFullDepth = recordFullDepth
     // LIVE VECTORIZE arm/disarm FIRST: a new scan never inherits the previous
     // session's flag or planes. With the flag false NOTHING below (or in the
     // fusion/renderer) behaves differently — no live keys are ever sent.

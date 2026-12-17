@@ -93,15 +93,24 @@ fun crc32(bytes: ByteArray, from: Int = 0, to: Int = bytes.size): Long {
  *  `distanceWeightFloor`, +13 bytes); older recordings read the band as
  *  today's defaults with the weight OFF — those captures ran at full weight.
  *  Android writes version 5 from this branch on; the iPhone writer stays at
- *  version 4. */
+ *  version 4.
+ *  Version 6 (contract "points are the scan" 4a/4b) appends, per FRAME, three
+ *  optional sections behind flag bytes after the depth-to-camera table —
+ *  light (52 bytes), pose correction (52 bytes), second depth (32 bytes +
+ *  data) — and, after the binary settings block, a UTF-8 JSON object of the
+ *  effective capture settings (`i32` byte length + bytes). Older recordings
+ *  read exactly as before: the three sections default to absent and the
+ *  header JSON to null. The live writer emits `hasPoseFix = 0` until Android
+ *  has a floor estimate per frame (contract section 7). */
 object Recording {
     const val MAGIC = 0x53545231
     const val FOOTER = MAGIC xor 0x45
-    const val VERSION = 5
+    const val VERSION = 6
     const val VERSION_2 = 2
     const val VERSION_3 = 3
     const val VERSION_4 = 4
     const val VERSION_5 = 5
+    const val VERSION_6 = 6
     const val LEGACY_VERSION = 1
     const val FILE_EXTENSION = ".str1"
     const val PARTIAL_EXTENSION = ".partial"
@@ -118,6 +127,77 @@ object Recording {
      * filesystem, and a CLOSED recording is always fully durable.
      */
     const val recordingSyncIntervalMs = 5000L
+}
+
+/**
+ * The STR1 v6 header JSON (contract 4b), reduced to the keys Android reads
+ * back into a replay: `voxelCap` (int), `confidenceMode` ("HARD" or "SOFT"),
+ * `poseCorrection` (bool). A reader ignores keys (and values) it does not
+ * know, so a null field means "absent or unparsable" and the replay keeps
+ * the file's binary settings for it. The JSON is one FLAT object of numbers,
+ * booleans and quoted strings — the only shape any writer produces
+ * ([CaptureSettings.toJson] on Android, the contract's fixed key set on iOS)
+ * — parsed here without a JSON library so the JVM reader stays dependency-free.
+ */
+class RecordingHeader(
+    val voxelCap: Int?,
+    val confidenceMode: ConfidenceMode?,
+    val poseCorrection: Boolean?,
+    /** The exact bytes the file carried, for provenance and diagnostics. */
+    val rawJson: String,
+) {
+    companion object {
+        fun parse(json: String): RecordingHeader {
+            var voxelCap: Int? = null
+            var confidenceMode: ConfidenceMode? = null
+            var poseCorrection: Boolean? = null
+            var i = 0
+            while (i < json.length) {
+                val c = json[i]
+                if (c != '"') { i++; continue }
+                val keyEnd = json.indexOf('"', i + 1)
+                if (keyEnd < 0) break
+                val key = json.substring(i + 1, keyEnd)
+                val colon = json.indexOf(':', keyEnd + 1)
+                if (colon < 0) break
+                var j = colon + 1
+                while (j < json.length && (json[j] == ' ' || json[j] == '\t')) j++
+                if (j >= json.length) break
+                if (json[j] == '"') {
+                    // String value: read to the closing quote. Nested quotes
+                    // cannot occur in a flat settings object.
+                    val vEnd = json.indexOf('"', j + 1)
+                    if (vEnd < 0) break
+                    val value = json.substring(j + 1, vEnd)
+                    if (key == "confidenceMode") {
+                        confidenceMode = try {
+                            ConfidenceMode.valueOf(value)
+                        } catch (_: IllegalArgumentException) {
+                            FusionLog.w("Recording", "header confidenceMode '$value' unknown — ignored")
+                            null
+                        }
+                    }
+                    i = vEnd + 1
+                } else {
+                    // Bare value: ends at the next comma or closing brace.
+                    var end = j
+                    while (end < json.length && json[end] != ',' && json[end] != '}') end++
+                    val value = json.substring(j, end).trim()
+                    when (key) {
+                        "voxelCap" -> {
+                            voxelCap = value.toIntOrNull()
+                            if (voxelCap == null) {
+                                FusionLog.w("Recording", "header voxelCap '$value' unparsable — ignored")
+                            }
+                        }
+                        "poseCorrection" -> poseCorrection = value == "true"
+                    }
+                    i = end
+                }
+            }
+            return RecordingHeader(voxelCap, confidenceMode, poseCorrection, json)
+        }
+    }
 }
 
 class RecordingStats(
@@ -285,6 +365,18 @@ class RecordingWriter(
             out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(arr.size).array())
             out.write(arr)
             bytes += 4 + arr.size
+            // VERSION 6 (contract 4b): after the binary settings block, an
+            // `i32` byte length and that many bytes of UTF-8 JSON — the
+            // effective capture settings, the same keys as the diagnostics
+            // `settings` object ([CaptureSettings.toJson]). A replay reads
+            // `voxelCap`, `confidenceMode` and `poseCorrection` back out of
+            // it unless a replay argument overrides them.
+            if (Recording.VERSION >= Recording.VERSION_6) {
+                val json = settings.toJson().toByteArray(Charsets.UTF_8)
+                out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(json.size).array())
+                out.write(json)
+                bytes += 4 + json.size
+            }
             out.flush()
             settingsWritten = true
             stats.bytesWritten.set(bytes)
@@ -481,6 +573,49 @@ class RecordingWriter(
             i32(uv.size)
             for (f in uv) f32(f)
         } else out.write(0)
+        // VERSION 6 (contract 4a): three trailing sections, each behind a
+        // flag byte. Light rides on every frame that carries an estimate;
+        // the pose-correction section is NEVER written by the live writer
+        // this round (hasPoseFix = 0 — Android has no floor estimate per
+        // frame yet, contract section 7) but every section is writable here
+        // so the JVM tests can cover all of them; the second depth section
+        // carries the full depth image only for captures that recorded it
+        // (start argument recordFullDepth).
+        val light = p.light
+        if (light != null) {
+            out.write(1)
+            i32(light.lightMode)
+            f32(light.ambientIntensity)
+            f32(light.colorTemperature)
+            for (v in light.rgbCorrection) f32(v)
+            i64(light.exposureNanos)
+            f32(light.exposureOffset)
+            i32(light.sensitivityIso)
+            i32(light.awbMode)
+            for (v in light.neutralColorPoint) f32(v)
+        } else out.write(0)
+        val fix = p.poseFix
+        if (fix != null) {
+            out.write(1)
+            for (v in floatArrayOf(fix.correctedPose.tx, fix.correctedPose.ty, fix.correctedPose.tz,
+                fix.correctedPose.qx, fix.correctedPose.qy, fix.correctedPose.qz,
+                fix.correctedPose.qw)) f32(v)
+            for (v in fix.floorNormal) f32(v)
+            f32(fix.floorOffset)
+            i32(fix.source)
+            i32(fix.inliers)
+        } else out.write(0)
+        val fd = p.fullDepth
+        if (fd != null) {
+            out.write(1)
+            i32(p.fullDepthWidth)
+            i32(p.fullDepthHeight)
+            i32(p.fullDepthRowStride)
+            i32(p.fullDepthUsedBytes)
+            val fi = p.fullDepthIntrinsics
+            for (v in floatArrayOf(fi?.fx ?: 0f, fi?.fy ?: 0f, fi?.cx ?: 0f, fi?.cy ?: 0f)) f32(v)
+            copyInto(out, fd.buffer, p.fullDepthUsedBytes)
+        } else out.write(0)
         return out.toByteArray()
     }
 
@@ -499,12 +634,18 @@ class RecordingData(
     val settings: CaptureSettings,
     val packets: List<RawFramePacket>,
     val truncated: Boolean = false,
+    /** The recording's header JSON (version 6+); null for older files. */
+    val header: RecordingHeader? = null,
 )
 
 interface RecordingSource : Closeable {
     val settings: CaptureSettings
     val framesRead: Int
     val truncated: Boolean
+    /** The recording's header JSON (version 6+); null for older files.
+     *  Default null so out-of-tree [RecordingSource] implementations of
+     *  before version 6 keep compiling. */
+    val header: RecordingHeader? get() = null
     fun next(): RawFramePacket?
     override fun close()
 }
@@ -525,7 +666,7 @@ object RecordingReader {
         source.use { s ->
             val packets = ArrayList<RawFramePacket>()
             while (true) packets.add(s.next() ?: break)
-            return RecordingData(s.settings, packets, s.truncated)
+            return RecordingData(s.settings, packets, s.truncated, s.header)
         }
     }
 
@@ -566,11 +707,15 @@ object RecordingReader {
         private val r: LeReader
         override var settings: CaptureSettings = CaptureSettings()
             private set
+        override var header: RecordingHeader? = null
+            private set
         override var framesRead: Int = 0
             private set
         override var truncated: Boolean = false
             private set
         private var cleanFooter = false
+        /** Version the file header declares (drives the frame-block layout). */
+        private var fileVersion = 0
         private val closed = AtomicBoolean(false)
 
         init {
@@ -592,12 +737,13 @@ object RecordingReader {
             val magic = r.i32()
             if (magic != Recording.MAGIC) throw RecordingException("bad magic")
             val version = r.i32()
-            if (version != Recording.VERSION && version != Recording.VERSION_4 &&
-                version != Recording.VERSION_3 && version != Recording.VERSION_2 &&
-                version != Recording.LEGACY_VERSION
+            if (version != Recording.VERSION && version != Recording.VERSION_5 &&
+                version != Recording.VERSION_4 && version != Recording.VERSION_3 &&
+                version != Recording.VERSION_2 && version != Recording.LEGACY_VERSION
             ) {
                 throw RecordingException("unsupported version: $version")
             }
+            fileVersion = version
             val sLen = r.i32()
             if (sLen <= 0 || sLen > MAX_BLOCK_BYTES) throw RecordingException("corrupt settings length")
             val s = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(r.bytes(sLen)), 8))
@@ -652,6 +798,15 @@ object RecordingReader {
                 else defaults.distanceWeightEndMeters
             val distanceWeightFloor = if (v5) s.f32()
                 else defaults.distanceWeightFloor
+            // VERSION 6 (contract 4b): the header JSON sits AFTER the binary
+            // settings block, on the main stream. Older files have none.
+            if (version >= Recording.VERSION_6) {
+                val jsonLen = r.i32()
+                if (jsonLen <= 0 || jsonLen > MAX_BLOCK_BYTES) {
+                    throw RecordingException("corrupt header json length")
+                }
+                header = RecordingHeader.parse(String(r.bytes(jsonLen), Charsets.UTF_8))
+            }
             settings = CaptureSettings(
                 modeLabel = mode, voxelSizeMeters = voxel, minDepthMeters = minD,
                 maxDepthMeters = maxD, maxWeight = maxW, hardVoxelCap = cap,
@@ -696,7 +851,7 @@ object RecordingReader {
             }
             if (storedCrc != crc32(block)) throw RecordingException("frame $framesRead CRC mismatch")
             val packet = try {
-                deserialize(block, framesRead + 1L, settings)
+                deserialize(block, framesRead + 1L, settings, fileVersion)
             } catch (t: Throwable) {
                 if (t is RecordingException) throw t
                 throw RecordingException("malformed frame $framesRead: ${t.message}", t)
@@ -741,7 +896,12 @@ object RecordingReader {
         }
     }
 
-    private fun deserialize(block: ByteArray, fallbackId: Long, settings: CaptureSettings): RawFramePacket {
+    private fun deserialize(
+        block: ByteArray,
+        fallbackId: Long,
+        settings: CaptureSettings,
+        version: Int,
+    ): RawFramePacket {
         val b = LeReader(PushbackInputStream(java.io.ByteArrayInputStream(block), 8))
         val packetId = b.i64()
         val frameTs = b.i64()
@@ -802,6 +962,56 @@ object RecordingReader {
             if (len < 0 || len > MAX_BLOCK_BYTES / 4) throw RecordingException("corrupt uv length")
             FloatArray(len) { b.f32() }
         } else null
+        // VERSION 6 (contract 4a): the three optional trailing sections, each
+        // behind a flag byte. A reader skips every section it does not know
+        // how to use — and all three flags 0 must still walk correctly.
+        var light: FrameLightSample? = null
+        var poseFix: PoseFixSample? = null
+        var fullDepth: PooledBuffer? = null
+        var fullDepthW = 0
+        var fullDepthH = 0
+        var fullDepthStride = 0
+        var fullDepthUsed = 0
+        var fullDepthIntr: Intrinsics? = null
+        if (version >= Recording.VERSION_6) {
+            if (b.bytes(1)[0] == 1.toByte()) {
+                val lightMode = b.i32()
+                val ambient = b.f32()
+                val colourTemp = b.f32()
+                val rgb = FloatArray(3) { b.f32() }
+                val exposureNanos = b.i64()
+                val exposureOffset = b.f32()
+                val iso = b.i32()
+                val awb = b.i32()
+                val neutral = FloatArray(2) { b.f32() }
+                light = FrameLightSample(
+                    lightMode, ambient, colourTemp, rgb,
+                    exposureNanos, exposureOffset, iso, awb, neutral)
+            }
+            if (b.bytes(1)[0] == 1.toByte()) {
+                val pose = FramePose(b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32())
+                val floorNormal = FloatArray(3) { b.f32() }
+                val floorOffset = b.f32()
+                val source = b.i32()
+                val inliers = b.i32()
+                poseFix = PoseFixSample(pose, floorNormal, floorOffset, source, inliers)
+            }
+            if (b.bytes(1)[0] == 1.toByte()) {
+                fullDepthW = b.i32()
+                fullDepthH = b.i32()
+                fullDepthStride = b.i32()
+                fullDepthUsed = b.i32()
+                if (fullDepthUsed <= 0 || fullDepthUsed > MAX_BLOCK_BYTES) {
+                    throw RecordingException("corrupt second depth length")
+                }
+                val fx = b.f32(); val fy = b.f32(); val cx = b.f32(); val cy = b.f32()
+                fullDepthIntr = Intrinsics(fx, fy, cx, cy, fullDepthW, fullDepthH)
+                val pb = PooledBuffer.allocate(fullDepthUsed)
+                pb.buffer.put(b.bytes(fullDepthUsed))
+                pb.buffer.flip()
+                fullDepth = pb
+            }
+        }
         return RawFramePacket(
             packetId = if (packetId != 0L) packetId else fallbackId,
             frameTimestampNanos = frameTs, depthTimestampNanos = depthTs,
@@ -810,6 +1020,10 @@ object RecordingReader {
             depthWidth = w, depthHeight = h, depthRowStride = stride,
             confidence = conf?.first, confidenceRowStride = conf?.second ?: 0,
             cameraYuv = yuv, depthToCameraPixels = uv, settings = settings,
+            light = light, poseFix = poseFix,
+            fullDepth = fullDepth, fullDepthWidth = fullDepthW,
+            fullDepthHeight = fullDepthH, fullDepthRowStride = fullDepthStride,
+            fullDepthUsedBytes = fullDepthUsed, fullDepthIntrinsics = fullDepthIntr,
         )
     }
 }
