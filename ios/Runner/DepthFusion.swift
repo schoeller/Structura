@@ -630,7 +630,8 @@ struct MeshFaceClass {
   /// bytes per face and mis-read this layout. NOT MEASURED: the stride and
   /// format a phone really reports (no phone has reported a layout that is
   /// not one 1-byte component per vector yet) — such a layout returns nil
-  /// and the caller skips the anchor's faces.
+  /// and the caller skips that one face; a foreign layout fails every face
+  /// of the anchor alike, each only after its centroid is computed.
   static func rawFaceClass(_ base: UnsafeRawPointer, faceIndex: Int,
                            bytesPerComponent: Int, componentsPerVector: Int,
                            stride: Int) -> UInt8? {

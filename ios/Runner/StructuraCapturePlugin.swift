@@ -2090,8 +2090,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         let n = Float(perPrim)
         let c = world * simd_float4(sumX / n, sumY / n, sumZ / n, 1)
         // One byte per face (Apple's documented classification layout); a
-        // layout that is not one 1-byte component per vector → skip this
-        // anchor's faces (no phone has reported one).
+        // layout that is not one 1-byte component per vector → rawFaceClass
+        // answers nil and the `continue` below skips THIS ONE face — such a
+        // layout would fail every face of the anchor alike, each only after
+        // its centroid was computed (no phone has reported one).
         guard let raw = MeshFaceClass.rawFaceClass(
           UnsafeRawPointer(cBase), faceIndex: fi,
           bytesPerComponent: clsBuf.format == .uchar ? 1 : 0,
