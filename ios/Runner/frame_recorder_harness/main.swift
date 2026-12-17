@@ -888,8 +888,11 @@ do {
   }
   var p = po + 8
   let pPayloadEnd = p + pBlockLen
-  guard pPayloadEnd + 8 == pb.count else {
-    harnessFail("pose-fix: block of \(pBlockLen) does not end at EOF-8 (file \(pb.count))")
+  // After the payload: the 8-byte CRC slot (append) and the 4-byte footer
+  // (close) — the exact layout the round-3-verified first walker asserts
+  // at "skip the CRC slot / no clean footer" for the main sample.
+  guard pPayloadEnd + 8 + 4 == pb.count else {
+    harnessFail("pose-fix: block of \(pBlockLen) does not end at EOF-12 (file \(pb.count))")
   }
   p += 8 * 4 // packetId, frameTs, depthTs, cameraTs
   p += 4     // trackingState
@@ -953,8 +956,8 @@ do {
   guard pi32(p + 48) == 48 else {
     harnessFail("pose-fix: inliers \(pi32(p + 48)), want 48")
   }
-  guard pu32(pPayloadEnd) == Str1Format.footer else {
-    harnessFail("pose-fix: no clean footer at \(pPayloadEnd)")
+  guard pu32(pPayloadEnd + 8) == Str1Format.footer else {
+    harnessFail("pose-fix: no clean footer at \(pPayloadEnd + 8)")
   }
   print("harness pose-correction section bytes: OK")
 }
