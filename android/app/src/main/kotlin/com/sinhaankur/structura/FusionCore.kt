@@ -1298,6 +1298,20 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         var colorW = 0f
         var hasColor = false
         var r = 0f; var g = 0f; var b = 0f
+        /** Observations the integration made of this voxel: ONE OBSERVATION
+         *  is one depth sample's update of one voxel in the truncation band.
+         *  Creation counts its first observation (the sample that opened the
+         *  voxel), every [blendSdf] call counts one more, in both branches —
+         *  below the weight cap and at it (a saturated voxel keeps
+         *  observing). A voxel refused at the cap is never created, so it
+         *  has no count; every stored voxel holds 1 or more. Consumed by the
+         *  STC1 sample-count section (contract section 2) via
+         *  [SurfaceExtractor], which writes the rounded mean of a Surface
+         *  Nets cell's eight corners per vertex. Layout: 4 logical bytes;
+         *  the object's 8-byte field padding absorbs them on ART (and on
+         *  HotSpot without compressed oops), so the live fusion on a phone
+         *  does not grow by this field. */
+        var samples = 0
     }
 
     val voxels = HashMap<Long, Voxel>()
@@ -1871,6 +1885,8 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
     internal fun blendSdf(old: Voxel, sdf: Float, wInc: Float) {
         val cap = settings.maxWeight
         val wOld = old.weight
+        // One observation per depth sample's update, below the cap and at it.
+        old.samples++
         if (wOld < cap) {
             val wNew = (wOld + wInc).coerceAtMost(cap)
             val wAdd = wNew - wOld
@@ -1944,6 +1960,8 @@ class TsdfGrid(val settings: CaptureSettings, val counters: FusionCounters = Fus
         val n = Voxel()
         n.sdf = sdf
         n.weight = wInc.coerceAtLeast(1e-3f)
+        // The sample that opens the voxel is its first observation.
+        n.samples = 1
         if (haveColour) blendColor(n, r, g, b, n.weight)
         voxels[key] = n
         if (xi < minXI) minXI = xi; if (xi > maxXI) maxXI = xi
