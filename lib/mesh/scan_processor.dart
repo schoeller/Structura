@@ -12,6 +12,10 @@ import 'optimize.dart';
 
 /// The point-cloud view of the CURRENT processed mesh. Raw capture clouds stay
 /// available as raw_* diagnostic artifacts; they are not current-scan geometry.
+///
+/// A scan whose origin is [PointCloudOrigin.fusedVoxels] NEVER goes through
+/// here: its plugin points ARE the scan's geometry (CONTRACT v2 section 1)
+/// and keep their arrays — only the mesh is the derived by-product.
 PointCloud cloudFromMesh(MeshData mesh) => PointCloud(
       positions: mesh.positions,
       colors: mesh.colors,
@@ -46,7 +50,11 @@ class ScanProcessor {
   /// Metadata (loop, geo, calibration, planes) is carried through UNCHANGED;
   /// the point cloud's origin statement ([Scan.pointCloudOrigin]) is set to
   /// [PointCloudOrigin.processedMesh] — the cloud this scan saves IS the
-  /// processed mesh's vertices. Safe on an empty scan (returns it untouched).
+  /// processed mesh's vertices. THE EXCEPTION is a scan the plugin handed
+  /// over with origin `fused-voxels` ("points are the scan", CONTRACT v2
+  /// section 1): its cloud keeps the plugin's fused points, arrays and
+  /// origin; only the mesh is the by-product that gets cleaned. Safe on an
+  /// empty scan (returns it untouched).
   ///
   /// With [vectorizePlanes] (default OFF), ONE extra pass runs AFTER the
   /// existing operations: [fitPlanes] fits parametric plane objects to the
@@ -137,6 +145,22 @@ class ScanProcessor {
       primitives = List.unmodifiable(fit.objects);
     }
 
+    // Points are the scan (CONTRACT v2 section 1): a fused-voxels cloud is
+    // the scan's geometry and KEEPS its arrays (confidence, sample count,
+    // class) — the weld/island/decimate pass above only rewrote the
+    // by-product mesh, so the plugin's points are carried over untouched
+    // with their fused-voxels origin. Every other scan is processed as
+    // today: the cloud is rebuilt from the processed mesh's vertices and
+    // the origin says so.
+    final pointsAreTheScan =
+        scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels;
+    final processedCloud = pointsAreTheScan
+        ? scan.pointCloud
+        : cloudFromMesh(resultMesh);
+    final processedOrigin = pointsAreTheScan
+        ? PointCloudOrigin.fusedVoxels
+        : PointCloudOrigin.processedMesh;
+
     return Scan(
       id: scan.id,
       createdAt: scan.createdAt,
@@ -144,12 +168,13 @@ class ScanProcessor {
       preset: scan.preset,
       name: scan.name,
       gravityAligned: scan.gravityAligned,
-      pointCloud: cloudFromMesh(resultMesh),
-      // The saved cloud IS the processed mesh's vertices now — say so. The
-      // native cloud (iOS: one last frame's sceneDepth WITH confidence;
-      // Android: the fused TSDF surface) stays behind only as the archived
-      // raw_* artifact; it carries no confidence here.
-      pointCloudOrigin: PointCloudOrigin.processedMesh,
+      pointCloud: processedCloud,
+      // The saved cloud IS the processed mesh's vertices now — say so (the
+      // fused-voxels case keeps both the cloud and its origin statement
+      // above). The native cloud of today's paths (iOS: one last frame's
+      // sceneDepth WITH confidence; Android: the fused TSDF surface) stays
+      // behind only as the archived raw_* artifact.
+      pointCloudOrigin: processedOrigin,
       planes: scan.planes,
       loop: scan.loop,
       geo: scan.geo,

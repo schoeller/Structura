@@ -15,8 +15,10 @@ import 'scan_processor.dart' show cloudFromMesh;
 ///   • [straightenRoom] applies the pass and returns a NEW [Scan]: the
 ///     straightened mesh (indices/colours preserved), the adjusted planes
 ///     (so the report's measurements describe the mesh that ships), a
-///     re-derived point cloud, and the straighten metrics merged into
-///     [Scan.processMetricsJson] (`straightened`, `straightenedVertices`,
+///     re-derived point cloud — except on a `fused-voxels` scan, whose
+///     plugin points are the scan's geometry and travel through untouched
+///     (CONTRACT v2 section 1; the snap is non-rigid and mesh-only) — and
+///     the straighten metrics merged into [Scan.processMetricsJson] (`straightened`, `straightenedVertices`,
 ///     `straightenedMaxDisplacementMeters`) next to the original processing
 ///     counts. Every other field — loop, calibration, diagnostics, the raw
 ///     provenance — is carried through untouched.
@@ -66,6 +68,14 @@ String? straightenDisabledReason(Scan scan) {
 /// today's behaviour: the detected planes drive the pass and are replaced by
 /// the adjusted ones. The source is recorded in the straighten metrics.
 ///
+/// Point-cloud policy: the snap is a NON-RIGID, per-vertex rewrite of the
+/// MESH's vertices (regularize.dart moves each inlier vertex onto its
+/// plane) — there is no single transform the points could follow. A
+/// `fused-voxels` scan (CONTRACT v2 section 1, "points are the scan")
+/// therefore keeps its plugin points, arrays and origin VERBATIM: the pass
+/// straightens only the by-product mesh. Every other scan is re-derived
+/// from the straightened mesh exactly as today.
+///
 /// Pure: reads [scan], builds a new one. The effective options are [o] with
 /// `gravityAligned` forced to the scan's own flag — making walls vertical
 /// must never assume a gravity-aligned frame the scan does not have.
@@ -79,6 +89,8 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
     _withGravity(o, scan.gravityAligned),
     fittedObjects: useFitted ? fitted : null,
   );
+  final pointsAreTheScan =
+      scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels;
   return Scan(
     id: scan.id,
     createdAt: scan.createdAt,
@@ -86,10 +98,14 @@ Scan straightenRoom(Scan scan, RegularizeOptions o) {
     preset: scan.preset,
     name: scan.name,
     gravityAligned: scan.gravityAligned,
-    pointCloud: cloudFromMesh(r.mesh),
+    pointCloud: pointsAreTheScan ? scan.pointCloud : cloudFromMesh(r.mesh),
     // Same honesty as ScanProcessor.process: the cloud that ships with a
-    // straightened scan is the (straightened) mesh's vertices.
-    pointCloudOrigin: PointCloudOrigin.processedMesh,
+    // straightened scan is the (straightened) mesh's vertices — unless the
+    // scan's points are the scan itself (`fused-voxels`), which travel
+    // through untouched with their origin statement.
+    pointCloudOrigin: pointsAreTheScan
+        ? PointCloudOrigin.fusedVoxels
+        : PointCloudOrigin.processedMesh,
     planes: useFitted ? scan.planes : r.adjustedPlanes,
     loop: scan.loop,
     geo: scan.geo,

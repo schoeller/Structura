@@ -859,8 +859,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (!mounted) return;
     setState(() {
       _scan.mesh = cleaned;
-      _scan.pointCloud = cloudFromMesh(cleaned);
-      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      // Points are the scan (CONTRACT v2 section 1): Optimize re-cleans only
+      // the BY-PRODUCT mesh of a fused-voxels scan. The plugin's points are
+      // the scan's geometry — they keep their arrays and their origin
+      // statement, because the weld/decimate pass rewrites each mesh vertex
+      // in place (non-rigid): there is no single transform to carry the
+      // points through.
+      if (_scan.pointCloudOrigin != PointCloudOrigin.fusedVoxels) {
+        _scan.pointCloud = cloudFromMesh(cleaned);
+        _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      }
       _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(cleaned);
       _busy = false;
@@ -878,8 +886,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (!mounted) return;
     setState(() {
       _scan.mesh = merged;
-      _scan.pointCloud = cloudFromMesh(merged);
-      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      // Points are the scan (CONTRACT v2 section 1): the merge fuses the
+      // by-product mesh's doubled surfaces only — a fused-voxels scan's
+      // plugin points keep their arrays and their origin statement (the
+      // dedrift merge is per-vertex, non-rigid: no transform to apply).
+      if (_scan.pointCloudOrigin != PointCloudOrigin.fusedVoxels) {
+        _scan.pointCloud = cloudFromMesh(merged);
+        _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      }
       _scan.processMetricsJson = null;
       _drift = DeDrift.analyze(merged);
       _busy = false;
@@ -945,7 +959,12 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _scan.mesh = result.mesh;
       _scan.planes = List.of(result.planes);
       _scan.pointCloud = result.pointCloud;
-      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      // The straighten's own statement, not a blanket processedMesh: a
+      // fused-voxels scan's plugin points travel through the pass untouched
+      // (non-rigid, mesh-only snap) and stay fusedVoxels ("points are the
+      // scan", CONTRACT v2 section 1); every other scan re-derives its
+      // cloud from the straightened mesh — processedMesh.
+      _scan.pointCloudOrigin = result.pointCloudOrigin;
       _scan.processMetricsJson = result.processMetricsJson;
       _drift = DeDrift.analyze(result.mesh);
       _busy = false;
@@ -990,8 +1009,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
       if (restored.planes.isNotEmpty) {
         _scan.planes = List.of(restored.planes);
       }
-      _scan.pointCloud = cloudFromMesh(restored.mesh);
-      _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      // Points are the scan (CONTRACT v2 section 1): the straighten never
+      // rewrote a fused-voxels scan's plugin points (non-rigid, mesh-only
+      // pass), so the undo restores only the by-product mesh — the points
+      // and their fused-voxels statement stay exactly as they are.
+      if (_scan.pointCloudOrigin != PointCloudOrigin.fusedVoxels) {
+        _scan.pointCloud = cloudFromMesh(restored.mesh);
+        _scan.pointCloudOrigin = PointCloudOrigin.processedMesh;
+      }
       _scan.processMetricsJson = restored.processMetricsJson;
       _drift = DeDrift.analyze(restored.mesh);
       _preStraighten = null;
