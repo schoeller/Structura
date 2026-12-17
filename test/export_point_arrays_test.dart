@@ -280,7 +280,7 @@ void main() {
       expect(p0[7], '2', reason: 'class verbatim');
       expect(p0[8], '17', reason: 'sample count');
       expect(pts, contains('// class: per-point app code'));
-      expect(pts, contains('// sample_count: raw depth samples'));
+      expect(pts, contains('// sample_count: samples or observations'));
     });
 
     test('without the arrays the historical layout and comments', () {

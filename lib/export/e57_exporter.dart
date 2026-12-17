@@ -556,8 +556,8 @@ String _buildXml(
       // Two non-standard per-point fields, written ONLY when the cloud
       // carries them (E2807-11 §8.3: prototype elements beyond the standard
       // ones are legal; readers keep or drop unknown fields, they never
-      // break). `sampleCount` — how many raw depth samples were fused into
-      // the point (u32, bitPack = 32 raw bits). `classification` — the
+      // break). `sampleCount` — how many samples or observations were fused
+      // into the point (u32, bitPack = 32 raw bits). `classification` — the
       // app's class code (u8), the same vocabulary the LAS exporter writes
       // into its classification byte (LAS-valid codes 0–31 pass through,
       // app-only codes 32+ degrade to 1 = unclassified there; here the

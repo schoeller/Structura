@@ -180,13 +180,15 @@ void main() {
     expect(PointCloudOrigin.tryFromName('something-future'), isNull);
   });
 
-  test('the fusedVoxels sentence names the fused voxel means honestly', () {
+  test('the fusedVoxels sentence is platform-neutral ("points", not "means")',
+      () {
     final s = PointCloudOrigin.fusedVoxels.sentence(
       count: 42,
       confidence: true,
     );
     expect(s, contains('42'));
-    expect(s, contains('fused voxel'));
+    expect(s, contains('fused voxel points of the whole scan'));
+    expect(s, isNot(contains('means')), reason: 'no iOS-only claim');
     expect(s, contains('confidence'));
   });
 }
