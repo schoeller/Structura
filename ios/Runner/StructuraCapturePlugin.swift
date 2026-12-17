@@ -1535,10 +1535,11 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       depth2: depth2)
   }
 
-  /// `ARCamera.exposureDuration` (CMTime) as whole nanoseconds; 0 when the
-  /// value is not a valid positive time (contract 4a: "0 when absent").
+  /// `ARCamera.exposureDuration` (TimeInterval seconds in Swift) as whole
+  /// nanoseconds; 0 when the value is not a valid positive time (contract
+  /// 4a: "0 when absent").
   private func exposureNanos(_ cam: ARCamera) -> Int64 {
-    let s = cam.exposureDuration.seconds
+    let s = cam.exposureDuration
     guard s.isFinite, s > 0 else { return 0 }
     return Int64((s * 1_000_000_000.0).rounded())
   }
