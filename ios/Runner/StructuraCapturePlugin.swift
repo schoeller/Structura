@@ -1354,13 +1354,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       confidenceSoft: false,
       confidenceSoftExponent: 1.0,
       confidenceSoftFloor: 0.05,
-      // VERSION 5 distance weight: iOS runs NO distance weight — these are
-      // the values that switch it off (Android's reader decides what "off"
-      // means: enabled=false, or end ≤ start; see Str1Settings).
+      // VERSION 5 distance weight: iOS runs NO distance weight — the switch
+      // stays off. The BAND is still written as Android's own default
+      // 4 / 6 / 0.25, NOT zeros: the reader builds CaptureSettings from
+      // these fields and its constructor demands start > 0, end ≥ start and
+      // floor in 0..1 (FusionCore.kt:402–408) — a 0/0/0 band makes it refuse
+      // the whole recording at its header (MEASURED, IosRecordingInteropTest).
       distanceWeightEnabled: false,
-      distanceWeightStartMeters: 0,
-      distanceWeightEndMeters: 0,
-      distanceWeightFloor: 0)
+      distanceWeightStartMeters: 4,
+      distanceWeightEndMeters: 6,
+      distanceWeightFloor: 0.25)
   }
 
   /// Throttled per-frame append (at most one frame per 100 ms). Skips frames

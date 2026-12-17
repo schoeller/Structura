@@ -351,11 +351,15 @@ struct Str1Settings {
   var confidenceSoftFloor: Float
   /// VERSION 5: the four distance-weight settings Android appends
   /// (`RecordingWriter.writeSettings`, Recording.kt:279–282). iOS does NOT use
-  /// a distance weight — the values here are the ones that SWITCH IT OFF.
-  /// Android's reader decides what "off" means: `distanceWeightEnabled=false`
-  /// (or end ≤ start) restores full weight for every sample
-  /// (FusionCore.kt:359 and :425). The band fields are written as 0.0 —
-  /// ignored while the switch is off, and end ≤ start would disable it anyway.
+  /// a distance weight — the switch is off. The BAND is written as Android's
+  /// own default 4 / 6 / 0.25, NOT as zeros: the reader builds CaptureSettings
+  /// from these fields and its constructor demands start > 0, end ≥ start and
+  /// floor in 0..1 (FusionCore.kt:402–408) — a 0/0/0 band makes it refuse the
+  /// WHOLE recording at its header (MEASURED, IosRecordingInteropTest). With
+  /// the switch off the band weights nothing: `distanceWeightEnabled=false`
+  /// restores full weight for every sample (FusionCore.kt:359, :425), and
+  /// 4 / 6 / 0.25 is the band Android itself reads as its default
+  /// (FusionCore.kt:363–365).
   var distanceWeightEnabled: Bool
   var distanceWeightStartMeters: Float
   var distanceWeightEndMeters: Float
