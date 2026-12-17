@@ -848,10 +848,12 @@ do {
   guard near16 == [32] else {
     harnessFail("class 16: nearest-wins \(near16), want [32]")
   }
-  // The code table itself.
+  // The code table itself. Raw 6 is .window → 35 and raw 7 is .door → 34:
+  // the order of the SDK header (see PointClassifier.contractCode), which
+  // an earlier version of this table had the other way round.
   let table16 = [(Int32(0), UInt8(0)), (Int32(1), UInt8(32)), (Int32(2), UInt8(2)),
                  (Int32(3), UInt8(33)), (Int32(4), UInt8(38)), (Int32(5), UInt8(38)),
-                 (Int32(6), UInt8(34)), (Int32(7), UInt8(35)), (Int32(99), UInt8(0))]
+                 (Int32(6), UInt8(35)), (Int32(7), UInt8(34)), (Int32(99), UInt8(0))]
   for (raw, want) in table16 where PointClassifier.contractCode(forARClass: raw) != want {
     harnessFail("class 16: raw \(raw) → \(PointClassifier.contractCode(forARClass: raw)), want \(want)")
   }
