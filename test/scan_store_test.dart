@@ -355,6 +355,38 @@ void main() {
     expect((await ScanStore.load('test-1')).primitives, isNull);
   });
 
+  test('a load during an in-flight re-save never sees a torn sidecar '
+      '(the vectorize_phase1_test.dart:832 CI flake)', () async {
+    // Save #1 carries a fitted object → the sidecar exists and is complete.
+    await ScanStore.save(makeScan()..primitives = [_fittedObject()]);
+
+    // Save #2 (the "tag" re-save) runs WITHOUT awaiting — exactly the
+    // viewer's fire-and-forget save that the failing road-tag test polls
+    // against with ScanStore.load while it is still in flight.
+    final saving = ScanStore.save(makeScan()..primitives = [_fittedObject()]);
+
+    // Hammer load() while the save is running: every observation must
+    // carry the sidecar's objects — never null. A missing or truncated
+    // sidecar behind a present scan.json was the torn read that crashed
+    // the poll's `reloaded.primitives!` on CI (write order + atomic
+    // rename guarantee: the previous sidecar survives untouched until the
+    // new one is renamed into place, and scan.json — the completeness
+    // marker — lands after every other file of the save).
+    var reads = 0;
+    while (reads < 200) {
+      final reloaded = await ScanStore.load('test-1');
+      expect(
+        reloaded.primitives,
+        isNotNull,
+        reason: 'torn read on poll $reads during the in-flight save',
+      );
+      reads++;
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    await saving;
+    expect((await ScanStore.load('test-1')).primitives, hasLength(1));
+  });
+
   group('scan.json is written atomically', () {
     Future<File> metaFile() async =>
         File('${(await ScanStore.root()).path}/test-1/scan.json');
