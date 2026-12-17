@@ -1137,6 +1137,25 @@ class StructuraCapturePlugin(private val activity: Activity) :
         distanceWeightEndMeters = (call.argument<Any>("distanceWeightEndMeters") as? Number)?.toFloat(),
         distanceWeightFloor = (call.argument<Any>("distanceWeightFloor") as? Number)?.toFloat(),
         rejectStalePoseDepthPairs = (call.argument<Any>("rejectStalePoseDepthPairs") as? Boolean),
+        // Contract section 5, D-6: the replay-side confidence-mode and voxel-cap
+        // overrides. An invalid value is REFUSED here with a typed error —
+        // never guessed.
+        confidenceMode = (call.argument<String>("confidenceMode"))?.let { mode ->
+          try {
+            ConfidenceMode.valueOf(mode)
+          } catch (e: IllegalArgumentException) {
+            result.error("replay-failed", "unknown confidenceMode: $mode (use HARD or SOFT)", null)
+            return
+          }
+        },
+        voxelCap = (call.argument<Any>("voxelCap") as? Number)?.toInt()?.let { cap ->
+          if (cap <= 0) {
+            result.error("replay-failed", "voxelCap must be an integer above 0: $cap", null)
+            return
+          }
+          cap
+        },
+        poseCorrection = (call.argument<Any>("poseCorrection") as? Boolean),
     )
     Thread {
       val reply: Map<String, Any> = try {
@@ -1145,7 +1164,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
         val mesh: ByteArray
         val cloud: ByteArray
         source.use { src ->
-          val outcome = FusionReplay.replaySequential(src, overrides)
+          // The recording's header JSON (v6) is the DEFAULT for the three
+          // contract keys; an explicit replay argument (above) wins over it.
+          val effectiveOverrides = overrides.withHeaderDefaults(src.header)
+          val outcome = FusionReplay.replaySequential(src, effectiveOverrides)
           report = outcome.reportJson()
           val fr = outcome.result
           if (fr == null || outcome.failureCode != null) {

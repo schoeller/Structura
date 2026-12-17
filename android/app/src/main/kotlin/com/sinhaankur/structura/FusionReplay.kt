@@ -30,6 +30,13 @@ class ReplayOverrides(
     val distanceWeightFloor: Float? = null,
     val rejectStalePoseDepthPairs: Boolean? = null,
     val liveSnapshotFrames: Int? = null,
+    /** Replacement hard voxel cap (contract section 5, D-6): replaces the
+     *  recording's fixed cap; must be above 0 (the plugin refuses others). */
+    val voxelCap: Int? = null,
+    /** Use the recorded corrected pose where the v6 pose-fix section is
+     *  present (contract section 6); frames without a section keep their own
+     *  pose. Absent → false unless the recording's header JSON says true. */
+    val poseCorrection: Boolean? = null,
 ) {
     val any: Boolean
         get() = integrationMode != null || voxelSizeMeters != null ||
@@ -41,7 +48,32 @@ class ReplayOverrides(
             confidenceSoftExponent != null || confidenceSoftFloor != null ||
             distanceWeightEnabled != null || distanceWeightStartMeters != null ||
             distanceWeightEndMeters != null || distanceWeightFloor != null ||
-            rejectStalePoseDepthPairs != null || liveSnapshotFrames != null
+            rejectStalePoseDepthPairs != null || liveSnapshotFrames != null ||
+            voxelCap != null || poseCorrection != null
+
+    /**
+     * The recording's header JSON (STR1 v6) supplies the DEFAULTS for the
+     * three keys the contract reads back — `voxelCap`, `confidenceMode`,
+     * `poseCorrection`; an explicit replay argument wins over the header, and
+     * when neither is present the replay keeps the file's binary settings
+     * (and no pose correction). Older files carry no header and are unaffected.
+     */
+    fun withHeaderDefaults(h: RecordingHeader?): ReplayOverrides {
+        if (h == null) return this
+        return ReplayOverrides(
+            integrationMode, voxelSizeMeters, minDepthMeters, maxDepthMeters,
+            maxWeight, minConfidence, incidenceEnabled, minIncidenceCos,
+            edgePolicy, edgeWeight, depthStepPixels, edgeThresholdRelative,
+            edgeThresholdMinMeters, missingConfidenceWeight,
+            confidenceMode ?: h.confidenceMode,
+            confidenceSoftExponent, confidenceSoftFloor,
+            distanceWeightEnabled, distanceWeightStartMeters,
+            distanceWeightEndMeters, distanceWeightFloor,
+            rejectStalePoseDepthPairs, liveSnapshotFrames,
+            voxelCap ?: h.voxelCap,
+            poseCorrection ?: h.poseCorrection,
+        )
+    }
 
     /** The recording's settings with every explicitly-set override applied. */
     fun applyTo(s: CaptureSettings): CaptureSettings = CaptureSettings(
@@ -50,7 +82,7 @@ class ReplayOverrides(
         minDepthMeters = minDepthMeters ?: s.minDepthMeters,
         maxDepthMeters = maxDepthMeters ?: s.maxDepthMeters,
         maxWeight = maxWeight ?: s.maxWeight,
-        hardVoxelCap = s.hardVoxelCap,
+        hardVoxelCap = voxelCap ?: s.hardVoxelCap,
         depthStepPixels = depthStepPixels ?: s.depthStepPixels,
         minConfidence = minConfidence ?: s.minConfidence,
         incidenceEnabled = incidenceEnabled ?: s.incidenceEnabled,
@@ -104,6 +136,8 @@ class ReplayOverrides(
         distanceWeightFloor?.let { put("distanceWeightFloor", "$it") }
         rejectStalePoseDepthPairs?.let { put("rejectStalePoseDepthPairs", "$it") }
         liveSnapshotFrames?.let { put("liveSnapshotFrames", "$it") }
+        voxelCap?.let { put("voxelCap", "$it") }
+        poseCorrection?.let { put("poseCorrection", "$it") }
         b.append("}")
         return b.toString()
     }
@@ -175,6 +209,9 @@ object FusionReplay {
          * emission order — the golden pin that live and replay agree.
          */
         val liveSnapshots: List<LiveSnapshotSummary> = emptyList(),
+        /** Frames whose integration used a recorded corrected pose (the
+         *  `poseCorrection` override on, section present — contract 6). */
+        val poseCorrectedFrames: Int = 0,
     ) {
         val meshSha256: String? get() = result?.meshSha256()
         val cloudSha256: String? get() = result?.cloudSha256()
@@ -203,6 +240,7 @@ object FusionReplay {
             b.append(",\"recordingSettings\":${recordingSettings.toJson()}")
             b.append(",\"appliedSettings\":${appliedSettings.toJson()}")
             b.append(",\"overrides\":$overridesJson")
+            b.append(",\"poseCorrectedFrames\":$poseCorrectedFrames")
             failureCode?.let { b.append(",\"failureCode\":\"$it\"") }
             failureMessage?.let {
                 b.append(",\"failure\":\"${it.replace("\"", "'")}\"")
@@ -269,6 +307,12 @@ object FusionReplay {
         var framesSinceSnapshot = 0
         var liveSeq = 0
         val liveSnapshots = ArrayList<LiveSnapshotSummary>()
+        // POSE CORRECTION (contract section 6): when the effective override is
+        // on, a frame that carries a v6 pose-fix section integrates with the
+        // RECORDED corrected pose; frames without a section keep their own
+        // pose. The count of corrected frames is part of the diagnostics.
+        val usePoseFix = overrides.poseCorrection == true
+        var poseCorrectedFrames = 0
         for (p in packets) {
             frames++
             // Fresh-depth interval EMA FIRST — the live renderer updates the
@@ -295,10 +339,18 @@ object FusionReplay {
                 }
             }
             val started = System.nanoTime()
+            // The correction substitutes the pose only: the copy shares every
+            // buffer with p, so releasing p (below) releases everything.
+            val effective = if (usePoseFix) {
+                p.poseFix?.let { fix ->
+                    poseCorrectedFrames++
+                    p.withPose(fix.correctedPose)
+                } ?: p
+            } else p
             try {
                 // Provenance stays on p.settings; effective settings govern all
                 // stateful grid operations, including key quantization and caps.
-                grid.integrate(p, applied)
+                grid.integrate(effective, applied)
                 integrated++
             } catch (t: Throwable) {
                 failed++
@@ -327,7 +379,7 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "no-frames",
                 "No depth frames were integrated — nothing to extract.",
                 recordingSettings, applied, overrides.toJson(),
-                0, integrationMs, 0f, truncated, liveSnapshots)
+                0, integrationMs, 0f, truncated, liveSnapshots, poseCorrectedFrames)
         }
         val extractionStarted = System.nanoTime()
         val fr = try {
@@ -338,7 +390,8 @@ object FusionReplay {
                 frames, integrated, failed, staleSkipped, null, "extract-failed",
                 "${t.javaClass.simpleName}: ${t.message}",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
+                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
+                poseCorrectedFrames)
         }
         val extractMs = (System.nanoTime() - extractionStarted) / 1e6f
         if (fr.mesh.triangleCount == 0) {
@@ -347,12 +400,14 @@ object FusionReplay {
                 "Surface Nets produced no triangles from ${grid.voxels.size} voxels " +
                     "(${fr.mesh.skippedCells} cells had unobserved corners).",
                 recordingSettings, applied, overrides.toJson(),
-                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
+                grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
+                poseCorrectedFrames)
         }
         return Result(
             frames, integrated, failed, staleSkipped, fr, null, null,
             recordingSettings, applied, overrides.toJson(),
-            grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots)
+            grid.voxels.size, integrationMs, extractMs, truncated, liveSnapshots,
+            poseCorrectedFrames)
     }
 
     /**
