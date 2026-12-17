@@ -223,6 +223,46 @@ class ReplayOverridesV6Test {
         assertEquals(0.03f, parsed.voxelSizeMeters)
     }
 
+    @Test
+    fun nanAndInfinityReplayArgsAreRefusedAsNonFinite() {
+        // B-0c: NaN and ±Infinity rode `is Number -> v.toFloat()` straight
+        // through. The typed requires downstream stop them only PARTLY:
+        // +Infinity passes every `>=`/`>` gate (maxWeight silently disables
+        // the weight cap; the edge thresholds and the distance-weight band
+        // go degenerate) and bare `Infinity` lands in the settings JSON —
+        // invalid JSON in the report. Refused at the parser, in its style.
+        fun refused(vararg pairs: Pair<String, Any?>): String =
+            assertThrows(ReplayArgsException::class.java) {
+                parseReplayOverrides(linkedMapOf(*pairs))
+            }.message!!
+        assertEquals("maxWeight must be a finite number: Infinity",
+            refused("maxWeight" to Float.POSITIVE_INFINITY))
+        assertEquals("maxWeight must be a finite number: -Infinity",
+            refused("maxWeight" to Float.NEGATIVE_INFINITY))
+        assertEquals("voxelSize must be a finite number: NaN",
+            refused("voxelSize" to Float.NaN))
+        assertEquals("voxelSize must be a finite number: NaN",
+            refused("voxelSize" to Double.NaN))
+        // Every float override goes through the same choke point.
+        for (key in listOf("minDepth", "maxDepth", "minIncidenceCos", "edgeWeight",
+                "edgeThresholdRelative", "edgeThresholdMinMeters",
+                "missingConfidenceWeight", "confidenceSoftExponent",
+                "confidenceSoftFloor", "distanceWeightStartMeters",
+                "distanceWeightEndMeters", "distanceWeightFloor")) {
+            assertEquals("$key must be a finite number: Infinity",
+                refused(key to Double.POSITIVE_INFINITY))
+            assertEquals("$key must be a finite number: NaN",
+                refused(key to Double.NaN))
+        }
+        // `whole()` keys already refused non-finite values on their own.
+        assertEquals("minConfidence must be a whole number: NaN",
+            refused("minConfidence" to Double.NaN))
+        assertEquals("voxelCap must be a whole number: Infinity",
+            refused("voxelCap" to Double.POSITIVE_INFINITY))
+        // Finite values still parse.
+        assertEquals(25f, parseReplayOverrides(mapOf("maxWeight" to 25.0)).maxWeight)
+    }
+
     /** The packet with a v6 pose-fix section whose corrected pose is the
      *  packet's own pose pushed 5 cm along +x. */
     private fun RawFramePacket.withAddedPoseFix(settings: CaptureSettings, own: RawFramePacket): RawFramePacket {
