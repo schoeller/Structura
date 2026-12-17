@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -276,6 +277,33 @@ class RecordingV6Test {
             """{"voxelCap":"not-a-number","confidenceMode":"SIDEWAYS","poseCorrection":false}""")
         assertNull(broken.voxelCap)
         assertNull(broken.confidenceMode)
+        // F-2: the unknown mode is kept raw for the replay's refusal.
+        assertEquals("SIDEWAYS", broken.confidenceModeRaw)
         assertFalse(broken.poseCorrection == true)
+    }
+
+    @Test
+    fun headerVoxelCapBelowOneOrUnknownModeIsRefusedAtTheReplayBoundary() {
+        // Review F-2: one value, two entry paths, one behaviour. The argument
+        // path refuses a voxelCap <= 0 and an unknown confidenceMode with a
+        // typed error (plugin replayRecording); the header-default path must
+        // refuse them with the SAME error, before any frame integrates.
+        val zero = RecordingHeader.parse("""{"voxelCap":0,"confidenceMode":"HARD"}""")
+        assertEquals("voxelCap must be an integer above 0: 0", zero.replayRefusal)
+        val negative = RecordingHeader.parse("""{"voxelCap":-5}""")
+        assertEquals("voxelCap must be an integer above 0: -5", negative.replayRefusal)
+        val unknown = RecordingHeader.parse("""{"confidenceMode":"SIDEWAYS"}""")
+        assertNull(unknown.confidenceMode)
+        assertEquals("unknown confidenceMode: SIDEWAYS (use HARD or SOFT)", unknown.replayRefusal)
+        // Valid values refuse nothing.
+        assertNull(RecordingHeader.parse("""{"voxelCap":42,"confidenceMode":"SOFT"}""").replayRefusal)
+        // The replay throws the typed error before integrating any frame:
+        // withHeaderDefaults is the merge point both entry paths share.
+        val packets = listOf(basePacket(settings, 1), basePacket(settings, 2))
+        val ex = assertThrows(ReplayHeaderRefused::class.java) {
+            FusionReplay.replaySequential(
+                packets.asSequence(), settings, ReplayOverrides().withHeaderDefaults(zero))
+        }
+        assertEquals("voxelCap must be an integer above 0: 0", ex.message)
     }
 }
