@@ -2093,7 +2093,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         // anchor's faces (no phone has reported one).
         guard let raw = MeshFaceClass.rawFaceClass(
           UnsafeRawPointer(cBase), faceIndex: fi,
-          bytesPerComponent: clsBuf.bytesPerComponent,
+          bytesPerComponent: clsBuf.format == .uchar ? 1 : 0,
           componentsPerVector: clsBuf.componentsPerVector,
           stride: clsStride) else { continue }
         out.append(MeshFaceClass(cx: c.x, cy: c.y, cz: c.z,
