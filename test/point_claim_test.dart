@@ -308,4 +308,150 @@ void main() {
       isFalse,
     );
   });
+
+  group('a calibration moves the fitted objects with the geometry (F-3)', () {
+    /// A fitted wall: plane x = [x] (unit normal +x), square outline over
+    /// y/z ∈ [10, 11] — its whole frame sits ~10 m from the origin, where
+    /// an unscaled outline after a calibration silently stops claiming.
+    PrimitiveObject wallFar({double x = 10}) => PrimitiveObject(
+          id: 'claim-far-wall',
+          cls: VectorClass.wall,
+          kind: PrimitiveKind.plane,
+          normal: vm.Vector3(1, 0, 0),
+          d: x,
+          frame: PrimitiveFrame(
+            centroid: vm.Vector3(x, 10.5, 10.5),
+            basis: [
+              vm.Vector3(0, 1, 0),
+              vm.Vector3(0, 0, 1),
+              vm.Vector3(1, 0, 0),
+            ],
+          ),
+          outline: [
+            vm.Vector3(x, 10, 10),
+            vm.Vector3(x, 11, 10),
+            vm.Vector3(x, 11, 11),
+            vm.Vector3(x, 10, 11),
+          ],
+          inlierCount: 4,
+          inlierRatio: 1,
+          extentCovered: 1,
+          rmsMm: 2,
+          confidence: 0.9,
+          provisional: false,
+          sourcePass: FitSource.finalPass,
+          fittedMesh: FittedMesh.processed,
+          bboxExtent: vm.Vector3(1, 1, 1),
+          thicknessMeters: 0.066,
+        );
+
+    /// Two probe points ON the plane (within the 0.06 m band even at
+    /// factor 2) and INSIDE the outline.
+    const probes = <double>[
+      10.005, 10.3, 10.4, //
+      9.98, 10.6, 10.7, //
+    ];
+
+    List<int> claimedIndices(PointCloud? c) {
+      expect(c, isNotNull);
+      // A claim that claims nothing returns the SAME cloud — whose class
+      // array may be null (nothing has ever been claimed).
+      final classes = c!.pointClass;
+      if (classes == null) return const [];
+      expect(classes.length, probes.length ~/ 3);
+      return [
+        for (var i = 0; i < classes.length; i++)
+          if (classes[i] != 0) i,
+      ];
+    }
+
+    test('scaledBy scales every metre value, keeps directions and fit '
+        'records, and factor 1 changes nothing', () {
+      final o = wallFar();
+      final s = o.scaledBy(2.0);
+      // Metres scale about the origin.
+      expect(s.d, 20);
+      expect(s.frame.centroid.x, 20);
+      expect(s.frame.centroid.y, 21);
+      expect(s.frame.centroid.z, 21);
+      for (final p in s.outline) {
+        expect(p.x, 20);
+      }
+      expect(s.outline[0].y, 20);
+      expect(s.outline[1].y, 22);
+      expect(s.outline[2].y, 22);
+      expect(s.outline[3].y, 20);
+      expect(s.outline[0].z, 20);
+      expect(s.outline[2].z, 22);
+      expect(s.bboxExtent.x, 2);
+      expect(s.thicknessMeters, 0.132);
+      // Directions and the fit record do not scale.
+      expect(s.normal.x, 1);
+      expect(s.normal.y, 0);
+      expect(s.normal.z, 0);
+      expect(s.frame.basis[0].x, 0);
+      expect(s.frame.basis[2].x, 1);
+      expect(s.inlierCount, o.inlierCount);
+      expect(s.inlierRatio, o.inlierRatio);
+      expect(s.extentCovered, o.extentCovered);
+      expect(s.rmsMm, o.rmsMm);
+      expect(s.confidence, o.confidence);
+      expect(s.id, o.id);
+      expect(s.cls, o.cls);
+      expect(s.kind, o.kind);
+      // Factor 1: the same values (a copy is fine).
+      final one = o.scaledBy(1.0);
+      expect(one.d, o.d);
+      expect(one.frame.centroid.x, o.frame.centroid.x);
+      expect(one.outline[2].y, o.outline[2].y);
+      expect(one.thicknessMeters, o.thicknessMeters);
+      expect(one.rmsMm, o.rmsMm);
+    });
+
+    test('after scaledBy(2.0) the claim claims the SAME indices — where '
+        'the unscaled outline would have missed them', () {
+      final scan = scanWith(positions: probes, primitives: [wallFar()]);
+      // The unscaled claim: both probes are on the wall inside the
+      // outline → claimed (wall = 32).
+      final before = claimPlaneClasses(scan);
+      expect(claimedIndices(before), [0, 1]);
+      expect(before!.pointClass, [32, 32]);
+
+      final scaled = scan.scaledBy(2.0);
+      // Points and fitted objects both at ×2 (f32 rounding applies).
+      final sp = scaled.pointCloud!.positions;
+      expect(sp.length, 6);
+      for (var i = 0; i < 6; i++) {
+        expect(sp[i], closeTo(probes[i] * 2, 1e-5),
+            reason: 'scaled position $i must be exactly twice the original '
+                'to f32 precision');
+      }
+      expect(scaled.primitives!.single.d, 20);
+      final after = claimPlaneClasses(scaled);
+      expect(claimedIndices(after), [0, 1],
+          reason: 'the calibrated claim must find the same points');
+      expect(after!.pointClass, [32, 32]);
+
+      // The regression this closes: with the objects left unscaled (the
+      // behaviour before F-3), the claim silently stops — the outline sits
+      // at x≈10 while the points moved to x≈20.
+      final stale = scaled..primitives = [wallFar()];
+      final missed = claimPlaneClasses(stale);
+      expect(claimedIndices(missed), isEmpty,
+          reason: 'without scaling the primitives, the claim misses away '
+              'from the origin — exactly the bug this fixes');
+    });
+
+    test('a scan without primitives scales without gaining any', () {
+      final scan = scanWith(positions: probes);
+      expect(scan.primitives, isNull);
+      final scaled = scan.scaledBy(2.0);
+      expect(scaled.primitives, isNull);
+      final sp = scaled.pointCloud!.positions;
+      expect(sp.length, 6);
+      for (var i = 0; i < 6; i++) {
+        expect(sp[i], closeTo(probes[i] * 2, 1e-5));
+      }
+    });
+  });
 }

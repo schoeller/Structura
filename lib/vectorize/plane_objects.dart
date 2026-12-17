@@ -263,6 +263,60 @@ class PrimitiveObject {
           'thicknessMeters': _finite(thicknessMeters!),
       };
 
+  /// Scale-corrected copy: a reference-distance calibration moves this
+  /// object with the geometry it was fitted on. Every field expressed in
+  /// metres scales by [factor] ABOUT THE ORIGIN — the plane offset `d`
+  /// (n·x = d), the frame's centroid, every outline vertex, `bboxExtent`
+  /// and the sheet-pile ripple period/amplitude and wall/ceiling
+  /// `thicknessMeters` — so the object stays internally consistent and a
+  /// claim/export test against scaled points keeps holding. Directions and
+  /// fit records do NOT scale: the unit [normal] and the frame's basis are
+  /// directions, the counts, ratios, [confidence] and `rmsMm` (a record of
+  /// the fit, in mm of residual) describe the fit itself. The id, class,
+  /// kind, provenance and flags ride through unchanged.
+  ///
+  /// The sidecar schema is unchanged (its `version` stays 1): the values
+  /// are the scan's. In the style of [ScanPlaneInfo.scaledBy]
+  /// (lib/model/scan.dart), which the calibration applies to the structural
+  /// planes with the same factor.
+  PrimitiveObject scaledBy(double factor) => PrimitiveObject(
+        id: id,
+        cls: cls,
+        kind: kind,
+        normal: Vector3.copy(normal),
+        d: d * factor,
+        frame: PrimitiveFrame(
+          centroid: Vector3(
+            frame.centroid.x * factor,
+            frame.centroid.y * factor,
+            frame.centroid.z * factor,
+          ),
+          basis: [for (final b in frame.basis) Vector3.copy(b)],
+        ),
+        outline: [
+          for (final pt in outline)
+            Vector3(pt.x * factor, pt.y * factor, pt.z * factor),
+        ],
+        inlierCount: inlierCount,
+        inlierRatio: inlierRatio,
+        extentCovered: extentCovered,
+        rmsMm: rmsMm,
+        confidence: confidence,
+        provisional: provisional,
+        sourcePass: sourcePass,
+        fittedMesh: fittedMesh,
+        bboxExtent: Vector3(
+          bboxExtent.x * factor,
+          bboxExtent.y * factor,
+          bboxExtent.z * factor,
+        ),
+        ripplePeriod: ripplePeriod == null ? null : ripplePeriod! * factor,
+        rippleAmplitude:
+            rippleAmplitude == null ? null : rippleAmplitude! * factor,
+        thicknessMeters:
+            thicknessMeters == null ? null : thicknessMeters! * factor,
+      );
+
   /// Tolerant parse: unknown enum names degrade to the neutral member,
   /// missing numbers read as 0, missing booleans as false, missing optional
   /// ripple/thickness values as null. Never throws — old files, newer files
