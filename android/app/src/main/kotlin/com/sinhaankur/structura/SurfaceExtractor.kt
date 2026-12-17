@@ -77,6 +77,11 @@ class FusionResult(
     val mesh: MeshResult,
     val cloudPositions: FloatArray,
     val cloudColors: ByteArray,
+    /** Per cloud point: the number of observations behind it — the MEAN of
+     *  its Surface Nets cell's eight corner voxels' [TsdfGrid.Voxel.samples]
+     *  counts, rounded to the nearest integer, at least 1. Written as the
+     *  STC1 sample-count section (flag 0x4, contract section 2). */
+    val cloudSamples: IntArray,
 ) {
     val vertexCount get() = mesh.vertexCount
     val triangleCount get() = mesh.triangleCount
@@ -85,14 +90,17 @@ class FusionResult(
     fun meshSha256(): String = sha256Hex(
         StmCodec.encodeStm1(mesh.positions, mesh.normals, mesh.indices, mesh.colors))
 
-    fun cloudSha256(): String = sha256Hex(StmCodec.encodeStc1(cloudPositions, cloudColors))
+    fun cloudSha256(): String =
+        sha256Hex(StmCodec.encodeStc1(cloudPositions, cloudColors, cloudSamples))
 }
 
-/** A dual vertex built during pass 1: position + fallback outward normal. */
+/** A dual vertex built during pass 1: position + fallback outward normal +
+ *  the cell's observation count (the rounded mean of its eight corners). */
 private class DualVertex(
     @JvmField var x: Float, @JvmField var y: Float, @JvmField var z: Float,
     @JvmField var nx: Float, @JvmField var ny: Float, @JvmField var nz: Float,
     @JvmField var r: Float, @JvmField var g: Float, @JvmField var b: Float,
+    @JvmField var samples: Int,
 )
 
 object SurfaceExtractor {
@@ -110,7 +118,7 @@ object SurfaceExtractor {
      */
     fun extractAll(grid: TsdfGrid): FusionResult {
         val vs = grid.settings.voxelSizeMeters
-        if (grid.voxels.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0))
+        if (grid.voxels.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0), IntArray(0))
 
         // ── candidate cells from OCCUPIED voxels (sparse) ────────────────────
         // Each occupied voxel is a corner of up to 8 cells; the union of those
@@ -208,18 +216,32 @@ object SurfaceExtractor {
                 val cr = if (colN > 0) rS / colN else TsdfGrid.NEUTRAL_R
                 val cg = if (colN > 0) gS / colN else TsdfGrid.NEUTRAL_G
                 val cb = if (colN > 0) bS / colN else TsdfGrid.NEUTRAL_B
+                // The vertex's sample count: the MEAN of its cell's eight
+                // corners' observation counts (voxel.samples; every corner is
+                // observed here — the valid check above), rounded to the
+                // nearest integer, at least 1 for a vertex that exists. NOT
+                // the sum: a corner voxel belongs to up to eight cells, so a
+                // sum would overstate the observations behind one vertex
+                // about eightfold. The mean is the count comparable with
+                // iOS's "depth samples per voxel" (one iOS point is one
+                // voxel's mean) — contract section 2.
+                var sSum = 0
+                for (c in 0 until 8) sSum += corners[c]!!.samples
+                val cellSamples = Math.round(sSum / 8f).coerceAtLeast(1)
                 cellVert[cellKey] = duals.size
-                duals.add(DualVertex(px / n, py / n, pz / n, fnx, fny, fnz, cr, cg, cb))
+                duals.add(DualVertex(px / n, py / n, pz / n, fnx, fny, fnz, cr, cg, cb, cellSamples))
             }
         }
 
-        if (duals.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0))
+        if (duals.isEmpty()) return FusionResult(MeshResult.EMPTY, FloatArray(0), ByteArray(0), IntArray(0))
 
         // ── PASS 2 — outward normals: −∇sdf (central differences), fallback to
         // the pass-1 edge-direction average when any of the 6 samples is absent.
         val positions = FloatArray(duals.size * 3)
         val normals = FloatArray(duals.size * 3)
         val colors = ByteArray(duals.size * 4)
+        val vertexSamples = IntArray(duals.size)
+        for (i in duals.indices) vertexSamples[i] = duals[i].samples
         for (i in duals.indices) {
             val d = duals[i]
             positions[i * 3] = d.x; positions[i * 3 + 1] = d.y; positions[i * 3 + 2] = d.z
@@ -396,12 +418,14 @@ object SurfaceExtractor {
         val compactPositions = FloatArray(vertexCount * 3)
         val compactNormals = FloatArray(vertexCount * 3)
         val compactColors = ByteArray(vertexCount * 4)
+        val compactSamples = IntArray(vertexCount)
         for (old in remap.indices) {
             val new = remap[old]
             if (new < 0) continue
             positions.copyInto(compactPositions, new * 3, old * 3, old * 3 + 3)
             normals.copyInto(compactNormals, new * 3, old * 3, old * 3 + 3)
             colors.copyInto(compactColors, new * 4, old * 4, old * 4 + 4)
+            compactSamples[new] = vertexSamples[old]
         }
         val indices = IntArray(idxLen) { remap[idxArr[it]] }
         val mesh = MeshResult(
@@ -410,7 +434,8 @@ object SurfaceExtractor {
 
         // ONE coherent surface: the cloud IS the compacted mesh's vertex set,
         // not a second layer and never a collection of unreferenced duals.
-        return FusionResult(mesh, compactPositions.copyOf(), compactColors.copyOf())
+        return FusionResult(
+            mesh, compactPositions.copyOf(), compactColors.copyOf(), compactSamples.copyOf())
     }
 
     /**
