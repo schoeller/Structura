@@ -385,7 +385,9 @@ print("harness version-6 byte assertions: OK")
 // The fuser is pure Swift (Foundation only), so the same macOS binary that
 // exercised the encoder exercises the fusion maths: voxel means, confidence,
 // colour, the cap, the depth window, the quaternion unprojection and the
-// STC1 bytes of the fused cloud. Every check is exact within 1e-6.
+// STC1 bytes of the fused cloud. Tolerances: `approx` defaults to 1e-5;
+// the fusion-mean checks pass 1e-6 explicitly (exact within 1e-6), and the
+// floor-fit and classifier checks use 1e-4.
 do {
   func approx(_ a: Float, _ b: Float, _ eps: Float = 1e-5) -> Bool { abs(a - b) <= eps }
 
