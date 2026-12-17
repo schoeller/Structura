@@ -333,23 +333,32 @@ class CaptureChannel {
         ? null
         : ScanLoopInfo.fromJson(jsonDecode(loopRaw) as Map<String, dynamic>);
     final quality = _qualityFromString(r['quality'] as String?);
+    final cloud = cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null;
+    final (origin, diagnosticsJson) = _resolveCloudOrigin(
+      r: r,
+      inferred: quality == CaptureQuality.lidar
+          ? PointCloudOrigin.lastFrameDepth
+          : PointCloudOrigin.fusedDepth,
+      cloud: cloud,
+      diagnosticsJson: r['diagnostics'] as String?,
+    );
     final scan = Scan(
       id: r['id'] as String? ??
           DateTime.now().microsecondsSinceEpoch.toString(),
       createdAt: DateTime.now(),
       quality: quality,
       mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
-      pointCloud: cloudBlob != null ? MeshCodec.decodeCloud(cloudBlob) : null,
-      // The NATIVE cloud's provenance, before processing replaces it: iOS
-      // packs the LAST camera frame's sceneDepth (quality is always 'lidar'
-      // there); Android packs the whole fused TSDF surface cloud.
-      pointCloudOrigin: quality == CaptureQuality.lidar
-          ? PointCloudOrigin.lastFrameDepth
-          : PointCloudOrigin.fusedDepth,
+      pointCloud: cloud,
+      // Where the NATIVE cloud comes from: the plugin's `pointCloudOrigin`
+      // key when it says `fused-voxels` for a non-empty cloud (the fused
+      // voxel points ARE the scan's geometry and keep their arrays), else
+      // the inference of today (iOS packs the LAST camera frame's
+      // sceneDepth, quality 'lidar' there; Android the fused TSDF surface).
+      pointCloudOrigin: origin,
       gravityAligned: r['gravityAligned'] as bool? ?? false,
       planes: planes,
       loop: loop,
-      diagnosticsJson: r['diagnostics'] as String?,
+      diagnosticsJson: diagnosticsJson,
       recordingPath: r['recordingPath'] as String?,
     );
     return CaptureFinish(
@@ -399,6 +408,18 @@ class CaptureChannel {
     final report = reportRaw == null
         ? null
         : jsonDecode(reportRaw) as Map<String, dynamic>;
+    final cloud = (r['pointCloud'] as Uint8List?) != null
+        ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
+        : null;
+    final (origin, diagnosticsJson) = _resolveCloudOrigin(
+      r: r,
+      // Replay runs the shared production fusion (Android only) — without a
+      // `pointCloudOrigin` key the cloud is the fused TSDF surface, exactly
+      // what this path has always stated.
+      inferred: PointCloudOrigin.fusedDepth,
+      cloud: cloud,
+      diagnosticsJson: reportRaw,
+    );
     return ReplayOutcome(
       report: report,
       scan: Scan(
@@ -406,14 +427,10 @@ class CaptureChannel {
         createdAt: DateTime.now(),
         quality: _qualityFromString(r['quality'] as String?),
         mesh: meshBlob != null ? MeshCodec.decodeMesh(meshBlob) : _emptyMesh(),
-        pointCloud: (r['pointCloud'] as Uint8List?) != null
-            ? MeshCodec.decodeCloud(r['pointCloud'] as Uint8List)
-            : null,
-        // Replay runs the shared production fusion (Android only) — the
-        // cloud is the fused TSDF surface, like a live finish there.
-        pointCloudOrigin: PointCloudOrigin.fusedDepth,
+        pointCloud: cloud,
+        pointCloudOrigin: origin,
         gravityAligned: true,
-        diagnosticsJson: reportRaw,
+        diagnosticsJson: diagnosticsJson,
       ),
     );
   }
@@ -601,6 +618,60 @@ String cameraSettingsPath() => _settingsPath(_iosCameraSettingsPath);
 
 /// Where location access is granted, written as the menu path the user follows.
 String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
+
+/// The saved cloud's provenance from a finish / checkpoint / replay result
+/// map (CONTRACT v2 section 1): the NEW optional string key
+/// `pointCloudOrigin` — `fused-voxels` says the cloud IS the scan's
+/// geometry (the plugin's fused voxel points, which keep their own
+/// confidence, sample count and class arrays) and is accepted only for a
+/// NON-EMPTY cloud; the three wire names Dart already knows and any other
+/// value behave exactly as today (no key): the caller's inference wins.
+///
+/// When `fused-voxels` is refused (empty or missing cloud) the note that
+/// the plugin's key was refused is written INTO the diagnostics JSON —
+/// [diagnosticsJson] re-encoded with one added `pointCloudOriginRefused`
+/// entry, or a fresh diagnostics object when there was none — so the audit
+/// trail shows why the origin statement differs from the plugin's claim.
+(PointCloudOrigin, String?) _resolveCloudOrigin({
+  required Map<Object?, Object?> r,
+  required PointCloudOrigin inferred,
+  required PointCloud? cloud,
+  required String? diagnosticsJson,
+}) {
+  if (r['pointCloudOrigin'] != null) {
+    final named = r['pointCloudOrigin'].toString();
+    final nonEmpty = cloud != null && !cloud.isEmpty;
+    if (named == PointCloudOrigin.fusedVoxels.wireName && nonEmpty) {
+      return (PointCloudOrigin.fusedVoxels, diagnosticsJson);
+    }
+    if (named == PointCloudOrigin.fusedVoxels.wireName) {
+      const note = "plugin key pointCloudOrigin='fused-voxels' refused: "
+          'the cloud is empty; origin inferred instead';
+      final annotated = <String, dynamic>{
+        ...?_tryDecodeJsonObject(diagnosticsJson),
+        'pointCloudOriginRefused': note,
+      };
+      return (inferred, jsonEncode(annotated));
+    }
+    // The three wire names of today (which no plugin writes — the contract
+    // reserves the key for `fused-voxels`) and unknown values: behave as
+    // today, the inference of the calling path wins.
+  }
+  return (inferred, diagnosticsJson);
+}
+
+/// Tolerant decode of a diagnostics/report string that should be a JSON
+/// object; null when absent or not an object (the note then starts a fresh
+/// diagnostics object rather than corrupting a non-JSON payload).
+Map<String, dynamic>? _tryDecodeJsonObject(String? raw) {
+  if (raw == null) return null;
+  try {
+    final v = jsonDecode(raw);
+    return v is Map<String, dynamic> ? v : null;
+  } on FormatException {
+    return null;
+  }
+}
 
 /// The refusal message before a scan: what is needed, where to allow it, how
 /// to continue. Shown with an "Open Settings" action
