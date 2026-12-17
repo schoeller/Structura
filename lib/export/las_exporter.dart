@@ -28,7 +28,7 @@ import '../model/scan.dart';
 ///    | 14  | 1    | return number (bits 0–3) + number of returns       |
 ///    |     |      | (bits 4–7) → 0x11 = "1 of 1"                       |
 ///    | 15  | 1    | classification flags 0 + scanner channel 0         |
-///    | 16  | 1    | classification uint8 = 1 (unclassified)            |
+///    | 16  | 1    | classification uint8 (see "classification" below)  |
 ///    | 17  | 1    | user data uint8 (0)                                |
 ///    | 18  | 2    | scan angle int16, 0.006° units (0)                 |
 ///    | 20  | 2    | point source id uint16 (0)                         |
@@ -58,6 +58,24 @@ import '../model/scan.dart';
 /// overflow int32 at that scale (>2000 km across at mm steps). The project
 /// GUID is derived from a stable FNV-1a hash of [Scan.id] — never [Random] —
 /// so re-exports of one scan produce byte-identical files.
+///
+/// Classification (CONTRACT v2 section 3): when the cloud carries the per-
+/// point class array (flag `0x8`), the byte at offset 16 is written per
+/// point. The app's codes 0–31 are valid ASPRS classes and pass through
+/// unchanged (0 = created, never classified — the honest "no class"; 2 =
+/// ground/floor; 11 = road surface). The app-only codes 32 and above (wall,
+/// ceiling, door, window, unclassified plane, sheet pile, furniture) are
+/// OUTSIDE the 5-bit classification field LAS defines (the class byte keeps
+/// only 5 class bits; 32 would alias to 0 with the flags bit set), so they
+/// degrade to 1 (unclassified) rather than corrupting the field — the
+/// per-point truth stays available in the E57 export, which carries the
+/// verbatim code. Without a class array the byte stays the historical
+/// constant 1, and exports of today remain byte-identical.
+///
+/// Sample count has NO LAS slot in point format 10 (no per-point field in
+/// the 67-byte record, and stuffing it into extra bytes would need an Extra
+/// Bytes VLR plus a format change) — it is not carried; the E57 export
+/// carries it per point.
 ///
 /// Provenance: when the scan states where its saved cloud comes from
 /// ([Scan.pointCloudOrigin]), the header's 32-byte system identifier spells
@@ -111,16 +129,19 @@ Uint8List encodeLasPointCloud(Scan scan) {
   final Float32List pos;
   final Uint8List col;
   final Float32List? conf;
+  final Uint8List? classes;
   final int count;
   if (cloud != null && cloud.count > 0) {
     pos = cloud.positions;
     col = cloud.colors;
     conf = cloud.confidence;
+    classes = cloud.pointClass;
     count = cloud.count;
   } else {
     pos = scan.mesh.positions;
     col = scan.mesh.colors;
     conf = null;
+    classes = null;
     count = scan.mesh.vertexCount;
   }
 
@@ -274,7 +295,11 @@ Uint8List encodeLasPointCloud(Scan scan) {
     // the extended formats widened both to 4.
     bd.setUint8(o + 14, 0x11);
     bd.setUint8(o + 15, 0x00); // classification flags 0, scanner channel 0
-    bd.setUint8(o + 16, 1); // classification: unclassified
+    // Classification: the per-point class when the cloud carries it — LAS
+    // codes 0–31 pass through, the app-only codes ≥32 degrade to 1
+    // (unclassified; see the class doc) — else the historical constant 1.
+    final cls = (classes != null && i < classes.length) ? classes[i] : 1;
+    bd.setUint8(o + 16, cls < 32 ? cls : 1);
     bd.setUint8(o + 17, 0); // user data
     bd.setInt16(o + 18, 0, Endian.little); // scan angle (0.006° units)
     bd.setUint16(o + 20, 0, Endian.little); // point source id

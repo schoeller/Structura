@@ -116,6 +116,13 @@ const int _gpsEpochSeconds = 315964800; // 1980-01-06T00:00:00Z (E57 DateTime)
 /// (8-bit Integer) fields plus `colorLimits` are written; if any point lacks
 /// colour, no colour fields are written at all — never invented.
 ///
+/// The per-point arrays of a `fused-voxels` cloud ride when present (CONTRACT
+/// v2 section 2): `sampleCount` (Integer 0..4294967295, one u32 per record)
+/// and `classification` (Integer 0..255, one u8 — the app's class code,
+/// verbatim). Both are non-standard prototype elements, legal per §8.3 and
+/// written only when the cloud carries them, so every export of today stays
+/// byte-identical.
+///
 /// [maxPointsPerVector3D] bounds the chunk size (defaults to
 /// [maxPointsPerE57Vector3D]); it exists so tests can exercise multi-chunk
 /// files without building million-point clouds.
@@ -141,22 +148,34 @@ Uint8List encodeE57PointCloud(
   final cloud = scan.pointCloud;
   final Float32List positions;
   final Uint8List colors;
+  final Uint32List? samples;
+  final Uint8List? classes;
   final int count;
   if (cloud != null && cloud.count > 0) {
     positions = cloud.positions;
     colors = cloud.colors;
+    samples = cloud.sampleCount;
+    classes = cloud.pointClass;
     count = cloud.count;
   } else {
     positions = scan.mesh.positions;
     colors = scan.mesh.colors;
+    samples = null;
+    classes = null;
     count = scan.mesh.vertexCount;
   }
   final bool hasColors = colors.length >= count * 4;
+  final bool hasSamples = samples != null;
+  final bool hasClass = classes != null;
   final chunks = e57PointChunks(count, maxPointsPerVector3D);
 
-  // bitPack geometry: 3 × 64-bit doubles (+ 3 × 8-bit colour) per record.
-  final int streamCount = hasColors ? 6 : 3;
-  final int recordBytes = hasColors ? 27 : 24;
+  // bitPack geometry: 3 × 64-bit doubles (+ 3 × 8-bit colour, + 1 × 32-bit
+  // sample count, + 1 × 8-bit class) per record — the extra per-point fields
+  // ride only when the cloud carries them, in the prototype's order below.
+  final int streamCount =
+      3 + (hasColors ? 3 : 0) + (hasSamples ? 1 : 0) + (hasClass ? 1 : 0);
+  final int recordBytes =
+      24 + (hasColors ? 3 : 0) + (hasSamples ? 4 : 0) + (hasClass ? 1 : 0);
   final int recordsPerPacket =
       (_dataPacketMaxLength - 6 - 2 * streamCount) ~/ recordBytes;
 
@@ -199,6 +218,8 @@ Uint8List encodeE57PointCloud(
         section,
         positions,
         hasColors ? colors : null,
+        samples,
+        classes,
         streamCount,
         recordsPerPacket,
         logicalToPhysical(section.dataLogicalStart),
@@ -213,6 +234,8 @@ Uint8List encodeE57PointCloud(
     sections,
     boundsPerChunk,
     hasColors,
+    hasSamples,
+    hasClass,
     (int logicalStart) => logicalToPhysical(logicalStart),
     includeLocation: includeLocation,
   );
@@ -303,6 +326,8 @@ Uint8List _buildSection(
   _SectionPlan section,
   Float32List positions,
   Uint8List? colors,
+  Uint32List? samples,
+  Uint8List? classes,
   int streamCount,
   int recordsPerPacket,
   int dataPhysicalOffset,
@@ -315,13 +340,19 @@ Uint8List _buildSection(
   final body = BytesBuilder();
   final packet = Uint8List(_dataPacketMaxLength);
   final packetBd = ByteData.sublistView(packet);
-  final int recordBytes = colors == null ? 24 : 27;
+  // Lane widths of one record: 8 (x) + 8 (y) + 8 (z) [+ 3 × colour]
+  // [+ 4 sample count] [+ 1 class].
+  const int colorBase = 24;
+  final int sampleBase = colorBase + (colors != null ? 3 : 0);
+  final int classBase = sampleBase + (samples != null ? 4 : 0);
+  final int recordBytes = classBase + (classes != null ? 1 : 0);
 
   var remaining = section.pointCount;
   var i = section.pointOffset;
   while (remaining > 0) {
     final n = remaining < recordsPerPacket ? remaining : recordsPerPacket;
-    // SoA fill: bytestream 0..2 = X/Y/Z doubles, 3..5 = R/G/B bytes. Lanes
+    // SoA fill: bytestreams in prototype order — 0..2 X/Y/Z doubles,
+    // 3..5 R/G/B bytes, 6 the u32 sample count, 7 the u8 class. Lanes
     // start at `base`; record k sits at base + laneWidth*k within each lane.
     final int base = 6 + 2 * streamCount;
     for (var k = 0; k < n; k++) {
@@ -337,9 +368,19 @@ Uint8List _buildSection(
         Endian.little,
       );
       if (colors != null) {
-        packet[base + 24 * n + k] = colors[i * 4];
-        packet[base + 25 * n + k] = colors[i * 4 + 1];
-        packet[base + 26 * n + k] = colors[i * 4 + 2];
+        packet[base + colorBase * n + k] = colors[i * 4];
+        packet[base + (colorBase + 1) * n + k] = colors[i * 4 + 1];
+        packet[base + (colorBase + 2) * n + k] = colors[i * 4 + 2];
+      }
+      if (samples != null) {
+        packetBd.setUint32(
+          base + sampleBase * n + 4 * k,
+          samples[i],
+          Endian.little,
+        );
+      }
+      if (classes != null) {
+        packet[base + classBase * n + k] = classes[i];
       }
       i++;
     }
@@ -347,7 +388,11 @@ Uint8List _buildSection(
     packetBd.setUint8(0, 1); // packetType: DATA_PACKET
     packetBd.setUint8(1, 0); // packetFlags: none
     for (var s = 0; s < streamCount; s++) {
-      packetBd.setUint16(6 + 2 * s, s < 3 ? 8 * n : n, Endian.little);
+      packetBd.setUint16(
+        6 + 2 * s,
+        s < 3 ? 8 * n : (s >= 6 && samples != null ? 4 * n : n),
+        Endian.little,
+      );
     }
     final int rawLength = 6 + 2 * streamCount + n * recordBytes;
     final int packetLength = _roundUp4(rawLength);
@@ -407,6 +452,8 @@ String _buildXml(
   List<_SectionPlan> sections,
   List<_Bounds> bounds,
   bool hasColors,
+  bool hasSamples,
+  bool hasClass,
   int Function(int logicalStart) physicalOffsetOf, {
   required bool includeLocation,
 }) {
@@ -505,6 +552,27 @@ String _buildXml(
             '          <colorGreen type="Integer" minimum="0" maximum="255"/>\n',);
         sb.write(
             '          <colorBlue type="Integer" minimum="0" maximum="255"/>\n',);
+      }
+      // Two non-standard per-point fields, written ONLY when the cloud
+      // carries them (E2807-11 §8.3: prototype elements beyond the standard
+      // ones are legal; readers keep or drop unknown fields, they never
+      // break). `sampleCount` — how many raw depth samples were fused into
+      // the point (u32, bitPack = 32 raw bits). `classification` — the
+      // app's class code (u8), the same vocabulary the LAS exporter writes
+      // into its classification byte (LAS-valid codes 0–31 pass through,
+      // app-only codes 32+ degrade to 1 = unclassified there; here the
+      // code is kept verbatim).
+      if (hasSamples) {
+        sb.write(
+          '          <sampleCount type="Integer" minimum="0" '
+          'maximum="4294967295"/>\n',
+        );
+      }
+      if (hasClass) {
+        sb.write(
+          '          <classification type="Integer" minimum="0" '
+          'maximum="255"/>\n',
+        );
       }
       sb.write('        </prototype>\n');
       // Empty codecs vector: every prototype element uses the default

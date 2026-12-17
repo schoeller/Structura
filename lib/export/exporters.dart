@@ -489,14 +489,24 @@ class MeshExporters {
     return Uint8List.fromList([...headBytes, ...body]);
   }
 
-  /// Binary PLY of a point cloud (positions + optional colour). When
-  /// [origin] is given, a second `comment` line states where the cloud comes
-  /// from and whether it carries per-point confidence — PLY's only free-text
-  /// slot, and the honest answer to "is this a LiDAR cloud?". Without an
-  /// origin (old scans) the header is byte-identical to the historical one.
+  /// Binary PLY of a point cloud (positions + optional colour + the
+  /// per-point arrays of a `fused-voxels` cloud). When [origin] is given, a
+  /// second `comment` line states where the cloud comes from and whether it
+  /// carries per-point confidence — PLY's only free-text slot, and the
+  /// honest answer to "is this a LiDAR cloud?". Without an origin and
+  /// without the new arrays (old scans) the header is byte-identical to the
+  /// historical one.
+  ///
+  /// Extra properties (CONTRACT v2 section 2): `sample_count` (PLY `uint`,
+  /// 4 bytes little-endian) and `classification` (PLY `uchar`) are appended
+  /// to the vertex element only when the cloud carries them, in that order,
+  /// after the colour properties. Standard PLY readers ignore unknown
+  /// properties; MeshLab/CloudCompare list them as custom vertex scalars.
   static Uint8List encodePlyCloud(PointCloud c, {PointCloudOrigin? origin}) {
     final hasColors = c.colors.isNotEmpty;
     final hasConfidence = c.confidence.isNotEmpty;
+    final hasSamples = c.sampleCount != null;
+    final hasClass = c.pointClass != null;
     final header = StringBuffer()
       ..writeln('ply')
       ..writeln('format binary_little_endian 1.0')
@@ -518,9 +528,16 @@ class MeshExporters {
         ..writeln('property uchar green')
         ..writeln('property uchar blue');
     }
+    if (hasSamples) {
+      header.writeln('property uint sample_count');
+    }
+    if (hasClass) {
+      header.writeln('property uchar classification');
+    }
     header.writeln('end_header');
     final headBytes = ascii.encode(header.toString());
-    final stride = hasColors ? 15 : 12;
+    final stride =
+        12 + (hasColors ? 3 : 0) + (hasSamples ? 4 : 0) + (hasClass ? 1 : 0);
     final body = Uint8List(c.count * stride);
     final bd = ByteData.sublistView(body);
     var o = 0;
@@ -534,6 +551,14 @@ class MeshExporters {
         bd.setUint8(o + 1, c.colors[i * 4 + 1]);
         bd.setUint8(o + 2, c.colors[i * 4 + 2]);
         o += 3;
+      }
+      if (hasSamples) {
+        bd.setUint32(o, c.sampleCount![i], Endian.little);
+        o += 4;
+      }
+      if (hasClass) {
+        bd.setUint8(o, c.pointClass![i]);
+        o += 1;
       }
     }
     return Uint8List.fromList([...headBytes, ...body]);
