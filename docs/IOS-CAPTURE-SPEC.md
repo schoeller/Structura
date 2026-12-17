@@ -128,3 +128,66 @@ planes/polygon output, coverage keys in the event stream, a review-bundle
 export through the Files picker, live fitting and overlays during a scan,
 and memory use over a long scan.
 
+## 8. Recording format (STR1) — version 6
+
+Status 2026-12-17: the version 6 layout below is implemented and covered by
+JVM unit tests (`RecordingV6Test`, `ReplayOverridesV6Test`, the fixture
+suite). **Nothing ran on a phone**: the light and second-depth sections have
+never been written by a device, only by the JVM tests and the fixture
+exporter.
+
+A recording is: `i32` magic `STR1` (0x53545231), `i32` version, then a
+length-prefixed binary settings block (version 5 appended the four
+distance-weight fields, +13 bytes), then — **version 6 only** — an `i32`
+byte length and that many bytes of UTF-8 **header JSON**, then frame blocks
+(`i32` block length, `i32` reserved 0, block bytes, 8-byte CRC64), then the
+`i32` footer magic. The reader accepts versions 2–6; older files read
+exactly as before. Android writes version 6 from this branch on; the iPhone
+writer stays at version 4.
+
+The header JSON is the capture's effective settings (the same keys as the
+diagnostics `settings` object). A replay reads `voxelCap` (int),
+`confidenceMode` (`"HARD"`/`"SOFT"`) and `poseCorrection` (bool) back out of
+it as the DEFAULTS; an explicit replay argument wins; unknown keys and
+unparsable values are ignored.
+
+Each frame block ends, after the depth-to-camera uv table, with three
+optional sections — version 6 only, each behind its own one-byte presence
+flag (`hasLight`, `hasPoseFix`, `hasDepth2`, in that order):
+
+- **Light**, 52 bytes: `lightMode` i32 (1 iOS ambient intensity +
+  colour temperature, 2 ARCore `AMBIENT_INTENSITY` pixel intensity + RGB
+  correction, 3 environmental HDR), `ambientIntensity` f32,
+  `colorTemperature` f32 (0 when the platform has none), `rgbCorrection`
+  3×f32 (linear RGB), `exposureNanos` i64, `exposureOffset` f32 (iOS-only;
+  0 on Android), `sensitivityIso` i32, `awbMode` i32, `neutralColorPoint`
+  2×f32. A field the platform cannot measure records the absent value (0,
+  or −1 for `awbMode`), never a guess.
+- **Pose correction**, 52 bytes: `correctedPose` 7×f32 (tx ty tz qx
+  qy qz qw — the pose the fusion actually used), `floorNormal` 3×f32,
+  `floorOffset` f32, `source` i32 (1 the frame's own depth, 2 the platform's
+  horizontal plane, 0 carried over), `inliers` i32.
+- **Second depth**, 32-byte header + data: `width`, `height`,
+  `rowStrideBytes`, `usedBytes` i32×4, `fx fy cx cy` f32×4, then `usedBytes`
+  of u16 millimetres (0 invalid).
+
+What Android writes in this round: live capture enables
+`Config.LightEstimationMode.AMBIENT_INTENSITY` and records the **light**
+section on every frame whose estimate is valid (mode 2; the ARCore XYZ
+correction converted to linear RGB with the sRGB primaries matrix; exposure,
+ISO, AWB mode and neutral colour point from `imageMetadata` when available);
+the **second depth** section only when the start argument `recordFullDepth`
+is set (default false) — the full depth image, copied like the fused one;
+the **pose-correction** section is never written (`hasPoseFix = 0` — Android
+has no per-frame floor estimate yet), but the reader consumes it and the
+replay can apply it.
+
+Replay overrides (the replay call's arguments): `voxelCap` (integer above 0;
+replaces the recording's cap), `confidenceMode` (`HARD`/`SOFT`),
+`poseCorrection` (bool, default false). With `poseCorrection` true a frame
+carrying the pose-correction section integrates with the recorded corrected
+pose, others keep their own; the report counts them in
+`poseCorrectedFrames`. Invalid values are refused with typed errors, never
+guessed.
+
+
