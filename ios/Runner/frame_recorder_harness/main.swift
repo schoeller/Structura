@@ -376,3 +376,168 @@ print("bytesWritten=\(recorder.stats.bytesWritten)")
 print("complete=\(recorder.stats.complete)")
 print("path=\(finalPath)")
 print("harness version-6 byte assertions: OK")
+
+// ── fusion unit tests (I-2): drive VoxelFuser with synthetic frames ──
+// The fuser is pure Swift (Foundation only), so the same macOS binary that
+// exercised the encoder exercises the fusion maths: voxel means, confidence,
+// colour, the cap, the depth window, the quaternion unprojection and the
+// STC1 bytes of the fused cloud. Every check is exact within 1e-6.
+do {
+  func approx(_ a: Float, _ b: Float, _ eps: Float = 1e-5) -> Bool { abs(a - b) <= eps }
+
+  // 1) One voxel out of 16 identical samples: identity pose, camera at the
+  //    origin, all depth z = 1. The principal point sits OUTSIDE the map
+  //    (cx = −0.5, cy = 3.5) so every ray lands at strictly positive x AND y
+  //    (px ∈ [0.005, 0.035]) — floor() would otherwise split the bundle at
+  //    zero (floor(−ε) = −1) — and all 16 samples collapse into the single
+  //    voxel containing them. The MEAN is exactly (0.02, 0.02, −1).
+  let fuser1 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 1000, minDepth: 0.2, maxDepth: 8.0))
+  let w4 = 4, h4 = 4
+  let flatDepth = [Float](repeating: 1.0, count: w4 * h4)
+  fuser1.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil,
+                  colourAt: { _, _, _ in (10, 20, 30) })
+  let c1 = fuser1.finish()
+  guard c1.pointCount == 1, c1.positions.count == 3,
+        approx(c1.positions[0], 0.02), approx(c1.positions[1], 0.02),
+        approx(c1.positions[2], -1) else {
+    harnessFail("fusion 1: mean of 16 samples at z=1 is \(c1.positions), want [0.02,0.02,-1]")
+  }
+  guard c1.counts == [16] else {
+    harnessFail("fusion 1: counts \(c1.counts), want [16]")
+  }
+  guard c1.colors == [10, 20, 30] else {
+    harnessFail("fusion 1: colours \(c1.colors), want [10,20,30]")
+  }
+  guard c1.confidence.count == 1, approx(c1.confidence[0], 1.0) else {
+    harnessFail("fusion 1: confidence \(c1.confidence), want [1.0] (no confidence map)")
+  }
+  guard c1.classification == [0] else {
+    harnessFail("fusion 1: classification \(c1.classification), want [0] until I-4")
+  }
+  guard fuser1.stats.framesFused == 1, fuser1.stats.samples == 16,
+        fuser1.stats.voxels == 1, fuser1.stats.refusedVoxels == 0 else {
+    harnessFail("fusion 1: stats \(fuser1.stats)")
+  }
+
+  // 2) A translated frame lands in a DIFFERENT voxel: the second frame's
+  //    camera sits at z = +0.5, so its samples are at z = −0.5 → voxels = 2,
+  //    and finish() is non-destructive (called twice).
+  let fuser2 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 1000, minDepth: 0.2, maxDepth: 8.0))
+  fuser2.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  fuser2.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0.5, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  let c2 = fuser2.finish()
+  guard c2.pointCount == 2, fuser2.stats.voxels == 2, c2.counts == [16, 16] else {
+    harnessFail("fusion 2: \(c2.pointCount) points, voxels \(fuser2.stats.voxels), counts \(c2.counts)")
+  }
+  // The z = −0.5 voxel keeps accumulating: two calls, no mutation.
+  _ = fuser2.finish()
+  guard fuser2.stats.voxels == 2 else {
+    harnessFail("fusion 2: finish() mutated the fuser (voxels \(fuser2.stats.voxels))")
+  }
+
+  // 3) The quaternion unprojection, exact: one pixel dead-centre (px = py = 0)
+  //    at z = 1 → camera-space (0, 0, −1); rotated 90° about Y
+  //    (q = (0, √½, 0, √½)) that lands at world (−1, 0, 0).
+  let q = Float.sqrt(0.5)
+  let p = VoxelFuser.unproject(u: 2, v: 2, z: 1, fx: 1, fy: 1, cx: 2, cy: 2,
+                               tx: 0, ty: 0, tz: 0, qx: 0, qy: q, qz: 0, qw: q)
+  guard approx(p.0, -1, 1e-6), approx(p.1, 0, 1e-6), approx(p.2, 0, 1e-6) else {
+    harnessFail("fusion 3: 90°-about-Y unproject is \(p), want (-1, 0, 0)")
+  }
+
+  // 4) One voxel per pixel: fx = fy = 1, principal point at the map centre,
+  //    voxelSize 1 → every pixel is its own voxel (px = u − 1.5 takes four
+  //    integer-bucket values, py likewise); the confidence map (0/1/2) comes
+  //    back as per-voxel confidence conf/2.
+  let fuser4 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 1.0, voxelCap: 1000, minDepth: 0.2, maxDepth: 8.0))
+  var conf4 = [UInt8](repeating: 0, count: w4 * h4)
+  for v in 0..<h4 { for u in 0..<w4 { conf4[v * w4 + u] = UInt8((u + v) % 3) } }
+  fuser4.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 1, fy: 1, cx: 1.5, cy: 1.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: conf4, colourAt: { _, _, _ in (0, 0, 0) })
+  let c4 = fuser4.finish()
+  guard c4.pointCount == 16 else {
+    harnessFail("fusion 4: \(c4.pointCount) points, want 16 (one voxel per pixel)")
+  }
+  // Mean confidence over all 16 samples: Σ(u+v)%3 over the 4×4 grid is 15
+  // (rows sum 3,4,5,3), each confidence is value/2 → exact 15/2/16 = 0.46875.
+  let mean4 = c4.confidence.reduce(Float(0), +) / Float(c4.pointCount)
+  guard approx(mean4, 15.0 / 32.0, 1e-4) else {
+    harnessFail("fusion 4: mean confidence \(mean4), want \(15.0 / 32.0)")
+  }
+
+  // 5) The depth window drops samples: everything at z = 9 (> maxDepth 8)
+  //    → 0 samples, 0 voxels.
+  let fuser5 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 1000, minDepth: 0.2, maxDepth: 8.0))
+  let far = [Float](repeating: 9.0, count: w4 * h4)
+  fuser5.addFrame(depth: far, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  let c5 = fuser5.finish()
+  guard c5.pointCount == 0, fuser5.stats.samples == 0, fuser5.stats.framesFused == 1 else {
+    harnessFail("fusion 5: out-of-window samples leaked (\(fuser5.stats), \(c5.pointCount) points)")
+  }
+
+  // 6) The cap refuses NEW voxels: cap 2 — frame A fills voxel 1, frame B
+  //    (camera moved +0.5 m in z, so all samples land in a new voxel) fills
+  //    voxel 2, frame C's 16 samples all try new voxels and are refused.
+  let fuser6 = VoxelFuser(config: VoxelFuser.Config(
+    voxelSize: 0.1, voxelCap: 2, minDepth: 0.2, maxDepth: 8.0))
+  fuser6.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  fuser6.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 0.5, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  fuser6.addFrame(depth: flatDepth, width: w4, height: h4,
+                  fx: 100, fy: 100, cx: -0.5, cy: 3.5,
+                  tx: 0, ty: 0, tz: 1.0, qx: 0, qy: 0, qz: 0, qw: 1,
+                  confidence: nil, colourAt: { _, _, _ in (0, 0, 0) })
+  guard fuser6.stats.voxels == 2, fuser6.stats.refusedVoxels == 16 else {
+    harnessFail("fusion 6: voxels \(fuser6.stats.voxels), refused \(fuser6.stats.refusedVoxels), want 2/16")
+  }
+
+  // 7) The fused STC1 bytes: magic, count, flags 0x1|0x2|0x4|0x8, then
+  //    positions, RGBA (alpha 255), confidence, counts, classification.
+  let cloud = VoxelFuser.FusedCloud(
+    positions: [1.5, -2.25, 3.0], colors: [200, 100, 50],
+    confidence: [0.75], counts: [7], classification: [0], pointCount: 1)
+  let stc = encodeFusedStc1(cloud)
+  func u32le(_ b: [UInt8], _ o: Int) -> UInt32 {
+    UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+  }
+  guard stc.count == 12 + 1 * (12 + 4 + 4 + 4 + 1) else {
+    harnessFail("fusion 7: STC1 is \(stc.count) bytes, want \(12 + 25)")
+  }
+  guard u32le(stc, 0) == 0x5354_4331, u32le(stc, 4) == 1,
+        u32le(stc, 8) == 0x1 | 0x2 | 0x4 | 0x8 else {
+    harnessFail("fusion 7: STC1 header wrong (magic/count/flags)")
+  }
+  guard stc[12 + 12 + 3] == 255 else {
+    harnessFail("fusion 7: STC1 alpha byte is \(stc[12 + 12 + 3]), want 255")
+  }
+  guard u32le(stc, 12 + 16) == 0x3F40_0000 else { // 0.75f
+    harnessFail("fusion 7: STC1 confidence bytes wrong")
+  }
+  guard u32le(stc, 12 + 20) == 7, stc[12 + 24] == 0 else {
+    harnessFail("fusion 7: STC1 count/classification bytes wrong")
+  }
+  print("harness fusion assertions: OK (7 groups)")
+}

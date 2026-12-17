@@ -20,6 +20,7 @@
 		8E1BC6172D4F9B85E0F7A3D4 /* FeaturePoints.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B09AD4E2F17C538B4E6D2A9 /* FeaturePoints.swift */; };
 		C0FFEE11D2ACCE55A1B2C3D4 /* DeviceAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE11D2ACCE55A1B2C3D5 /* DeviceAccess.swift */; };
 		F2A7C9B14E8D41A6C5B0D1E3 /* FrameRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2A7C9B14E8D41A6C5B0D1E2 /* FrameRecorder.swift */; };
+		D3F2A0B75C8E4196A0B1C2D4 /* DepthFusion.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3F2A0B75C8E4196A0B1C2D3 /* DepthFusion.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -65,6 +66,7 @@
 		6B09AD4E2F17C538B4E6D2A9 /* FeaturePoints.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FeaturePoints.swift; sourceTree = "<group>"; };
 		C0FFEE11D2ACCE55A1B2C3D5 /* DeviceAccess.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeviceAccess.swift; sourceTree = "<group>"; };
 		F2A7C9B14E8D41A6C5B0D1E2 /* FrameRecorder.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FrameRecorder.swift; sourceTree = "<group>"; };
+		D3F2A0B75C8E4196A0B1C2D3 /* DepthFusion.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DepthFusion.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -143,6 +145,7 @@
 				6B09AD4E2F17C538B4E6D2A9 /* FeaturePoints.swift */,
 				C0FFEE11D2ACCE55A1B2C3D5 /* DeviceAccess.swift */,
 				F2A7C9B14E8D41A6C5B0D1E2 /* FrameRecorder.swift */,
+				D3F2A0B75C8E4196A0B1C2D3 /* DepthFusion.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
 			path = Runner;
@@ -305,6 +308,7 @@
 				8E1BC6172D4F9B85E0F7A3D4 /* FeaturePoints.swift in Sources */,
 				C0FFEE11D2ACCE55A1B2C3D4 /* DeviceAccess.swift in Sources */,
 				F2A7C9B14E8D41A6C5B0D1E3 /* FrameRecorder.swift in Sources */,
+				D3F2A0B75C8E4196A0B1C2D4 /* DepthFusion.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
