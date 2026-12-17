@@ -3,14 +3,21 @@ import Foundation
 // CI HARNESS for the iPhone STR1 frame recorder (macOS command-line program).
 //
 // Compiled WITHOUT Xcode by the CI step:
-//   swiftc -O FrameRecorder.swift frame_recorder_harness/main.swift -o harness
+//   swiftc -O ios/Runner/FrameRecorder.swift ios/Runner/frame_recorder_harness/main.swift -o harness
 //   ./harness out/rec.str1
 //
 // It drives ONLY the pure encoder in FrameRecorder.swift (no ARKit/UIKit —
-// that extraction lives in the plugin) and writes a tiny recording with 3
-// synthetic frames: depth 64×48, camera Y 96×54 / chroma 48×27, known byte
-// patterns. The produced file is then read by the Android Kotlin
-// `RecordingReader` in a JVM test — byte-exact format verification.
+// that extraction lives in the plugin) and writes a tiny VERSION 6 recording
+// with 3 synthetic frames (depth 64×48, camera Y 96×54 / chroma 48×27):
+//   frame 1: a light section (flag hasLight = 1),
+//   frame 2: a light section AND a second depth section (flags 1, 0, 1),
+//   frame 3: all three version 6 flags 0.
+// After writing, the harness reads the file back AS BYTES and asserts what it
+// can without a reader: magic, version 6, three frame blocks, and each flag
+// byte exactly where the contract 4a layout puts it. Any mismatch calls
+// harnessFail (exit status 1; CI fails the step). The produced file is then
+// read by the Android Kotlin `RecordingReader` in a JVM test — byte-exact
+// format verification.
 // NOT part of the Xcode Runner target (top-level code would clash with
 // AppDelegate's @main).
 
@@ -37,9 +44,18 @@ let settings = Str1Settings(
   voxelCenter: false, liveSnapshotFrames: 30, edgeThresholdRelative: 0.02,
   edgeThresholdMinMeters: 0.006, missingConfidenceWeight: 0.5,
   rejectStalePoseDepthPairs: true, confidenceSoft: false,
-  confidenceSoftExponent: 1.0, confidenceSoftFloor: 0.05)
+  confidenceSoftExponent: 1.0, confidenceSoftFloor: 0.05,
+  distanceWeightEnabled: false, distanceWeightStartMeters: 0,
+  distanceWeightEndMeters: 0, distanceWeightFloor: 0)
 
-guard let recorder = FrameRecorder(directory: recordDir, settings: settings) else {
+// The contract 4b header JSON the harness writes (the plugin builds its own
+// from the start arguments; the key set is the same).
+let headerJson = "{\"fusion\":\"voxel-mean\",\"voxelSize\":0.01,\"voxelCap\":1000,"
+    + "\"confidenceWeight\":\"none\",\"poseCorrection\":true,"
+    + "\"smoothedDepth\":true,\"imageMinIntervalMs\":100}"
+
+guard let recorder = FrameRecorder(directory: recordDir, settings: settings,
+                                   headerJson: headerJson) else {
   harnessFail("could not open the recording in \(recordDir)")
 }
 
@@ -111,7 +127,10 @@ func syntheticFrame(id: Int64, tracking: Int32,
     confidenceRowStride: confidence == nil ? 0 : Int32(depthW),
     cameraYuv: FrameYuvRecord.tight(y: yPlane, u: uPlane, v: vPlane,
                                     width: Int32(yW), height: Int32(yH)),
-    depthToCameraPixels: uvGrid)
+    depthToCameraPixels: uvGrid,
+    light: nil,
+    poseCorrection: nil,
+    depth2: nil)
 }
 
 func makeConfidence() -> [UInt8] {
@@ -134,25 +153,48 @@ func makeUvGrid() -> [Float] {
   return uv
 }
 
-// Frame 1: every optional section present (confidence exercises the branch
-// Android's LiDAR path uses; iOS itself always omits it).
-// Frame 2: no confidence (the ALWAYS-iOS shape).
-// Frame 3: no cpuIntrinsics, no uv grid, trackingState = 1 (PAUSED) —
-// exercises the absent branches and a non-zero tracking field.
-let frames = [
-  syntheticFrame(id: 1, tracking: 0, confidence: makeConfidence(),
-                 cpuIntrinsics: IntrinsicsRecord(fx: 60, fy: 60, cx: 48, cy: 27,
-                                                 width: Int32(yW), height: Int32(yH)),
-                 uvGrid: makeUvGrid()),
-  syntheticFrame(id: 2, tracking: 0, confidence: nil,
-                 cpuIntrinsics: IntrinsicsRecord(fx: 60, fy: 60, cx: 48, cy: 27,
-                                                 width: Int32(yW), height: Int32(yH)),
-                 uvGrid: makeUvGrid()),
-  syntheticFrame(id: 3, tracking: 1, confidence: nil,
-                 cpuIntrinsics: nil, uvGrid: nil),
-]
+// The light section values of frames 1 and 2 (plain values, lightMode 1).
+let light1 = Str1LightRecord(ambientIntensity: 950.5, colorTemperature: 4980.0,
+                             exposureNanos: 8333, exposureOffset: 1.25)
 
-for frame in frames {
+// The second depth map of frame 2: 32×24, tight rows, known millimetres.
+let d2W = 32
+let d2H = 24
+var d2Data = [UInt8](repeating: 0, count: d2W * d2H * 2)
+for v in 0..<d2H {
+  for u in 0..<d2W {
+    let mm: UInt16 = (u == 3 && v == 3) ? 0 : UInt16(300 + (u * 13 + v * 5) % 2000)
+    let o = (v * d2W + u) * 2
+    d2Data[o] = UInt8(mm & 0xFF)
+    d2Data[o + 1] = UInt8(mm >> 8)
+  }
+}
+
+// Frame 1: every optional v4 section present (confidence exercises the branch
+// Android's LiDAR path uses; iOS itself always omits it) + a light section.
+// Frame 2: no confidence (the ALWAYS-iOS shape) + a light section + the
+// second depth section.
+// Frame 3: no cpuIntrinsics, no uv grid, trackingState = 1 (PAUSED), all
+// three version 6 flags 0 — exercises the absent branches and a non-zero
+// tracking field.
+var frame1 = syntheticFrame(id: 1, tracking: 0, confidence: makeConfidence(),
+                            cpuIntrinsics: IntrinsicsRecord(fx: 60, fy: 60, cx: 48, cy: 27,
+                                                            width: Int32(yW), height: Int32(yH)),
+                            uvGrid: makeUvGrid())
+frame1.light = light1
+var frame2 = syntheticFrame(id: 2, tracking: 0, confidence: nil,
+                            cpuIntrinsics: IntrinsicsRecord(fx: 60, fy: 60, cx: 48, cy: 27,
+                                                            width: Int32(yW), height: Int32(yH)),
+                            uvGrid: makeUvGrid())
+frame2.light = light1
+frame2.depth2 = Str1Depth2Record(width: Int32(d2W), height: Int32(d2H),
+                                 rowStride: Int32(d2W * 2),
+                                 fx: 200, fy: 200, cx: 16, cy: 12,
+                                 data: d2Data)
+let frame3 = syntheticFrame(id: 3, tracking: 1, confidence: nil,
+                            cpuIntrinsics: nil, uvGrid: nil)
+
+for frame in [frame1, frame2, frame3] {
   do {
     try recorder.append(frame)
   } catch {
@@ -179,7 +221,148 @@ if (closedPath as NSString).lastPathComponent != (targetPath as NSString).lastPa
   }
 }
 
+// ── read the file back as raw bytes and assert the version 6 layout ──
+guard let fileData = FileManager.default.contents(atPath: finalPath) else {
+  harnessFail("cannot read back \(finalPath)")
+}
+let b = [UInt8](fileData)
+
+func u32at(_ o: Int) -> UInt32 {
+  UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+}
+func i32at(_ o: Int) -> Int32 { Int32(bitPattern: u32at(o)) }
+func f32at(_ o: Int) -> Float { Float(bitPattern: u32at(o)) }
+
+guard b.count >= 12 else { harnessFail("file \(b.count) bytes, shorter than header+footer") }
+guard u32at(0) == Str1Format.magic else {
+  harnessFail("magic 0x\(String(u32at(0), radix: 16)) is not STR1")
+}
+guard u32at(4) == 6 else { harnessFail("version \(u32at(4)) != 6") }
+
+// Settings block: i32 length word, then that many bytes (no reserved word).
+var o = 8
+let settingsLen = Int(i32at(o))
+guard settingsLen > 0, o + 4 + settingsLen <= b.count else {
+  harnessFail("settings length \(settingsLen) runs past EOF")
+}
+o += 4 + settingsLen
+
+// Contract 4b: i32 jsonByteLength, then that many bytes of UTF-8 JSON.
+let jsonLen = Int(i32at(o))
+guard jsonLen > 0, o + 4 + jsonLen <= b.count else {
+  harnessFail("header json length \(jsonLen) runs past EOF")
+}
+o += 4
+guard String(bytes: b[o..<(o + jsonLen)], encoding: .utf8) == headerJson else {
+  harnessFail("header json bytes do not round-trip")
+}
+o += jsonLen
+
+// The three frame blocks; each is i32 blockLen, i32 reserved, block, i64 CRC.
+for frameIndex in 1...3 {
+  guard o + 8 <= b.count else { harnessFail("frame \(frameIndex): block header past EOF") }
+  let blockLen = Int(i32at(o))
+  let reserved = i32at(o + 4)
+  guard reserved == 0 else { harnessFail("frame \(frameIndex): reserved word \(reserved) != 0") }
+  var p = o + 8 // block payload start
+  let payloadEnd = p + blockLen
+  guard blockLen >= 3, payloadEnd + 8 <= b.count else {
+    harnessFail("frame \(frameIndex): block of \(blockLen) bytes runs past EOF")
+  }
+  // Walk the version 4 fields in the encoder's order (sizes, not values —
+  // the values belong to the Android reader's JVM test).
+  p += 8 * 4 // packetId, frameTs, depthTs, cameraTs (i64 each)
+  p += 4     // trackingState (i32)
+  p += 7 * 4 // pose (f32×7)
+  p += 4 * 4 // depthIntrinsics fx,fy,cx,cy
+  p += 4 * 2 // depthWidth, depthHeight
+  let hasCpu = b[p]; p += 1
+  if hasCpu == 1 { p += 6 * 4 } // fx,fy,cx,cy + w + h
+  let dw = Int(i32at(p)); p += 4
+  let dh = Int(i32at(p)); p += 4
+  let dStride = Int(i32at(p)); p += 4
+  let dUsed = Int(i32at(p)); p += 4
+  guard dUsed == dStride * (dh - 1) + 2 * dw, dUsed >= 0 else {
+    harnessFail("frame \(frameIndex): depth usedBytes \(dUsed) inconsistent")
+  }
+  p += dUsed
+  let hasConf = b[p]; p += 1
+  if hasConf == 1 {
+    let cUsed = Int(i32at(p + 4))
+    guard cUsed >= 0 else { harnessFail("frame \(frameIndex): negative confidence length") }
+    p += 8 + cUsed
+  }
+  let hasYuv = b[p]; p += 1
+  if hasYuv == 1 {
+    let yUsed = Int(i32at(p + 32))
+    let uUsed = Int(i32at(p + 36))
+    let vUsed = Int(i32at(p + 40))
+    guard yUsed >= 0, uUsed >= 0, vUsed >= 0 else {
+      harnessFail("frame \(frameIndex): negative yuv length")
+    }
+    p += 44 + yUsed + uUsed + vUsed
+  }
+  let hasUv = b[p]; p += 1
+  if hasUv == 1 {
+    let floatCount = Int(i32at(p))
+    guard floatCount >= 0 else { harnessFail("frame \(frameIndex): negative uv grid") }
+    p += 4 + floatCount * 4
+  }
+  // VERSION 6: the three trailing flag bytes sit exactly here — after the
+  // last existing section (the depth-to-camera table), in contract 4a order:
+  // hasLight, hasPoseFix, hasDepth2.
+  guard p + 3 <= payloadEnd else {
+    harnessFail("frame \(frameIndex): no room for the three flag bytes")
+  }
+  let expected: (UInt8, UInt8, UInt8)
+  switch frameIndex {
+  case 1: expected = (1, 0, 0)
+  case 2: expected = (1, 0, 1)
+  default: expected = (0, 0, 0)
+  }
+  let got = (b[p], b[p + 1], b[p + 2])
+  guard got == expected else {
+    harnessFail("frame \(frameIndex): flags \(got) != \(expected)")
+  }
+  p += 3
+  if got.0 == 1 {
+    // Light section: 52 bytes. Fixed offsets: lightMode i32 @0,
+    // ambientIntensity f32 @4, colorTemperature f32 @8, rgbCorrection f32×3
+    // @12, exposureNanos i64 @24, exposureOffset f32 @32, sensitivityIso i32
+    // @36, awbMode i32 @40, neutralColorPoint f32×2 @44.
+    guard i32at(p) == 1 else {
+      harnessFail("frame \(frameIndex): lightMode \(i32at(p)) != 1")
+    }
+    guard f32at(p + 12) == 1.0, f32at(p + 16) == 1.0, f32at(p + 20) == 1.0 else {
+      harnessFail("frame \(frameIndex): rgbCorrection is not 1,1,1")
+    }
+    guard i32at(p + 36) == 0, i32at(p + 40) == -1 else {
+      harnessFail("frame \(frameIndex): sensitivityIso/awbMode are not 0/-1")
+    }
+    p += 52
+  }
+  if got.1 == 1 { p += 52 } // pose-correction section (flag 0 in this harness)
+  if got.2 == 1 {
+    let w2 = Int(i32at(p))
+    let h2 = Int(i32at(p + 4))
+    let rs2 = Int(i32at(p + 8))
+    let used2 = Int(i32at(p + 12))
+    guard used2 == rs2 * (h2 - 1) + 2 * w2, used2 >= 0 else {
+      harnessFail("frame \(frameIndex): depth2 usedBytes \(used2) inconsistent")
+    }
+    p += 32 + used2
+  }
+  guard p == payloadEnd else {
+    harnessFail("frame \(frameIndex): walked to \(p), block ends at \(payloadEnd)")
+  }
+  o = payloadEnd + 8 // skip the CRC slot
+}
+guard o + 4 == b.count, u32at(o) == Str1Format.footer else {
+  harnessFail("no clean footer at byte \(o) (file is \(b.count) bytes)")
+}
+
 print("framesWritten=\(recorder.stats.framesWritten)")
 print("bytesWritten=\(recorder.stats.bytesWritten)")
 print("complete=\(recorder.stats.complete)")
 print("path=\(finalPath)")
+print("harness version-6 byte assertions: OK")
