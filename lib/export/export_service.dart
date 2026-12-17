@@ -10,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import '../mesh/splat.dart';
 import '../model/scan.dart';
 import '../vectorize/persistence.dart';
+import '../vectorize/point_claim.dart';
 import 'exporters.dart';
 import 'gltf_exporter.dart';
 import 'ifc_exporter.dart';
@@ -333,10 +334,15 @@ class ExportService {
         // A meshed scan exports its current processed mesh, consistently with
         // the viewer, measurement, and OBJ/STL/GLB. Cloud-only scans remain PLY
         // — their header states the saved cloud's origin when the scan
-        // records one.
+        // records one. The cloud is the CLAIMED copy (D-8): unclassified
+        // points on a saved fitted plane export under its class code — a
+        // copy, the stored scan is never rewritten; without fitted objects
+        // the same instance, today's bytes.
         return m.isEmpty
             ? MeshExporters.encodePlyCloud(
-                scan.pointCloud ?? PointCloud(positions: Float32List(0)),
+                claimPlaneClasses(scan) ??
+                    scan.pointCloud ??
+                    PointCloud(positions: Float32List(0)),
                 origin: scan.pointCloudOrigin,
               )
             : MeshExporters.encodePlyMesh(m);

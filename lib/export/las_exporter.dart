@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/point_claim.dart';
 
 /// Uncompressed LAS 1.4 point-cloud writer (ASPRS `.las`).
 ///
@@ -125,7 +126,11 @@ String _lasSystemId(Scan scan) {
 /// Encodes a scan's points as an uncompressed LAS 1.4 (point format 10) file.
 Uint8List encodeLasPointCloud(Scan scan) {
   // --- source points: the fused cloud when it exists, else mesh vertices ---
-  final cloud = scan.pointCloud;
+  // The exported cloud is the CLAIMED copy (D-8): unclassified points on a
+  // saved fitted plane export under its class code — a copy, the stored
+  // scan is never rewritten. Without fitted objects this is the same
+  // instance and the bytes stay today's.
+  final cloud = claimPlaneClasses(scan);
   final Float32List pos;
   final Uint8List col;
   final Float32List? conf;

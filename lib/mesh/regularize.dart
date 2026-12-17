@@ -919,6 +919,36 @@ class _SnapPlane {
   }
 }
 
+/// A fitted plane with its footprint precomputed, for repeated point tests.
+///
+/// Exposes the straighten snap's footprint test (the private `_SnapPlane`)
+/// for the export-time point claiming (D-8, CONTRACT v2 section 3): the
+/// fitted plane is [fitPlaneToPolygon] of the recorded plane, and
+/// [contains] is the snap's footprint test with margin 0 — the point must
+/// lie strictly inside the recorded polygon (projected into the fitted
+/// plane's basis) or the extent-rectangle fallback, with NO snapDistance
+/// grace: a claimed point sits on the plane's footprint itself. Build once
+/// per plane with [planeFootprint], then test many points.
+class PlaneFootprint {
+  PlaneFootprint._(this.fit, this._snap);
+
+  /// The fitted plane (recorded normal through the recorded centre).
+  final PlaneFit fit;
+
+  final _SnapPlane _snap;
+
+  /// True when the fitted plane's footprint strictly contains (x, y, z)
+  /// (margin 0 — see the class doc).
+  bool contains(double x, double y, double z) => _snap.contains(x, y, z, 0);
+}
+
+/// Precompute [p]'s fitted plane and its footprint for repeated
+/// [PlaneFootprint.contains] tests — one build, many points.
+PlaneFootprint planeFootprint(ScanPlaneInfo p) {
+  final fit = fitPlaneToPolygon(p);
+  return PlaneFootprint._(fit, _SnapPlane.of(fit, p));
+}
+
 /// Deterministic orthonormal in-plane basis for a unit normal: t1 = n × a with
 /// a the world axis least parallel to n, t2 = n × t1.
 (double, double, double, double, double, double) _basis(
