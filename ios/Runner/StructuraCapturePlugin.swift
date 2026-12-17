@@ -568,6 +568,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     session.delegate = self
     session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors])
     self.session = session
+    // The old session's floor state must not survive into this one (see
+    // resetFloorState: a new ARSession is a new world origin).
+    resetFloorState()
     frameCount = 0
     meshAnchors.removeAll()
     planeAnchors.removeAll()
@@ -1637,9 +1640,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// neither a fit nor an anchor carry this over (source 0 — the values
   /// travel unchanged). `nil` until the first accepted estimate.
   private var lastFloorFit: FloorPlane?
-  /// The session's ONE floor height: the offset of the FIRST accepted fit.
-  /// Every frame's correction shifts its own floor onto this height, so the
-  /// fused scan sits at one level even when single-frame fits wobble.
+  /// The capture's ONE floor height: the offset of the FIRST accepted fit of
+  /// THIS capture (reset per capture by `resetFloorState()` — the plugin
+  /// outlives captures, and a new ARSession has a new world origin, so the
+  /// previous capture's floor height means nothing in it). Every frame's
+  /// correction shifts its own floor onto this height, so the fused scan
+  /// sits at one level even when single-frame fits wobble.
   /// `nil` → corrections turn only (no shift) until the first fit lands.
   private var floorReferenceHeight: Float?
   /// Fused frames whose applied correction came from each source code
@@ -1783,13 +1789,25 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   // MARK: - Floor pose correction (I-3, plan R5, contract 4a)
 
+  /// Per-capture reset of the floor state (review M2): the plugin is
+  /// registered once and outlives captures, and every capture runs a NEW
+  /// ARSession with a new world origin, so the previous capture's floor fit
+  /// and reference height mean nothing in it — carrying them over would put
+  /// every later capture's frames on the FIRST capture's floor. Called from
+  /// `start()` and at the end of `tearDownSession()`.
+  private func resetFloorState() {
+    lastFloorFit = nil
+    floorReferenceHeight = nil
+    floorFramesBySource = [Int32](repeating: 0, count: 3)
+  }
+
   /// One floor-estimate step of the session state (MAIN thread — the
   /// recording's `makeFramePacketRecord` and the fusion's `fuseFrame` both
   /// call it, sequentially, from `didUpdate`). Tries, in contract 4a's
   /// order: the frame's own depth fit (source 1) when depth samples are
   /// given; else a horizontal plane anchor (source 2); else the last
   /// accepted fit carried over (source 0 — values unchanged). An accepted
-  /// fit replaces `lastFloorFit` and, ONCE per session, fixes
+  /// fit replaces `lastFloorFit` and, ONCE per CAPTURE, fixes
   /// `floorReferenceHeight`. Returns the plane to correct with, or nil when
   /// `poseCorrection` is off or no floor is known yet (then the frame fuses
   /// uncorrected and the recording's pose-fix section stays absent).
@@ -2183,6 +2201,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       v.detachSession()
     }
     UIApplication.shared.isIdleTimerDisabled = false
+    // The floor state dies with the session too (see resetFloorState).
+    resetFloorState()
   }
 
   // MARK: - Planes (ARPlaneAnchor → Android-collectPlanesJson shape)
