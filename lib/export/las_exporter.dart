@@ -100,6 +100,7 @@ String _lasSystemId(Scan scan) {
     PointCloudOrigin.lastFrameDepth => 'Structura cloud=last-frame-depth',
     PointCloudOrigin.fusedDepth => 'Structura cloud=fused-depth',
     PointCloudOrigin.processedMesh => 'Structura cloud=processed-mesh',
+    PointCloudOrigin.fusedVoxels => 'Structura cloud=fused-voxels',
   };
 }
 

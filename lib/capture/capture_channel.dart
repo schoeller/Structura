@@ -1181,13 +1181,26 @@ class MeshCodec {
   }
 
   /// Encode a point cloud as an STC1 blob — symmetric with [decodeCloud].
+  ///
+  /// STC1 layout (little-endian): header (magic u32, point count u32, flags
+  /// u32), then positions (f32 x, y, z per point), colours (flag `0x1`, 4
+  /// bytes RGBA per point), confidence (flag `0x2`, f32 per point), sample
+  /// count (flag `0x4`, u32 per point) and classification (flag `0x8`, u8
+  /// per point) — the section order of the contract, with the two new
+  /// sections appended AFTER the historical ones. A cloud without the new
+  /// arrays encodes byte-identically to the historical writer: its flags
+  /// stay inside `0x0`–`0x3`.
   static Uint8List encodeCloud(PointCloud c) {
     final hasColors = c.colors.isNotEmpty;
     final hasConf = c.confidence.isNotEmpty;
+    final hasSamples = c.sampleCount != null;
+    final hasClass = c.pointClass != null;
     final size = 12 +
         c.positions.length * 4 +
         (hasColors ? c.colors.length : 0) +
-        (hasConf ? c.confidence.length * 4 : 0);
+        (hasConf ? c.confidence.length * 4 : 0) +
+        (hasSamples ? c.sampleCount!.length * 4 : 0) +
+        (hasClass ? c.pointClass!.length : 0);
     final b = ByteData(size);
     var o = 0;
     void u32(int v) {
@@ -1207,7 +1220,12 @@ class MeshCodec {
 
     u32(cloudMagic);
     u32(c.count);
-    u32((hasColors ? 0x1 : 0x0) | (hasConf ? 0x2 : 0x0));
+    u32(
+      (hasColors ? 0x1 : 0x0) |
+          (hasConf ? 0x2 : 0x0) |
+          (hasSamples ? 0x4 : 0x0) |
+          (hasClass ? 0x8 : 0x0),
+    );
     for (final v in c.positions) {
       f32(v);
     }
@@ -1219,6 +1237,16 @@ class MeshCodec {
     if (hasConf) {
       for (final cf in c.confidence) {
         f32(cf);
+      }
+    }
+    if (hasSamples) {
+      for (final s in c.sampleCount!) {
+        u32(s);
+      }
+    }
+    if (hasClass) {
+      for (final cl in c.pointClass!) {
+        u8(cl);
       }
     }
     return b.buffer.asUint8List();
@@ -1301,17 +1329,32 @@ class MeshCodec {
     o += 4;
     final flags = bd.getUint32(o, Endian.little);
     o += 4;
+    // The four known sections are colours (0x1), confidence (0x2), sample
+    // count (0x4) and classification (0x8). A bit outside 0xF declares a
+    // section this build cannot read — and its byte length cannot be
+    // checked — so the blob is refused by name before anything is decoded.
+    if (flags & ~0xF != 0) {
+      throw FormatException(
+        'unsupported cloud blob flags 0x${flags.toRadixString(16)}: this '
+        'build reads bits 0x1 (colours), 0x2 (confidence), 0x4 (sample '
+        'count) and 0x8 (classification) only',
+      );
+    }
     final hasColors = flags & 0x1 != 0;
     final hasConf = flags & 0x2 != 0;
-    // Same bounded-allocation check as [decodeMesh]: confidence is one f32
-    // per point, colours four bytes.
+    final hasSamples = flags & 0x4 != 0;
+    final hasClass = flags & 0x8 != 0;
+    // Same bounded-allocation check as [decodeMesh]: confidence and sample
+    // count are one f32/u32 per point, colours four bytes, class one byte.
     _checkBlobLength(
       blob,
       'cloud',
       12 +
           pCount * 12 +
           (hasColors ? pCount * 4 : 0) +
-          (hasConf ? pCount * 4 : 0),
+          (hasConf ? pCount * 4 : 0) +
+          (hasSamples ? pCount * 4 : 0) +
+          (hasClass ? pCount : 0),
       '$pCount points, flags $flags',
     );
 
@@ -1336,7 +1379,35 @@ class MeshCodec {
         o += 4;
       }
     }
-    return PointCloud(positions: positions, colors: colors, confidence: conf);
+    final Uint32List? samples;
+    if (hasSamples) {
+      final s = Uint32List(pCount);
+      for (var i = 0; i < pCount; i++) {
+        s[i] = bd.getUint32(o, Endian.little);
+        o += 4;
+      }
+      samples = s;
+    } else {
+      samples = null;
+    }
+    final Uint8List? classes;
+    if (hasClass) {
+      final cl = Uint8List(pCount);
+      for (var i = 0; i < pCount; i++) {
+        cl[i] = bd.getUint8(o);
+        o += 1;
+      }
+      classes = cl;
+    } else {
+      classes = null;
+    }
+    return PointCloud(
+      positions: positions,
+      colors: colors,
+      confidence: conf,
+      sampleCount: samples,
+      pointClass: classes,
+    );
   }
 
   /// Guards the allocation the header counts ask for: every typed buffer in
