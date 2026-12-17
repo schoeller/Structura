@@ -113,14 +113,44 @@ Future<Uint8List> buildReviewBundle(
     }
   }
   if (meshBytes == null) {
-    final cloud = scan.pointCloud;
-    final cloudNote = cloud != null && !cloud.isEmpty
-        ? ' (a point cloud of ${cloud.count} points exists; bundles carry '
-            'the mesh only)'
+    final missingCloud = scan.pointCloud;
+    final cloudNote = missingCloud != null && !missingCloud.isEmpty
+        ? (scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels
+            ? ' (a point cloud of ${missingCloud.count} points exists and is '
+                'included as points.ply)'
+            : ' (a point cloud of ${missingCloud.count} points exists; bundles '
+                'carry the mesh only)')
         : '';
     omitted.add('mesh.ply — the scan has no mesh geometry$cloudNote');
   } else {
     files.add(_BundleFile('mesh.ply', meshBytes));
+  }
+
+  // ── points.ply — only for a `fused-voxels` scan ───────────────────────────
+  // Decision (CONTRACT v2 section 1, "points are the scan"): the bundle
+  // carries the geometry that IS the scan. For a `fused-voxels` scan the
+  // plugin's points are that geometry and are never equal to the mesh's
+  // vertices, so they travel beside mesh.ply — written by the SAME PLY
+  // cloud encoder the point export uses, no second writer. For every other
+  // origin the saved cloud IS the mesh's vertex array (`cloudFromMesh`,
+  // lib/mesh/scan_processor.dart), so mesh.ply already carries it and a
+  // points.ply would duplicate the mesh — it is not written, and these
+  // bundles stay byte-for-byte today's shape. `primitives.json` is
+  // unaffected: it declares the mesh pass it counts.
+  final scanCloud = scan.pointCloud;
+  if (scan.pointCloudOrigin == PointCloudOrigin.fusedVoxels &&
+      scanCloud != null &&
+      !scanCloud.isEmpty) {
+    try {
+      files.add(
+        _BundleFile(
+          'points.ply',
+          MeshExporters.encodePlyCloud(scanCloud, origin: scan.pointCloudOrigin),
+        ),
+      );
+    } catch (_) {
+      omitted.add('points.ply — the point cloud could not be encoded');
+    }
   }
 
   // ── measurements.json — scale calibrations (empty list + hint when none) ──

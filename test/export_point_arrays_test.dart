@@ -233,18 +233,25 @@ void main() {
       expect(samplesAt, greaterThan(redAt));
       expect(classAt, greaterThan(samplesAt));
 
-      // Binary: stride 12 + 3 + 4 + 1 = 20. Vertex layout: x y z (12),
-      // r g b (offsets 12–14), sample_count u32 (15–18), class u8 (19).
+      // Binary: stride 12 + 3 + 4 + 4 + 1 = 24. Vertex layout: x y z (12),
+      // r g b (offsets 12–14), confidence f32 (15–18), sample_count u32
+      // (19–22), class u8 (23) — the codec's section order (CONTRACT v2
+      // section 2: positions, colours, confidence, sample count, class).
       final headerEnd = text.indexOf('end_header') + 'end_header\n'.length;
       final bd = ByteData.sublistView(ply, headerEnd);
       for (var i = 0; i < 3; i++) {
-        final o = i * 20;
+        final o = i * 24;
         expect(
           bd.getFloat32(o, Endian.little),
           scanWithArrays().pointCloud!.positions[i * 3],
         );
-        final sc = bd.getUint32(o + 15, Endian.little);
-        final cl = bd.getUint8(o + 19);
+        expect(
+          bd.getFloat32(o + 15, Endian.little),
+          scanWithArrays().pointCloud!.confidence[i],
+          reason: 'vertex $i confidence',
+        );
+        final sc = bd.getUint32(o + 19, Endian.little);
+        final cl = bd.getUint8(o + 23);
         expect(sc, [17, 1, 4294967295][i], reason: 'vertex $i sample count');
         expect(cl, [2, 32, 11][i], reason: 'vertex $i class');
       }

@@ -506,4 +506,116 @@ void main() {
         .setMockMethodCallHandler(ReviewBundleExporter.channel, null);
     expect(await ReviewBundleExporter.appInfo(), isEmpty);
   });
+
+  test('a fused-voxels bundle carries points.ply with the cloud, arrays in',
+      () async {
+    final fused = fullScan()
+      ..pointCloudOrigin = PointCloudOrigin.fusedVoxels
+      ..pointCloud = PointCloud(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 2, 0, 0]),
+        colors: Uint8List.fromList([
+          10, 20, 30, 255, //
+          40, 50, 60, 255,
+          70, 80, 90, 255,
+        ]),
+        confidence: Float32List.fromList([0.5, 0.75, 1.0]),
+        sampleCount: Uint32List.fromList([12, 3, 7]),
+        pointClass: Uint8List.fromList([2, 32, 0]),
+      );
+    final archive = unzip(
+      await buildReviewBundle(
+        ReviewBundleRequest(scan: fused),
+        clock: () => fixed,
+      ),
+    );
+
+    // The points travel beside mesh.ply, written by the same PLY cloud
+    // encoder the point export uses: header names the vertex count and the
+    // conditional properties (colour, confidence, sample_count, class), the
+    // body carries every point and array.
+    final plyBytes =
+        entryOf(archive, 'points.ply')!.content as List<int>;
+    final ply = utf8.decode(plyBytes, allowMalformed: true);
+    expect(ply, contains('element vertex 3'));
+    expect(ply, contains('property float x'));
+    expect(ply, contains('property uchar red'));
+    expect(ply, contains('property float confidence'));
+    expect(ply, contains('property uint sample_count'));
+    expect(ply, contains('property uchar classification'));
+    expect(entryOf(archive, 'points.ply')!.size, greaterThan(3 * 12));
+
+    // Listed where mesh.ply is listed: the README file list and the manifest
+    // (path, bytes, digest).
+    final readme = textOf(archive, 'README.txt');
+    expect(readme, contains('points.ply'));
+    final manifest = manifestOf(archive);
+    final entry = (manifest['files'] as List)
+        .whereType<Map<String, dynamic>>()
+        .firstWhere((f) => f['path'] == 'points.ply');
+    expect(entry['bytes'], greaterThan(0));
+    expect((entry['sha256'] as String), hasLength(64));
+    expect(
+      (manifest['omitted'] as List).join(' '),
+      isNot(contains('points.ply')),
+    );
+    // And mesh.ply is still there beside it.
+    expect(entryOf(archive, 'mesh.ply'), isNotNull);
+  });
+
+  test('a fused-voxels cloud WITHOUT the optional arrays: points.ply carries '
+      'positions (+confidence) only', () async {
+    final fused = fullScan()
+      ..pointCloudOrigin = PointCloudOrigin.fusedVoxels
+      ..pointCloud = PointCloud(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0]),
+      );
+    final archive = unzip(
+      await buildReviewBundle(
+        ReviewBundleRequest(scan: fused),
+        clock: () => fixed,
+      ),
+    );
+    final plyBytes =
+        entryOf(archive, 'points.ply')!.content as List<int>;
+    final ply = utf8.decode(plyBytes, allowMalformed: true);
+    expect(ply, contains('element vertex 2'));
+    expect(ply, isNot(contains('sample_count')));
+    expect(ply, isNot(contains('classification')));
+  });
+
+  test('a scan of today\'s origins yields a bundle WITHOUT points.ply',
+      () async {
+    for (final origin in [
+      PointCloudOrigin.lastFrameDepth,
+      PointCloudOrigin.fusedDepth,
+      PointCloudOrigin.processedMesh,
+      null,
+    ]) {
+      final scan = fullScan()
+        ..pointCloudOrigin = origin
+        ..pointCloud = PointCloud(
+          positions: Float32List.fromList([0, 0, 0, 1, 0, 0]),
+        );
+      final archive = unzip(
+        await buildReviewBundle(
+          ReviewBundleRequest(scan: scan),
+          clock: () => fixed,
+        ),
+      );
+      expect(
+        entryOf(archive, 'points.ply'),
+        isNull,
+        reason: 'origin ${origin?.wireName ?? 'none'} must not add points.ply',
+      );
+      // The bundle is exactly what it is today: no trace of the new file in
+      // the README or the manifest.
+      expect(textOf(archive, 'README.txt'), isNot(contains('points.ply')));
+      expect(
+        (manifestOf(archive)['files'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map((f) => f['path']),
+        isNot(contains('points.ply')),
+      );
+    }
+  });
 }
