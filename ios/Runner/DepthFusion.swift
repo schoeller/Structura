@@ -590,6 +590,126 @@ enum FloorEstimator {
 
 
 
+// MARK: Point classes (I-4, plan R7, contract section 3)
+//
+// Every fused point gets the class of the NEAREST scene-reconstruction mesh
+// face centroid within 0.10 m (contract section 3, the iOS row: "the nearest
+// face of ARKit's scene reconstruction mesh, by face centroid, within
+// 0.10 m; else 0"). This file holds the PURE part — centroids, classes and
+// points in, one u8 per point out. The plugin reads the per-face
+// classifications out of ARKit's mesh geometry and the anchors' world
+// transforms on the main thread at finish and hands plain values over.
+//
+// The raw values are ARMeshClassification's NS_ENUM integers (READ from the
+// Apple developer documentation, ARMeshClassification — the case order
+// none/wall/floor/ceiling/table/seat/door/window — cross-checked against the
+// ARKit XR plug-in's documented raw values Floor=2, Ceiling=3, Table=4,
+// Seat=5; NOT MEASURED on a device — classification needs a LiDAR phone):
+
+/// One mesh face's WORLD-frame centroid and its raw `ARMeshClassification`
+/// value (the plugin reads the rawValue straight out of the geometry's
+/// `classification` source: one NS_ENUM integer per face).
+struct MeshFaceClass {
+  var cx: Float
+  var cy: Float
+  var cz: Float
+  /// ARMeshClassification rawValue (see the table above).
+  var arClass: Int32
+}
+
+enum PointClassifier {
+
+  /// ARMeshClassification raw value → the contract section 3 code: `.none`
+  /// → 0, floor → 2 (the LAS ground code), wall → 32, ceiling → 33,
+  /// door → 34, window → 35, table and seat → 38 (furniture). Any other
+  /// value — `.none` IS 0, and a class a future OS adds has no contract
+  /// code — maps to 0, the contract's "no face within 0.10 m" answer.
+  static func contractCode(forARClass c: Int32) -> UInt8 {
+    switch c {
+    case 0: return 0      // .none
+    case 2: return 2      // .floor    → LAS ground
+    case 1: return 32     // .wall
+    case 3: return 33     // .ceiling
+    case 6: return 34     // .door
+    case 7: return 35     // .window
+    case 4, 5: return 38  // .table, .seat → furniture
+    default: return 0
+    }
+  }
+
+  /// The class of every point: the contract code of the nearest face
+  /// centroid within `radius` metres (the contract's 0.10), else 0. Ties
+  /// keep the first-seen face (deterministic: the faces arrive in the
+  /// plugin's anchor iteration order).
+  ///
+  /// Complexity: building the uniform grid over the centroids is O(faces).
+  /// Each point then scans only the 27 grid cells around its own cell —
+  /// with the cell edge equal to `radius` no centroid within `radius` can
+  /// lie outside them — so the classify step is O(points × 27 × faces per
+  /// cell), near linear while the buckets stay small. NOT MEASURED on a
+  /// phone (the plan's figures come from an oracle on an iOS take).
+  static func classify(points: [(Float, Float, Float)],
+                       faces: [MeshFaceClass],
+                       radius: Float) -> [UInt8] {
+    var codes = [UInt8](repeating: 0, count: points.count)
+    if faces.isEmpty || points.isEmpty { return codes }
+    let faceCodes = faces.map { contractCode(forARClass: $0.arClass) }
+    // Uniform grid: cell (floor(coord / radius)) per axis, packed like the
+    // fuser's voxel keys (21 bits per axis, biased +1; ±104 km at 0.10 m
+    // cells — beyond any scan, and an out-of-range face is skipped).
+    var grid: [UInt64: [Int]] = [:]
+    grid.reserveCapacity(faces.count)
+    let inv = 1 / max(radius, 1e-6)
+    for (i, f) in faces.enumerated() {
+      let ix = (Double(f.cx) * Double(inv)).rounded(.down)
+      let iy = (Double(f.cy) * Double(inv)).rounded(.down)
+      let iz = (Double(f.cz) * Double(inv)).rounded(.down)
+      if abs(ix) > 1_048_575 || abs(iy) > 1_048_575 || abs(iz) > 1_048_575 { continue }
+      let key = Self.cellKey(ix: Int32(ix), iy: Int32(iy), iz: Int32(iz))
+      grid[key, default: []].append(i)
+    }
+    let r2 = radius * radius
+    for (p, pt) in points.enumerated() {
+      let cx = (Double(pt.0) * Double(inv)).rounded(.down)
+      let cy = (Double(pt.1) * Double(inv)).rounded(.down)
+      let cz = (Double(pt.2) * Double(inv)).rounded(.down)
+      guard abs(cx) <= 1_048_574, abs(cy) <= 1_048_574, abs(cz) <= 1_048_574 else { continue }
+      var bestD2 = r2
+      var bestCode: UInt8 = 0
+      for dx in -1...1 {
+        for dy in -1...1 {
+          for dz in -1...1 {
+            guard let bucket = grid[Self.cellKey(ix: Int32(cx) + Int32(dx),
+                                                iy: Int32(cy) + Int32(dy),
+                                                iz: Int32(cz) + Int32(dz))]
+            else { continue }
+            for i in bucket {
+              let f = faces[i]
+              let ex = f.cx - pt.0, ey = f.cy - pt.1, ez = f.cz - pt.2
+              let d2 = ex * ex + ey * ey + ez * ez
+              if d2 <= bestD2 { bestD2 = d2; bestCode = faceCodes[i] }
+            }
+          }
+        }
+      }
+      codes[p] = bestCode
+    }
+    return codes
+  }
+
+  /// Three biased 21-bit cell indices → one 63-bit key, biased +1 (the same
+  /// packing `VoxelFuser.pack` uses; a cell key of 0 is impossible).
+  private static func cellKey(ix: Int32, iy: Int32, iz: Int32) -> UInt64 {
+    let bias: Int32 = 1 << 20
+    let bx = UInt64(UInt32(bitPattern: ix + bias) & 0x1F_FFFF)
+    let by = UInt64(UInt32(bitPattern: iy + bias) & 0x1F_FFFF)
+    let bz = UInt64(UInt32(bitPattern: iz + bias) & 0x1F_FFFF)
+    return ((bx << 42) | (by << 21) | bz) + 1
+  }
+}
+
+
+
 // MARK: STC1 blob (CONTRACT v2 section 2)
 
 /// STC1: magic 'STC1', u32 point count, u32 flags, then the sections the

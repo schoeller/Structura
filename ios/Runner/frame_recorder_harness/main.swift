@@ -814,7 +814,48 @@ do {
     harnessFail("floor 15: quatMultiply identity laws broken (\(l15), \(r15))")
   }
 
-  print("harness fusion + floor assertions: OK (15 groups)")
+  // 16) classify (I-4, contract section 3): one wall face 3 cm from a first
+  //     point, a second point 15 cm from every face → codes 32 and 0. A
+  //     nearest face across a cell boundary is still found; the code table
+  //     maps floor→2, table/seat→38, none→0, unknown→0.
+  let pts16 = [(Float(0), Float(1), Float(0)),          // A: 3 cm from the wall face
+               (Float(0), Float(1), Float(-0.18))]      // B: 15 cm from the face
+  let faces16 = [MeshFaceClass(cx: 0, cy: 1, cz: -0.03, arClass: 1)] // .wall
+  let codes16 = PointClassifier.classify(points: pts16, faces: faces16, radius: 0.10)
+  guard codes16 == [32, 0] else {
+    harnessFail("class 16: \(codes16), want [32, 0]")
+  }
+  // Cross-cell: the face sits in the neighbouring cell of the point (the
+  // point is past the 0.10 m grid boundary, the face 9.5 cm away).
+  let cross16 = PointClassifier.classify(points: [(Float(0.19), Float(0), Float(0))],
+                                         faces: [MeshFaceClass(cx: 0.095, cy: 0, cz: 0,
+                                                               arClass: 2)], // .floor
+                                         radius: 0.10)
+  guard cross16 == [2] else {
+    harnessFail("class 16: cross-cell \(cross16), want [2]")
+  }
+  // Two faces, nearest wins: wall 5 cm, floor 9 cm → 32, not 2.
+  let near16 = PointClassifier.classify(points: [(Float(0), Float(0), Float(0))],
+                                        faces: [MeshFaceClass(cx: 0, cy: 0, cz: 0.05, arClass: 1),
+                                                MeshFaceClass(cx: 0, cy: 0.09, cz: 0, arClass: 2)],
+                                        radius: 0.10)
+  guard near16 == [32] else {
+    harnessFail("class 16: nearest-wins \(near16), want [32]")
+  }
+  // The code table itself.
+  let table16 = [(Int32(0), UInt8(0)), (Int32(1), UInt8(32)), (Int32(2), UInt8(2)),
+                 (Int32(3), UInt8(33)), (Int32(4), UInt8(38)), (Int32(5), UInt8(38)),
+                 (Int32(6), UInt8(34)), (Int32(7), UInt8(35)), (Int32(99), UInt8(0))]
+  for (raw, want) in table16 where PointClassifier.contractCode(forARClass: raw) != want {
+    harnessFail("class 16: raw \(raw) → \(PointClassifier.contractCode(forARClass: raw)), want \(want)")
+  }
+  // No faces at all → every code 0 (the fused cloud's finish() default).
+  let empty16 = PointClassifier.classify(points: pts16, faces: [], radius: 0.10)
+  guard empty16 == [0, 0] else {
+    harnessFail("class 16: empty faces \(empty16), want [0, 0]")
+  }
+
+  print("harness fusion + floor assertions: OK (16 groups)")
 }
 
 // ── the pose-correction SECTION bytes (I-3, contract 4a): a SECOND, tiny
