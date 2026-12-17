@@ -307,6 +307,43 @@ class RecordingV6Test {
         assertEquals("voxelCap must be an integer above 0: 0", ex.message)
     }
 
+    // ── F-5: escape-aware scanning and poseCorrection literals ──────────
+
+    /** An escaped quote inside an EARLIER string value must not cut the
+     *  scan: the old `indexOf('"')` ended `say \"hi\"` at the escape, the
+     *  remainder misparsed as bogus keys, and voxelCap — behind the cut —
+     *  was silently LOST (review F-5). */
+    @Test
+    fun escapedQuoteInAStringValueNoLongerCutsTheScan() {
+        val header = RecordingHeader.parse(
+            """{"note":"say \"hi\" loud","voxelCap":42,"confidenceMode":"HARD","poseCorrection":true}""")
+        assertEquals(42, header.voxelCap)
+        assertEquals(ConfidenceMode.HARD, header.confidenceMode)
+        assertEquals(true, header.poseCorrection)
+        // The same cut hit string VALUES too: an escaped quote inside the
+        // mode itself keeps the whole raw slice (backslash included — the
+        // field keeps what the file said) and refuses it wholesale.
+        val mode = RecordingHeader.parse(
+            """{"confidenceMode":"SO\"FT","voxelCap":7}""")
+        assertNull(mode.confidenceMode)
+        assertEquals("SO\\\"FT", mode.confidenceModeRaw)
+        assertEquals(7, mode.voxelCap)
+    }
+
+    /** poseCorrection parses ONLY the two JSON literals; any other bare
+     *  value is null + a log line — the old `== "true"` answer turned "1"
+     *  or "TRUE" silently into FALSE (review F-5). */
+    @Test
+    fun poseCorrectionParsesOnlyTrueFalseLiterals() {
+        assertEquals(true, RecordingHeader.parse("""{"poseCorrection":true}""").poseCorrection)
+        assertEquals(false, RecordingHeader.parse("""{"poseCorrection":false}""").poseCorrection)
+        assertNull(RecordingHeader.parse("""{"poseCorrection":1}""").poseCorrection)
+        assertNull(RecordingHeader.parse("""{"poseCorrection":TRUE}""").poseCorrection)
+        assertNull(RecordingHeader.parse("""{"poseCorrection":null}""").poseCorrection)
+        // A quoted "true" is a STRING, not a JSON boolean: not a literal.
+        assertNull(RecordingHeader.parse("""{"poseCorrection":"true"}""").poseCorrection)
+    }
+
     // ── F-4: hostile input in the three v6 sections ─────────────────────
 
     /** The pre-v6 frame layout (everything before the v6 section flags) for
