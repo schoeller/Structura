@@ -133,15 +133,17 @@ and memory use over a long scan.
 Status 2026-12-17: the version 6 layout below is implemented and covered by
 JVM unit tests (`RecordingV6Test`, `ReplayOverridesV6Test`, the fixture
 suite). **Nothing ran on a phone**: the light and second-depth sections have
-never been written by a device, only by the JVM tests and the fixture
-exporter.
+never been written with section data by anything but the JVM tests — the
+fixture exporter writes the three flag bytes as 0 (sections absent; the
+exported fixture's +640 bytes over v5 are exactly the 4-byte JSON length +
+615 bytes of header JSON + 7 × 3 flag bytes).
 
 A recording is: `i32` magic `STR1` (0x53545231), `i32` version, then a
 length-prefixed binary settings block (version 5 appended the four
 distance-weight fields, +13 bytes), then — **version 6 only** — an `i32`
 byte length and that many bytes of UTF-8 **header JSON**, then frame blocks
 (`i32` block length, `i32` reserved 0, block bytes, 8-byte CRC64), then the
-`i32` footer magic. The reader accepts versions 2–6; older files read
+`i32` footer magic. The reader accepts versions 1–6; older files read
 exactly as before. Android writes version 6 from this branch on; the iPhone
 writer stays at version 4.
 

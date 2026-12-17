@@ -30,8 +30,9 @@ import java.util.Locale
  * REPLACED by weighting — no pixel is rejected for confidence; every
  * observation's weight is scaled by max(softFloor, (c/255)^exponent)
  * (FusionCore integrate path). "gate off" is HARD mode with minimum
- * confidence 0. The soft parameters are the take's preset's (read from
- * `CaptureSettings.forMode` of the recorded mode label).
+ * confidence 0. The soft parameters are the class defaults (exponent 1.0,
+ * floor 0.05): NO preset carries SOFT parameters — `CaptureSettings.forMode`
+ * sets none — so every SOFT cell ran with those defaults.
  *
  * Fused share: `observations` counts VOXEL-level updates applied (new +
  * refined, [IntegrationStats]); `validDepthPixels` counts per-pixel
@@ -155,7 +156,8 @@ class Phase0SweepTest {
             |everything else as the file's settings block holds it.
             |
             |"gate off" = HARD mode, minimum confidence 0. "SOFT" = SOFT mode with the
-            |take's preset soft parameters, minimum confidence 0 — under SOFT the HARD
+            |class-default soft parameters (exponent 1.0, floor 0.05 — no preset
+            |carries SOFT parameters), minimum confidence 0 — under SOFT the HARD
             |cutoff is REPLACED by weighting: no pixel is rejected for confidence, every
             |observation's weight is scaled by max(softFloor, (c/255)^exponent).
             |
