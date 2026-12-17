@@ -170,6 +170,23 @@ class RecordingHeader(
         }
 
     companion object {
+        /** Index of the first UNESCAPED '"' at/after [from], or -1. A '\'
+         *  skips itself and the next character (the escape pair), so a quote
+         *  inside a JSON string — `\"` — can no longer end the scan early
+         *  (review finding F-5: the old `indexOf('"')` cut a value like
+         *  `say \"hi\"` in half and misparsed everything behind the cut). */
+        private fun closingQuote(json: String, from: Int): Int {
+            var i = from
+            while (i < json.length) {
+                when (json[i]) {
+                    '\\' -> i += 2
+                    '"' -> return i
+                    else -> i++
+                }
+            }
+            return -1
+        }
+
         fun parse(json: String): RecordingHeader {
             var voxelCap: Int? = null
             var confidenceMode: ConfidenceMode? = null
@@ -179,7 +196,7 @@ class RecordingHeader(
             while (i < json.length) {
                 val c = json[i]
                 if (c != '"') { i++; continue }
-                val keyEnd = json.indexOf('"', i + 1)
+                val keyEnd = closingQuote(json, i + 1)
                 if (keyEnd < 0) break
                 val key = json.substring(i + 1, keyEnd)
                 val colon = json.indexOf(':', keyEnd + 1)
@@ -188,9 +205,8 @@ class RecordingHeader(
                 while (j < json.length && (json[j] == ' ' || json[j] == '\t')) j++
                 if (j >= json.length) break
                 if (json[j] == '"') {
-                    // String value: read to the closing quote. Nested quotes
-                    // cannot occur in a flat settings object.
-                    val vEnd = json.indexOf('"', j + 1)
+                    // String value: read to the closing (unescaped) quote.
+                    val vEnd = closingQuote(json, j + 1)
                     if (vEnd < 0) break
                     val value = json.substring(j + 1, vEnd)
                     if (key == "confidenceMode") {
@@ -215,8 +231,20 @@ class RecordingHeader(
                                 FusionLog.w("Recording", "header voxelCap '$value' unparsable — ignored")
                             }
                         }
-                        // F-5 lands later; the bare-value parse stays as it is for now.
-                        "poseCorrection" -> poseCorrection = value == "true"
+                        // F-5: ONLY the two JSON literals parse — the old
+                        // `value == "true"` turned any other bare value
+                        // ("1", "TRUE") silently into FALSE, the opposite
+                        // of what the file said.
+                        "poseCorrection" -> when (value) {
+                            "true" -> poseCorrection = true
+                            "false" -> poseCorrection = false
+                            else -> {
+                                poseCorrection = null
+                                FusionLog.w(
+                                    "Recording",
+                                    "header poseCorrection '$value' unparsable — ignored")
+                            }
+                        }
                     }
                     i = end
                 }
