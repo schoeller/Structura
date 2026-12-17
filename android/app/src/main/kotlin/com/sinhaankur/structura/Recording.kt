@@ -1000,7 +1000,17 @@ object RecordingReader {
         var fullDepthUsed = 0
         var fullDepthIntr: Intrinsics? = null
         if (version >= Recording.VERSION_6) {
-            if (b.bytes(1)[0] == 1.toByte()) {
+            // F-4: a section flag is 0 (absent) or 1 (present); anything
+            // else is a corrupt block and is REFUSED — silently skipping the
+            // section would read a frame without data the writer meant to
+            // write. (Versions 1-5 never read flag bytes.)
+            fun flag(name: String): Boolean {
+                val f = b.bytes(1)[0]
+                if (f == 1.toByte()) return true
+                if (f == 0.toByte()) return false
+                throw RecordingException("corrupt $name-section flag $f")
+            }
+            if (flag("light")) {
                 val lightMode = b.i32()
                 val ambient = b.f32()
                 val colourTemp = b.f32()
@@ -1014,7 +1024,7 @@ object RecordingReader {
                     lightMode, ambient, colourTemp, rgb,
                     exposureNanos, exposureOffset, iso, awb, neutral)
             }
-            if (b.bytes(1)[0] == 1.toByte()) {
+            if (flag("pose-fix")) {
                 val pose = FramePose(b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32(), b.f32())
                 val floorNormal = FloatArray(3) { b.f32() }
                 val floorOffset = b.f32()
@@ -1022,7 +1032,7 @@ object RecordingReader {
                 val inliers = b.i32()
                 poseFix = PoseFixSample(pose, floorNormal, floorOffset, source, inliers)
             }
-            if (b.bytes(1)[0] == 1.toByte()) {
+            if (flag("second-depth")) {
                 fullDepthW = b.i32()
                 fullDepthH = b.i32()
                 fullDepthStride = b.i32()
