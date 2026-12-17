@@ -1065,17 +1065,31 @@ class ScanStore {
   /// The temp-file suffix [writeAtomically] writes beside its target.
   static const String _tmpSuffix = '.tmp';
 
-  /// Crash-safe text write: [contents] goes to `<target>.tmp` in the SAME
-  /// directory (so the rename never crosses a file system) and is then
-  /// renamed over [target]. A crash mid-write therefore leaves the previous
-  /// file intact and at worst a stale `.tmp` beside it — never a half-written
-  /// `scan.json`, which [list] would silently skip. If the temporary file or
-  /// the rename fails (a file system that refuses it), the method falls back
-  /// to the plain direct write, so a successful write stays successful.
-  /// Temp files are best-effort cleaned up; I/O errors of the fallback write
-  /// itself propagate as before.
+  /// Monotonic serial mixed into [writeAtomically]'s temporary names: two
+  /// saves of one scan CAN overlap (the calibrate save and the check-span
+  /// save run without a busy flag between them), and with the old single
+  /// `<target>.tmp` the second write opened the SAME temp file the first
+  /// was still filling — one could rename the other's half-written file
+  /// over the target. `<target>.<pid>.<serial>.tmp` is unique to the call,
+  /// so each rename moves a complete file.
+  static int _tmpSerial = 0;
+
+  /// Crash-safe text write: [contents] goes to a temp file unique to THIS
+  /// call (`<target>.<pid>.<serial>.tmp`) in the SAME directory (so the
+  /// rename never crosses a file system) and is then renamed over
+  /// [target]. A crash mid-write therefore leaves the previous file intact
+  /// and at worst a stale temp file beside it — never a half-written
+  /// `scan.json`, which [list] would silently skip. Overlapping writes of
+  /// one scan each get their own temp name and cannot rename each other's
+  /// half-written file. If the temporary file or the rename fails (a file
+  /// system that refuses it), the method falls back to the plain direct
+  /// write, so a successful write stays successful. Temp files are
+  /// best-effort cleaned up; I/O errors of the fallback write itself
+  /// propagate as before. Every reader of a scan directory opens exact
+  /// file names only — [list] reads `scan.json` and skips everything else,
+  /// [load] reads its files by name — so a leftover temp file is ignored.
   static Future<void> writeAtomically(File target, String contents) async {
-    final tmp = File('${target.path}$_tmpSuffix');
+    final tmp = File('${target.path}.${pid}.${_tmpSerial++}$_tmpSuffix');
     try {
       await tmp.writeAsString(contents, flush: true);
       await tmp.rename(target.path);
@@ -1083,7 +1097,7 @@ class ScanStore {
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {
-        // A leftover .tmp is harmless (nothing reads it).
+        // A leftover temp file is harmless (nothing reads it).
       }
       await target.writeAsString(contents, flush: true);
     }
