@@ -606,10 +606,11 @@ enum FloorEstimator {
 // transforms on the main thread at finish and hands plain values over.
 //
 // The raw values are ARMeshClassification's NS_ENUM integers (READ from the
-// Apple developer documentation, ARMeshClassification — the case order
-// none/wall/floor/ceiling/table/seat/door/window — cross-checked against the
-// ARKit XR plug-in's documented raw values Floor=2, Ceiling=3, Table=4,
-// Seat=5; NOT MEASURED on a device — classification needs a LiDAR phone):
+// SDK header ARMeshGeometry.h — raw 0–7 in order none/wall/floor/ceiling/
+// table/seat/window/door, so raw 6 is .window and raw 7 is .door — cross-
+// checked against the ARKit XR plug-in's documented raw values Floor=2,
+// Ceiling=3, Table=4, Seat=5; NOT MEASURED on a device — classification
+// needs a LiDAR phone):
 
 /// One mesh face's WORLD-frame centroid and its raw `ARMeshClassification`
 /// value (the plugin reads the rawValue straight out of the geometry's
@@ -651,8 +652,8 @@ enum PointClassifier {
     case 2: return 2      // .floor    → LAS ground
     case 1: return 32     // .wall
     case 3: return 33     // .ceiling
-    case 6: return 34     // .door
-    case 7: return 35     // .window
+    case 6: return 35     // .window
+    case 7: return 34     // .door
     case 4, 5: return 38  // .table, .seat → furniture
     default: return 0
     }
