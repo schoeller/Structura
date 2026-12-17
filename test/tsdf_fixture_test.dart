@@ -220,14 +220,19 @@ void main() {
     () {
       final bytes = frames.readAsBytesSync();
       final bd = ByteData.sublistView(bytes);
-      // magic 'STR1' + version (5 since the distance weight is recorded;
-      // the settings block is length-prefixed, so the walk below needs no
-      // version branch)
+      // magic 'STR1' + version (6 since "points are the scan": the header
+      // JSON follows the settings block; the settings block itself is
+      // length-prefixed, so the walk below only branches once for it)
       expect(bd.getUint32(0, Endian.little), 0x53545231);
-      expect(bd.getUint32(4, Endian.little), 5);
+      expect(bd.getUint32(4, Endian.little), 6);
       // settings block: length-prefixed; parse to find the first frame block
       final sLen = bd.getUint32(8, Endian.little);
       var off = 12 + sLen;
+      // VERSION 6: the settings block is followed by the header JSON — an
+      // i32 byte length and that many bytes of UTF-8 JSON (the effective
+      // capture settings). Skip it; the frame blocks start after it.
+      final version = bd.getUint32(4, Endian.little);
+      if (version >= 6) off += 4 + bd.getUint32(off, Endian.little);
       var frameCount = 0;
       var crcChecked = 0;
       while (off + 12 <= bytes.length - 4) {
