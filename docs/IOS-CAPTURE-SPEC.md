@@ -132,11 +132,16 @@ and memory use over a long scan.
 
 Status 2026-12-17: the version 6 layout below is implemented and covered by
 JVM unit tests (`RecordingV6Test`, `ReplayOverridesV6Test`, the fixture
-suite). **Nothing ran on a phone**: the light and second-depth sections have
-never been written with section data by anything but the JVM tests — the
-fixture exporter writes the three flag bytes as 0 (sections absent; the
-exported fixture's +640 bytes over v5 are exactly the 4-byte JSON length +
-615 bytes of header JSON + 7 × 3 flag bytes).
+suite). **Nothing ran on a phone**. The light and second-depth sections are
+written with section data by the JVM tests and by the committed iOS sample:
+the sample is the version-6 recording the iOS pipeline's head `dd8f357`
+writes — three synthetic frames, 96,489 bytes — written by the frame
+recorder harness's own two lines (the iOS workflow's harness step) on Linux
+(Ubuntu 24.04, Swift 6.4.4), with the harness's corrected assertion table;
+NOT on GitHub's macOS runner, and never on an iPhone. The fixture exporter
+still writes the three flag bytes as 0 (sections absent; the exported
+fixture's +640 bytes over v5 are exactly the 4-byte JSON length + 615 bytes
+of header JSON + 7 × 3 flag bytes).
 
 A recording is: `i32` magic `STR1` (0x53545231), `i32` version, then a
 length-prefixed binary settings block (version 5 appended the four
