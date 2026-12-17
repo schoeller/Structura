@@ -18,6 +18,14 @@ import 'mesh_view.dart';
 import 'planar_completion.dart';
 import 'theme.dart';
 
+/// The result sentence shown after a straighten pass on a `fused-voxels`
+/// scan (CONTRACT v2 section 1, review finding M1): the snap is a
+/// non-rigid, mesh-only rewrite, so the plugin points — the scan's actual
+/// geometry — travel through UNCHANGED and the app says so. One constant so
+/// a test can find it verbatim.
+const String straightenPointsUnchangedSentence =
+    'The mesh was straightened. The scan\'s points were left as captured.';
+
 /// Post-capture: view the scan, read its measured dimensions, optimize it against
 /// a triangle budget, and export/share/save. The 3D viewport itself is a GL
 /// widget (mesh_view.dart); this screen is the surrounding controls.
@@ -980,7 +988,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
     }
     _toast(
       'Straightened ${metrics.movedVertices} points, '
-      'max shift ${(metrics.maxDisplacementMeters * 100).toStringAsFixed(1)} cm',
+      'max shift ${(metrics.maxDisplacementMeters * 100).toStringAsFixed(1)} cm'
+      // A `fused-voxels` scan's points ARE the scan (CONTRACT v2 section 1):
+      // the mesh-only snap left them verbatim — the result says so.
+      '${metrics.pointsUnchanged ? '. $straightenPointsUnchangedSentence' : ''}',
     );
   }
 
