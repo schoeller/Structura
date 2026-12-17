@@ -8,6 +8,7 @@ import '../export/exporters.dart';
 import '../model/capture_report.dart';
 import '../model/scan.dart';
 import '../vectorize/persistence.dart';
+import '../vectorize/point_claim.dart';
 import 'review_bundle_formats.dart';
 
 /// Everything needed to build a review bundle for one scan.
@@ -142,10 +143,17 @@ Future<Uint8List> buildReviewBundle(
       scanCloud != null &&
       !scanCloud.isEmpty) {
     try {
+      // The CLAIMED copy (D-8): unclassified points on a saved fitted plane
+      // export under its class code — a copy, the stored scan is never
+      // rewritten. Without fitted objects this is the same instance and the
+      // bundle stays byte-for-byte today's.
       files.add(
         _BundleFile(
           'points.ply',
-          MeshExporters.encodePlyCloud(scanCloud, origin: scan.pointCloudOrigin),
+          MeshExporters.encodePlyCloud(
+            claimPlaneClasses(scan) ?? scanCloud,
+            origin: scan.pointCloudOrigin,
+          ),
         ),
       );
     } catch (_) {

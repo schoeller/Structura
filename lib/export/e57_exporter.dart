@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/point_claim.dart';
 
 /// ASTM E2807-11 (E57 v1.0) point-cloud writer — the open route into Leica
 /// Cyclone 3DR, CloudCompare, Autodesk ReCap, FARO SCENE, etc.
@@ -145,7 +146,11 @@ Uint8List encodeE57PointCloud(
     throw RangeError.range(maxPointsPerVector3D, 1, null, 'maxPointsPerVector3D');
   }
   // --- source points: the fused cloud when it exists, else mesh vertices ---
-  final cloud = scan.pointCloud;
+  // The exported cloud is the CLAIMED copy (D-8): unclassified points on a
+  // saved fitted plane export under its class code — a copy, the stored
+  // scan is never rewritten. Without fitted objects this is the same
+  // instance and the bytes stay today's.
+  final cloud = claimPlaneClasses(scan);
   final Float32List positions;
   final Uint8List colors;
   final Uint32List? samples;

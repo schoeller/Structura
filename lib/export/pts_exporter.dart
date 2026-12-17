@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import '../model/scan.dart';
+import '../vectorize/point_claim.dart';
 
 /// ASCII PTS point-cloud writer (the Leica PTS/PTX text family).
 ///
@@ -72,7 +73,11 @@ const ptsFileExtension = 'pts';
 /// as the LAS and E57 exporters) instead of writing `NaN` lines.
 String encodePtsPointCloud(Scan scan) {
   // --- source points: the fused cloud when it exists, else mesh vertices ---
-  final cloud = scan.pointCloud;
+  // The exported cloud is the CLAIMED copy (D-8): unclassified points on a
+  // saved fitted plane export under its class code — a copy, the stored
+  // scan is never rewritten. Without fitted objects this is the same
+  // instance and the bytes stay today's.
+  final cloud = claimPlaneClasses(scan);
   final Float32List pos;
   final Uint8List col;
   final Float32List? conf;
