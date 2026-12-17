@@ -55,7 +55,11 @@ class Phase0SweepTest {
     @Test
     fun phase0Sweep() {
         val sweepDir = System.getenv("STRUCTURA_SWEEP_DIR") ?: return
-        val outDir = File(System.getenv("STRUCTURA_SWEEP_OUT") ?: sweepDir)
+        // F-7: the sweep's table belongs to the BUILD, never next to the
+        // recordings — the default is the module's build directory
+        // (android/app/build/structura-sweep; the Gradle test worker's
+        // working directory is the module dir android/app).
+        val outDir = File(System.getenv("STRUCTURA_SWEEP_OUT") ?: "build/structura-sweep")
         outDir.mkdirs()
         val takesFilter = System.getenv("STRUCTURA_SWEEP_TAKES")?.split(',')?.map { it.trim() }
         val cellsFilter = System.getenv("STRUCTURA_SWEEP_CELLS")?.split(',')?.map { it.trim() }
@@ -68,6 +72,11 @@ class Phase0SweepTest {
             val path = File(sweepDir, "$take/frames.str1")
             if (!path.exists()) {
                 rows.append("| $take | — | — | MISSING: ${path.absolutePath} |\n")
+                // F-7: the JSON says so too — a reader of phase0.json ALONE
+                // must see that this run produced no data for the take.
+                if (!firstRow) json.append(',')
+                firstRow = false
+                json.append("{\"take\":\"$take\",\"status\":\"missing\"}")
                 continue
             }
             for (voxel in voxelSizes) {
@@ -80,9 +89,11 @@ class Phase0SweepTest {
                     val started = System.nanoTime()
                     val outcome = RecordingReader.open(path.absolutePath).use { src ->
                         val file = src.settings
-                        // The take's preset supplies the SOFT parameters; a
-                        // label outside the three presets falls back to the
-                        // file's own recorded soft values.
+                        // The soft parameters come from the preset's fields —
+                        // forMode sets none, so the class defaults (exponent
+                        // 1.0, floor 0.05) apply; a label outside the three
+                        // presets falls back to the file's own recorded
+                        // soft values.
                         val preset = try {
                             CaptureSettings.forMode(file.modeLabel)
                         } catch (_: IllegalArgumentException) {
