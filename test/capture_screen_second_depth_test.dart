@@ -9,7 +9,7 @@ import 'package:structura/capture/capture_preset.dart';
 import 'package:structura/storage/scan_store.dart';
 import 'package:structura/ui/capture_screen.dart';
 
-/// The Details-panel switch "Record second depth map" (CONTRACT v2 items
+/// The Details-panel switch "Record the second depth map" (CONTRACT v2 items
 /// D-1e / D-2, default OFF): one switch for both platforms — iOS sends
 /// `recordSmoothedDepth` to `start`, Android sends `recordFullDepth` — and
 /// the choice persists across sessions. It is a START ARGUMENT: the flip
@@ -116,7 +116,7 @@ void main() {
   }
 
   Finder secondDepthSwitch() => find.ancestor(
-        of: find.text('Record second depth map'),
+        of: find.text('Record the second depth map'),
         matching: find.byType(SwitchListTile),
       );
 
