@@ -29,6 +29,13 @@ const Map<String, String> reviewBundleFileDocs = {
   'mesh.ply':
       "the scan's triangle mesh as a binary little-endian PLY — "
           'metres, right-handed, Y-up',
+  'points.ply':
+      "the scan's point cloud as a binary little-endian PLY, written by the "
+          'same encoder as the point export — positions, colours, confidence, '
+          'per-point sample_count and classification when the cloud carries '
+          'them; present ONLY for a fused-voxels scan (whose points ARE the '
+          'scan; every other cloud is the mesh\'s vertices, already in '
+          'mesh.ply)',
   'measurements.json':
       'reference measurements the user recorded: the scale calibration '
           '(measured vs known length, error, date) and the accuracy-check '

@@ -489,19 +489,22 @@ class MeshExporters {
     return Uint8List.fromList([...headBytes, ...body]);
   }
 
-  /// Binary PLY of a point cloud (positions + optional colour + the
-  /// per-point arrays of a `fused-voxels` cloud). When [origin] is given, a
-  /// second `comment` line states where the cloud comes from and whether it
-  /// carries per-point confidence — PLY's only free-text slot, and the
-  /// honest answer to "is this a LiDAR cloud?". Without an origin and
-  /// without the new arrays (old scans) the header is byte-identical to the
-  /// historical one.
+  /// Binary PLY of a point cloud (positions + optional colour + confidence
+  /// + the per-point arrays of a `fused-voxels` cloud). When [origin] is
+  /// given, a second `comment` line states where the cloud comes from and
+  /// whether it carries per-point confidence — PLY's only free-text slot,
+  /// and the honest answer to "is this a LiDAR cloud?". Without an origin,
+  /// without confidence and without the new arrays (old scans) the header
+  /// is byte-identical to the historical one.
   ///
-  /// Extra properties (CONTRACT v2 section 2): `sample_count` (PLY `uint`,
-  /// 4 bytes little-endian) and `classification` (PLY `uchar`) are appended
-  /// to the vertex element only when the cloud carries them, in that order,
-  /// after the colour properties. Standard PLY readers ignore unknown
-  /// properties; MeshLab/CloudCompare list them as custom vertex scalars.
+  /// Extra properties (CONTRACT v2 section 2, in the codec's section order
+  /// after colour): `confidence` (PLY `float`, the raw 0..1 buffer — LAS
+  /// and PTS carry the same values as intensity, so a cloud WITH per-point
+  /// confidence gets the values here too, not just the comment line),
+  /// `sample_count` (PLY `uint`, 4 bytes little-endian) and `classification`
+  /// (PLY `uchar`). Each is appended to the vertex element only when the
+  /// cloud carries it. Standard PLY readers ignore unknown properties;
+  /// MeshLab/CloudCompare list them as custom vertex scalars.
   static Uint8List encodePlyCloud(PointCloud c, {PointCloudOrigin? origin}) {
     final hasColors = c.colors.isNotEmpty;
     final hasConfidence = c.confidence.isNotEmpty;
@@ -528,6 +531,9 @@ class MeshExporters {
         ..writeln('property uchar green')
         ..writeln('property uchar blue');
     }
+    if (hasConfidence) {
+      header.writeln('property float confidence');
+    }
     if (hasSamples) {
       header.writeln('property uint sample_count');
     }
@@ -536,8 +542,11 @@ class MeshExporters {
     }
     header.writeln('end_header');
     final headBytes = ascii.encode(header.toString());
-    final stride =
-        12 + (hasColors ? 3 : 0) + (hasSamples ? 4 : 0) + (hasClass ? 1 : 0);
+    final stride = 12 +
+        (hasColors ? 3 : 0) +
+        (hasConfidence ? 4 : 0) +
+        (hasSamples ? 4 : 0) +
+        (hasClass ? 1 : 0);
     final body = Uint8List(c.count * stride);
     final bd = ByteData.sublistView(body);
     var o = 0;
@@ -551,6 +560,10 @@ class MeshExporters {
         bd.setUint8(o + 1, c.colors[i * 4 + 1]);
         bd.setUint8(o + 2, c.colors[i * 4 + 2]);
         o += 3;
+      }
+      if (hasConfidence) {
+        bd.setFloat32(o, c.confidence[i], Endian.little);
+        o += 4;
       }
       if (hasSamples) {
         bd.setUint32(o, c.sampleCount![i], Endian.little);
