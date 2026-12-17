@@ -662,6 +662,12 @@ String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
 /// no scan of today's origins may keep them — but it leaves a
 /// `pointCloudArraysWithoutOrigin` note in the diagnostics, so the audit
 /// trail says why a plugin's arrays were not honoured (review finding N5).
+/// The key's sibling case — a PRESENT key that is not honoured
+/// (`fused-voxels` on an empty cloud, one of today's other wire names, an
+/// unknown or non-string value) — behaves as today too and leaves its own
+/// note beside the arrays (`pointCloudOriginRefused` /
+/// `pointCloudOriginNotFusedVoxels`), so every drop of 0x4/0x8 arrays is
+/// explained in the diagnostics (review finding N8).
 ///
 /// Returns `(origin, diagnosticsJson, annotations)`: the resolved origin,
 /// the diagnostics JSON to persist, and the notes ADDED here as a map —
@@ -691,8 +697,22 @@ String locationSettingsPath() => _settingsPath(_iosLocationSettingsPath);
       return (inferred, encoded, added);
     }
     // The three wire names of today (which no plugin writes — the contract
-    // reserves the key for `fused-voxels`) and unknown values: behave as
-    // today, the inference of the calling path wins.
+    // reserves the key for `fused-voxels`), unknown values and non-strings:
+    // behave as today, the inference of the calling path wins — but beside
+    // the 0x4/0x8 arrays that is no longer a silent drop: the diagnostics
+    // say why the arrays were not honoured (review finding N8, the N5
+    // note's sibling for a PRESENT key).
+    if (cloud != null && (cloud.hasSampleCount || cloud.hasPointClass)) {
+      final note = "plugin key pointCloudOrigin='$named' beside the "
+          'sample-count/class arrays (flags 0x4/0x8): only '
+          "'fused-voxels' keeps them — origin inferred, arrays not honoured";
+      final (encoded, added) = _noteDiagnostics(
+        diagnosticsJson,
+        'pointCloudOriginNotFusedVoxels',
+        note,
+      );
+      return (inferred, encoded, added);
+    }
   } else if (cloud != null &&
       (cloud.hasSampleCount || cloud.hasPointClass)) {
     const note = 'the cloud blob carried the sample-count/class arrays '
