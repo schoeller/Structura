@@ -4,7 +4,9 @@ import Foundation
 //
 // A byte-exact Swift mirror of the Android STR1 recording writer —
 // android/app/src/main/kotlin/com/sinhaankur/structura/Recording.kt,
-// format VERSION 4 (`Recording`, `RecordingWriter`). An iPhone recording
+// format VERSION 6 (`Recording`, `RecordingWriter`; version 4 plus the
+// version 5 distance-weight settings, the contract 4b header JSON and the
+// contract 4a trailing sections). An iPhone recording
 // (`frames.str1` + `frames.str1.meta.json`) must be readable by the Kotlin
 // `RecordingReader`, so every field below cites the Kotlin line it mirrors.
 //
@@ -24,8 +26,14 @@ enum Str1Format {
   static let magic: UInt32 = 0x5354_5231
   /// `Recording.FOOTER` = MAGIC xor 0x45 — the clean-final trailer word.
   static let footer: UInt32 = magic ^ 0x45
-  /// `Recording.VERSION` — the layout THIS file writes.
-  static let version: UInt32 = 4
+  /// `Recording.VERSION` — the layout THIS file writes. Version 6 = version 5
+  /// (the four distance-weight settings appended to the binary settings block)
+  /// plus, after that block, a JSON settings object (contract 4b) and, per
+  /// frame block, three trailing sections behind their own flag bytes
+  /// (contract 4a): light, pose correction, second depth map. The Android
+  /// reader of this contract (version branches of `RecordingReader`) walks
+  /// all three sections; older readers ignore what they do not know.
+  static let version: UInt32 = 6
   /// `RECORDING_BUFFER_BYTES` — frames buffer in memory; at most this many
   /// bytes sit unflushed before a write to the FileHandle.
   static let bufferBytes = 1 << 20
@@ -234,6 +242,78 @@ struct FramePacketRecord {
   /// Per-depth-pixel colour lookup: for depth pixel (u,v), the STORED camera
   /// image pixel at [2·(v·w+u)], [2·(v·w+u)+1] (Android semantic). Nil omits.
   var depthToCameraPixels: [Float]?
+  // ── VERSION 6 trailing sections (contract 4a; each nil → flag byte 0) ──
+  /// Light estimate of the frame (contract 4a light section). The ARKit
+  /// extraction stays in the plugin; this carries plain values only.
+  var light: Str1LightRecord?
+  /// The pose correction the fusion used (contract 4a pose-correction
+  /// section). The block's own `pose` above stays the pose ARKit gave.
+  /// nil (flag 0) until the floor estimator produces a fit.
+  var poseCorrection: Str1PoseCorrectionRecord?
+  /// A second depth map (contract 4a second-depth section) — on iOS the
+  /// `smoothedSceneDepth` map, when the start argument `recordSmoothedDepth`
+  /// was true. nil omits the section (flag 0).
+  var depth2: Str1Depth2Record?
+}
+
+// MARK: Version 6 section records (contract 4a — plain values, no ARKit)
+
+/// The light section (exactly 52 bytes on the wire): lightMode i32,
+/// ambientIntensity f32, colorTemperature f32, rgbCorrection f32×3,
+/// exposureNanos i64, exposureOffset f32, sensitivityIso i32, awbMode i32,
+/// neutralColorPoint f32×2. `Str1LightRecord` carries the values iOS varies;
+/// the encoder writes the iOS-constant fields (rgbCorrection 1,1,1;
+/// sensitivityIso 0; awbMode −1; neutralColorPoint 0,0 — no ARCore
+/// equivalents exist on iOS) and lightMode 1.
+struct Str1LightRecord {
+  /// `ARLightEstimate.ambientIntensity`, lumen/m²; 0 when absent.
+  var ambientIntensity: Float
+  /// `ARLightEstimate.ambientColorTemperature`, kelvin; 0 when absent.
+  var colorTemperature: Float
+  /// `ARCamera.exposureDuration` in nanoseconds; 0 when absent.
+  var exposureNanos: Int64
+  /// `ARCamera.exposureOffset`; 0 when absent.
+  var exposureOffset: Float
+}
+
+/// The pose-correction section (exactly 52 bytes on the wire): correctedPose
+/// f32×7 (tx,ty,tz,qx,qy,qz,qw — the pose the FUSION used), floorNormal
+/// f32×3 (unit normal, world frame), floorOffset f32 (signed distance of the
+/// plane from the world origin along the normal, metres), source i32, inliers
+/// i32.
+struct Str1PoseCorrectionRecord {
+  var tx: Float
+  var ty: Float
+  var tz: Float
+  var qx: Float
+  var qy: Float
+  var qz: Float
+  var qw: Float
+  var nx: Float
+  var ny: Float
+  var nz: Float
+  var floorOffset: Float
+  /// 1 the frame's own depth; 2 the platform's horizontal plane; 0 carried
+  /// over from the last accepted fit.
+  var source: Int32
+  var inliers: Int32
+}
+
+/// The second-depth section: width, height, rowStride, usedBytes i32×4,
+/// intrinsics f32×4 (fx, fy, cx, cy of THIS map), then `usedBytes` data bytes
+/// of u16 little-endian millimetres, 0 = invalid — the same encoding as the
+/// first depth map.
+struct Str1Depth2Record {
+  var width: Int32
+  var height: Int32
+  var rowStride: Int32
+  /// fx, fy, cx, cy in the pixel space of THIS map.
+  var fx: Float
+  var fy: Float
+  var cx: Float
+  var cy: Float
+  /// u16 LE millimetres, tight or strided per `rowStride`, 0 = invalid.
+  var data: [UInt8]
 }
 
 // MARK: Settings block (`writeSettings` mirror)
@@ -269,6 +349,17 @@ struct Str1Settings {
   var confidenceSoft: Bool
   var confidenceSoftExponent: Float
   var confidenceSoftFloor: Float
+  /// VERSION 5: the four distance-weight settings Android appends
+  /// (`RecordingWriter.writeSettings`, Recording.kt:279–282). iOS does NOT use
+  /// a distance weight — the values here are the ones that SWITCH IT OFF.
+  /// Android's reader decides what "off" means: `distanceWeightEnabled=false`
+  /// (or end ≤ start) restores full weight for every sample
+  /// (FusionCore.kt:359 and :425). The band fields are written as 0.0 —
+  /// ignored while the switch is off, and end ≤ start would disable it anyway.
+  var distanceWeightEnabled: Bool
+  var distanceWeightStartMeters: Float
+  var distanceWeightEndMeters: Float
+  var distanceWeightFloor: Float
 
   func encode() -> [UInt8] {
     var body = Str1ByteSink()
@@ -295,6 +386,10 @@ struct Str1Settings {
     body.u8(confidenceSoft ? 1 : 0)
     body.f32(confidenceSoftExponent)
     body.f32(confidenceSoftFloor)
+    body.u8(distanceWeightEnabled ? 1 : 0) // VERSION 5 (always 0 from iOS)
+    body.f32(distanceWeightStartMeters)
+    body.f32(distanceWeightEndMeters)
+    body.f32(distanceWeightFloor)
     // Settings have only a length word; unlike frame blocks, no reserved word.
     var out = Str1ByteSink()
     out.i32(Int32(body.bytes.count))
@@ -317,7 +412,9 @@ enum FrameBlockEncoder {
   }
 
   /// One CRC'd frame-block payload. Field order and widths are byte-exact
-  /// with `RecordingWriter.serialize` (v4):
+  /// with `RecordingWriter.serialize` (v4), then the VERSION 6 trailing
+  /// sections (contract 4a — written only by this v6 layout, after the last
+  /// existing section, the depth-to-camera table):
   ///   i64 packetId, i64 frameTs, i64 depthTs, i64 cameraTs,
   ///   i32 trackingState,
   ///   7×f32 pose (tx,ty,tz,qx,qy,qz,qw),
@@ -328,7 +425,11 @@ enum FrameBlockEncoder {
   ///   u8 hasConfidence [1: i32 rowStride, i32 usedBytes, bytes],
   ///   u8 hasYuv [1: 11×i32 (w,h,yRow,uRow,vRow,yPix,uPix,vPix,yBytes,uBytes,vBytes),
   ///              Y bytes, U bytes, V bytes],
-  ///   u8 hasUvGrid [1: i32 floatCount, floatCount×f32].
+  ///   u8 hasUvGrid [1: i32 floatCount, floatCount×f32],
+  ///   u8 hasLight [1: the 52-byte light section],
+  ///   u8 hasPoseFix [1: the 52-byte pose-correction section],
+  ///   u8 hasDepth2 [1: i32 w, i32 h, i32 rowStride, i32 usedBytes,
+  ///                 4×f32 intrinsics, data bytes].
   static func encode(_ p: FramePacketRecord) throws -> [UInt8] {
     var o = Str1ByteSink()
     o.i64(p.packetId)
@@ -419,6 +520,57 @@ enum FrameBlockEncoder {
     } else {
       o.u8(0)
     }
+    // ── VERSION 6: the three trailing sections (contract 4a) ──
+    // Light: lightMode 1 (ambient intensity + colour temperature, the iOS
+    // case). The four ARCore-only fields carry iOS's neutral constants: the
+    // platform gives no colour correction (1,1,1), no sensor sensitivity (0),
+    // no auto-white-balance mode (−1 = "absent") and no neutral colour point
+    // (0,0) — the values the contract fixes for "absent".
+    if let light = p.light {
+      o.u8(1)
+      o.i32(1) // lightMode: ambient intensity + colour temperature
+      o.f32(light.ambientIntensity)
+      o.f32(light.colorTemperature)
+      o.f32(1); o.f32(1); o.f32(1) // rgbCorrection: absent on iOS
+      o.i64(light.exposureNanos)
+      o.f32(light.exposureOffset)
+      o.i32(0) // sensitivityIso: absent on iOS
+      o.i32(-1) // awbMode: absent on iOS
+      o.f32(0); o.f32(0) // neutralColorPoint: absent on iOS
+    } else {
+      o.u8(0)
+    }
+    // Pose correction: the pose the fusion USED (correctedPose), plus the
+    // floor estimate that produced it. The block's own pose above stays the
+    // pose the platform gave (contract 4a).
+    if let fix = p.poseCorrection {
+      o.u8(1)
+      o.f32(fix.tx); o.f32(fix.ty); o.f32(fix.tz)
+      o.f32(fix.qx); o.f32(fix.qy); o.f32(fix.qz); o.f32(fix.qw)
+      o.f32(fix.nx); o.f32(fix.ny); o.f32(fix.nz)
+      o.f32(fix.floorOffset)
+      o.i32(fix.source)
+      o.i32(fix.inliers)
+    } else {
+      o.u8(0)
+    }
+    // Second depth map: u16 millimetres like the first map, with ITS OWN
+    // intrinsics in the section header.
+    if let d2 = p.depth2 {
+      let used = Int(d2.rowStride) * (Int(d2.height) - 1) + 2 * Int(d2.width)
+      guard used >= 0 && used <= d2.data.count else {
+        throw EncodeError.planeTooShort("depth2: need \(used), have \(d2.data.count)")
+      }
+      o.u8(1)
+      o.i32(d2.width)
+      o.i32(d2.height)
+      o.i32(d2.rowStride)
+      o.i32(Int32(used))
+      o.f32(d2.fx); o.f32(d2.fy); o.f32(d2.cx); o.f32(d2.cy)
+      o.raw(Array(d2.data[0..<used]))
+    } else {
+      o.u8(0)
+    }
     return o.bytes
   }
 }
@@ -490,9 +642,12 @@ final class FrameRecorder {
   private var lastSyncMs: Double
 
   /// Opens the partial file and writes the 8-byte header + settings block
-  /// (Android: constructor + `writeSettings`; a failure here means recording
-  /// is unavailable — the caller treats nil as "not recording").
-  init?(directory: String, settings: Str1Settings) {
+  /// + JSON settings object (Android: constructor + `writeSettings`; the
+  /// JSON object is contract 4b, a version 6 addition — `i32` byte length
+  /// then that many UTF-8 bytes, one object, keys a reader may ignore).
+  /// A failure here means recording is unavailable — the caller treats nil
+  /// as "not recording".
+  init?(directory: String, settings: Str1Settings, headerJson: String) {
     finalPath = (directory as NSString).appendingPathComponent(Str1Format.fileName)
     partialPath = finalPath + Str1Format.partialSuffix
     metaPath = finalPath + ".meta.json"
@@ -514,6 +669,14 @@ final class FrameRecorder {
       let settingsBytes = settings.encode()
       try h.write(contentsOf: Data(settingsBytes))
       bytes += Int64(settingsBytes.count)
+      // VERSION 6 (contract 4b): the JSON settings object right after the
+      // binary settings block.
+      var json = Str1ByteSink()
+      let jsonUtf8 = Array(headerJson.utf8)
+      json.i32(Int32(jsonUtf8.count))
+      json.raw(jsonUtf8)
+      try h.write(contentsOf: Data(json.bytes))
+      bytes += Int64(json.bytes.count)
       settingsWritten = true
       stats.bytesWritten = bytes
     } catch {

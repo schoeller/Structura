@@ -94,6 +94,21 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// 1-based packet ids inside the recording (the Android reader treats a
   /// stored 0 as absent and substitutes the frame position).
   private var recordingFrameSeq = 0
+  // ── `start` arguments of contract section 5 (points-are-the-scan) ─────────
+  /// `fusionVoxelSize` (metres): the voxel size of the on-device fusion.
+  /// Default 0.01. The existing `voxelSize` argument is the live-fit size and
+  /// stays unused by the fusion.
+  private var fusionVoxelSize: Double = 0.01
+  /// `voxelCap`: the most voxels the fusion keeps; new voxels are refused
+  /// beyond it. Default 12,000,000.
+  private var voxelCap: Int = 12_000_000
+  /// `poseCorrection` (default true): estimate the floor per frame and fuse
+  /// with the pose corrected to it (I-3).
+  private var poseCorrection = true
+  /// `recordSmoothedDepth` (default false): when true the recording carries
+  /// the smoothed scene depth as a second depth section per frame, and the
+  /// session config requests `.smoothedSceneDepth` frame semantics.
+  private var recordSmoothedDepth = false
 
   // ── what `start` ACTUALLY applied (echoed to the HUD via startInfo) ───────
   /// The explicit capture scope. iOS honours the mode through its depth
@@ -443,9 +458,18 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     // `.sceneDepth` — the semantics case and ARFrame.sceneDepth alike — is
     // iOS 14.0+; the class supports iOS 13.4, so guard it. On iOS 13.x the
     // session simply runs without depth semantics (no point cloud, mesh only).
+    // Light estimation is ON always (contract section 5): `frame.lightEstimate`
+    // is recorded with every frame that has one (contract 4a light section).
+    cfg.isLightEstimationEnabled = true
     if #available(iOS 14.0, *) {
       if type(of: cfg).supportsFrameSemantics(.sceneDepth) {
         cfg.frameSemantics.insert(.sceneDepth) // per-pixel depth for the point cloud
+      }
+      // `recordSmoothedDepth` (contract section 5): also request the smoothed
+      // scene depth so the recording can carry it as the second depth
+      // section. Skipped when the device does not support the semantic.
+      if recordSmoothedDepth, type(of: cfg).supportsFrameSemantics(.smoothedSceneDepth) {
+        cfg.frameSemantics.insert(.smoothedSceneDepth)
       }
     }
     return cfg
@@ -459,6 +483,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   /// the diagnostics settings), and no depth-range beyond LiDAR's honest
   /// reach (~8 m window here) is ever claimed.
   private func start(arguments args: [String: Any]?) {
+    // ── contract section 5 start arguments (parsed FIRST: `recordSmoothedDepth`
+    // changes the session configuration makeConfig builds below) ──
+    fusionVoxelSize = args?["fusionVoxelSize"] as? Double ?? 0.01
+    voxelCap = args?["voxelCap"] as? Int ?? 12_000_000
+    poseCorrection = args?["poseCorrection"] as? Bool ?? true
+    recordSmoothedDepth = args?["recordSmoothedDepth"] as? Bool ?? false
     guard let cfg = makeConfig() else { return }
 
     // ── requested mode → applied presets (mirror Android forMode presets) ──
@@ -500,7 +530,8 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       do {
         try FileManager.default.createDirectory(atPath: dir,
                                                 withIntermediateDirectories: true)
-        if let rec = FrameRecorder(directory: dir, settings: makeRecordingSettings()) {
+        if let rec = FrameRecorder(directory: dir, settings: makeRecordingSettings(),
+                                   headerJson: recordingHeaderJson()) {
           frameRecorder = rec
           recordingApplied = true
         }
@@ -592,14 +623,35 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   /// The applied capture settings as a JSON object — the same key names
   /// Android's CaptureSettings.toJson uses for the shared concepts
-  /// (mode/voxelMeters/minDepthMeters/maxDepthMeters).
+  /// (mode/voxelMeters/minDepthMeters/maxDepthMeters) — plus the contract
+  /// section 5 arguments this session applied.
   private func settingsJson() -> String {
     var s = "{\"mode\":\"\(appliedMode)\""
     if let v = requestedVoxel { s += ",\"voxelMeters\":\(v),\"voxelApplied\":false" }
     s += ",\"minDepthMeters\":\(appliedMinDepth)"
     s += ",\"maxDepthMeters\":\(appliedMaxDepth)"
+    s += ",\"fusionVoxelMeters\":\(fusionVoxelSize)"
+    s += ",\"voxelCap\":\(voxelCap)"
+    s += ",\"poseCorrection\":\(poseCorrection ? "true" : "false")"
+    s += ",\"recordSmoothedDepth\":\(recordSmoothedDepth ? "true" : "false")"
     s += ",\"depthSource\":\"arkitSceneReconstruction\"}"
     return s
+  }
+
+  /// The STR1 header JSON object (contract 4b) — the effective capture
+  /// settings of THIS session, written right after the binary settings block.
+  /// A reader ignores keys it does not know. Plain concatenation is safe:
+  /// no key value contains a quote or backslash.
+  private func recordingHeaderJson() -> String {
+    return "{\"fusion\":\"voxel-mean\"" +
+        ",\"voxelSize\":\(fusionVoxelSize)" +
+        ",\"voxelCap\":\(voxelCap)" +
+        // The rule as text (contract 4b): this round applies NO confidence
+        // weight — positions are a plain mean, confidence only recorded.
+        ",\"confidenceWeight\":\"none (plain mean; confidence recorded, not applied as a weight)\"" +
+        ",\"poseCorrection\":\(poseCorrection ? "true" : "false")" +
+        ",\"smoothedDepth\":\(recordSmoothedDepth ? "true" : "false")" +
+        ",\"imageMinIntervalMs\":100}"
   }
 
   // MARK: - ARSessionDelegate
@@ -1269,7 +1321,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       rejectStalePoseDepthPairs: true,
       confidenceSoft: false,
       confidenceSoftExponent: 1.0,
-      confidenceSoftFloor: 0.05)
+      confidenceSoftFloor: 0.05,
+      // VERSION 5 distance weight: iOS runs NO distance weight — these are
+      // the values that switch it off (Android's reader decides what "off"
+      // means: enabled=false, or end ≤ start; see Str1Settings).
+      distanceWeightEnabled: false,
+      distanceWeightStartMeters: 0,
+      distanceWeightEndMeters: 0,
+      distanceWeightFloor: 0)
   }
 
   /// Throttled per-frame append (at most one frame per 100 ms). Skips frames
@@ -1426,6 +1485,30 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       }
     }
 
+    // ── light estimate (contract 4a light section, lightMode 1): the plain
+    // values the recorder stores — extraction stays in the plugin, the
+    // recorder takes plain values (ARLightEstimate + ARCamera exposure).
+    var light: Str1LightRecord?
+    if let est = frame.lightEstimate {
+      light = Str1LightRecord(
+        ambientIntensity: Float(est.ambientIntensity),
+        colorTemperature: Float(est.ambientColorTemperature),
+        exposureNanos: exposureNanos(cam),
+        exposureOffset: cam.exposureOffset)
+    }
+
+    // ── second depth map (contract 4a): the smoothed scene depth when the
+    // start argument `recordSmoothedDepth` was true. Same u16-millimetre
+    // conversion as the first map, 0 = invalid. ARKit provides ONE
+    // intrinsics set for scene depth (the camera intrinsics scaled to the
+    // map resolution — there is no separate smoothed-depth intrinsics), so
+    // this section carries the frame's depth intrinsics for the smoothed
+    // map too.
+    var depth2: Str1Depth2Record?
+    if recordSmoothedDepth, let smoothed = frame.smoothedSceneDepth {
+      depth2 = makeDepth2Record(smoothed.depthMap, intr: depthIntr)
+    }
+
     // ── timestamps: an ARFrame carries ONE timestamp for camera + depth
     // (honest: all three fields store it). Tracking: only .normal frames get
     // here, so the state is always TRACKING (0).
@@ -1446,7 +1529,53 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       confidence: nil, // Apple provides no confidence image — absent, like Android's missing-confidence representation
       confidenceRowStride: 0,
       cameraYuv: yuv,
-      depthToCameraPixels: uv)
+      depthToCameraPixels: uv,
+      light: light,
+      poseCorrection: nil, // flag 0 until the floor estimator (I-3) produces a fit
+      depth2: depth2)
+  }
+
+  /// `ARCamera.exposureDuration` (CMTime) as whole nanoseconds; 0 when the
+  /// value is not a valid positive time (contract 4a: "0 when absent").
+  private func exposureNanos(_ cam: ARCamera) -> Int64 {
+    let s = cam.exposureDuration.seconds
+    guard s.isFinite, s > 0 else { return 0 }
+    return Int64((s * 1_000_000_000.0).rounded())
+  }
+
+  /// Float32-metres depth map → the contract 4a second-depth record: u16
+  /// little-endian millimetres, 0 = invalid, clamped at 65535 — the EXACT
+  /// conversion `makeFramePacketRecord` applies to the first depth map.
+  /// Tight rows (rowStride == width * 2).
+  private func makeDepth2Record(_ map: CVPixelBuffer,
+                                intr: IntrinsicsRecord) -> Str1Depth2Record? {
+    CVPixelBufferLockBaseAddress(map, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    let w = CVPixelBufferGetWidth(map)
+    let h = CVPixelBufferGetHeight(map)
+    guard w > 0, h > 0, let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+    let rowBytes = CVPixelBufferGetBytesPerRow(map)
+    let rowStride = w * 2
+    var data = [UInt8](repeating: 0, count: w * h * 2)
+    for row in 0..<h {
+      let src = base.advanced(by: row * rowBytes).assumingMemoryBound(to: Float32.self)
+      var o = row * rowStride
+      for col in 0..<w {
+        let z = src[col]
+        var mm: UInt16 = 0
+        if z.isFinite && z > 0 {
+          let rounded = Int((z * 1000.0).rounded())
+          if rounded >= 1 { mm = UInt16(min(rounded, 65535)) }
+        }
+        data[o] = UInt8(mm & 0xFF)
+        data[o + 1] = UInt8(mm >> 8)
+        o += 2
+      }
+    }
+    return Str1Depth2Record(width: Int32(w), height: Int32(h),
+                            rowStride: Int32(rowStride),
+                            fx: intr.fx, fy: intr.fy, cx: intr.cx, cy: intr.cy,
+                            data: data)
   }
 
   /// Close the open recording (finish only): flush, durable sync, atomic
