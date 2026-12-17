@@ -202,6 +202,10 @@ internal object ProgressEventBuilder {
       frameMsMax: Float,
       counters: FusionCounters,
       stats: SessionStats,
+      // F-9: frames recorded without their second-depth section although
+      // recordFullDepth was on (the plugin's counter, renderer-incremented).
+      // Defaulted so tests that build progress events keep compiling.
+      secondDepthSkipped: Long = 0,
       voxelFill: Double,
       voxelCapReached: Boolean,
       spatial: SpatialCoverage,
@@ -254,7 +258,10 @@ internal object ProgressEventBuilder {
         "trackingLostTransitions" to stats.trackingLostTransitions,
         "sessionDepthMs" to stats.depthMs,
         "freshDepthFrames" to stats.freshDepthFrames,
-        // Mini-map data — the walked path (XZ pairs, world metres, origin at
+        // F-9: frames recorded WITHOUT their second-depth section although
+        // recordFullDepth was on (pixelStride != 2, pool exhaustion). The
+        // plugin publishes the count; the renderer increments it.
+        "secondDepthSkipped" to secondDepthSkipped,        // Mini-map data — the walked path (XZ pairs, world metres, origin at
         // the session start, 5 cm cadence) and the fused grid's bounds
         // (world metres). Empty arrays while there is nothing to draw.
         "walkPathXZ" to walkPathXZ.toList(),
@@ -571,6 +578,14 @@ class StructuraCapturePlugin(private val activity: Activity) :
   @Volatile var recordFullDepth: Boolean = false
     private set
 
+  /** Frames that entered the recording WITHOUT their second-depth section
+   *  although `recordFullDepth` was on — the depth image's pixelStride was
+   *  not 2, or the buffer pool could not serve the extra buffer (review
+   *  finding F-9: the skip used to leave only a log line). The GL renderer
+   *  is the single writer; reset at `start` like [recordFullDepth]. */
+  val secondDepthSkipped: java.util.concurrent.atomic.AtomicLong =
+      java.util.concurrent.atomic.AtomicLong()
+
   fun register(messenger: io.flutter.plugin.common.BinaryMessenger) {
     MethodChannel(messenger, "structura/capture").setMethodCallHandler(this)
     EventChannel(messenger, "structura/capture/events").setStreamHandler(this)
@@ -703,6 +718,10 @@ class StructuraCapturePlugin(private val activity: Activity) :
     // STR1 v6 second depth section (contract section 5): default false, and a
     // new scan never inherits the previous session's choice.
     this.recordFullDepth = recordFullDepth
+    // F-9: the per-session count of frames that lost their second-depth
+    // section (unsupported pixelStride, pool exhaustion) — a new scan never
+    // inherits the previous session's skips either.
+    this.secondDepthSkipped.set(0)
     // LIVE VECTORIZE arm/disarm FIRST: a new scan never inherits the previous
     // session's flag or planes. With the flag false NOTHING below (or in the
     // fusion/renderer) behaves differently — no live keys are ever sent.
@@ -1622,6 +1641,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     eventSink?.success(ProgressEventBuilder.build(
         coverage, frameCount, lastVertexCount, frameMsAvg, frameMsMax,
         fusion.counters, fusion.sessionStats,
+        secondDepthSkipped.get(),
         fusion.lastVoxelFill, fusion.lastVoxelCapReached,
         fusion.lastSpatialCoverage, fusion.lastCameraYawDeg,
         fusion.lastWalkPathXZ, fusion.lastGridExtentMeters,

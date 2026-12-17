@@ -65,6 +65,42 @@ class ReplayOverridesV6Test {
         }
     }
 
+    /** Review F-9: the v6 header's voxelCap/confidenceMode/poseCorrection
+     *  are replay DEFAULTS — the report lists them under `headerDefaults`
+     *  and `overrides` keeps only what the caller passed. */
+    @Test
+    fun headerSuppliedValuesAreReportedAsDefaultsNotOverrides() {
+        val s = CaptureSettings(modeLabel = "header-defaults-v6", voxelSizeMeters = 0.01f)
+        val tmp = File.createTempFile("structura-header-defaults", ".str1")
+        try {
+            writeRecording(tmp.absolutePath, s, buildPackets(s))
+            val overrides = ReplayOverrides(voxelCap = 777_777).withHeaderDefaults(
+                RecordingHeader.parse(
+                    """{"voxelCap":4096,"confidenceMode":"SOFT","poseCorrection":true}"""))
+            val outcome = replay(tmp, overrides)
+            // The explicit argument wins over the header; the header's keys
+            // still apply where no argument was given.
+            assertEquals(777_777, outcome.appliedSettings.hardVoxelCap)
+            assertEquals(ConfidenceMode.SOFT, outcome.appliedSettings.confidenceMode)
+            val report = outcome.reportJson()
+            val overridesJson = report
+                .substringAfter("\"overrides\":").substringBefore(",\"headerDefaults\"")
+            assertEquals("""{"voxelCap":777777}""", overridesJson)
+            val defaultsJson = report
+                .substringAfter("\"headerDefaults\":").substringBefore(",\"poseCorrectedFrames\"")
+            assertEquals("""{"confidenceMode":"SOFT","poseCorrection":true}""", defaultsJson)
+            // No header → no defaults; the overrides JSON is unchanged.
+            val plain = replay(tmp, ReplayOverrides(voxelCap = 555_555))
+            val plainReport = plain.reportJson()
+            assertEquals(
+                """{"voxelCap":555555}""",
+                plainReport.substringAfter("\"overrides\":").substringBefore(",\"headerDefaults\""))
+            assertTrue(plainReport.contains("\"headerDefaults\":{}"))
+        } finally {
+            tmp.delete()
+        }
+    }
+
     /** Constant-depth wall packet at z = 1 m (32x24, no conf); when
      *  [corrected] is given the packet carries a v6 pose-fix section. */
     private fun wallPacket(settings: CaptureSettings, ts: Long, corrected: FramePose? = null): RawFramePacket {
