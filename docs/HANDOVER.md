@@ -201,7 +201,26 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 
 ## 6. Open work (priority order)
 
-### State on 2026-12-12 (start here; supersedes the 2026-12-11 block below, which stays for history)
+### State on 2026-12-18 (start here; supersedes the 2026-12-12 block below, which stays for history)
+- Release: **v0.16.0** (version 0.16.0+46) on `main`. The release page of
+  the tag holds the Android APK, the unsigned iOS IPA and `app.json` — the
+  Android workflow creates the release when the tag is pushed, the iOS
+  workflow attaches the IPA to it.
+- **Nothing of this release ran on a phone**: neither the iPhone fusion and
+  its version-6 recording, nor the Android sample count, nor the per-point
+  class in the exports. The six pull requests (#57 #58 #60 #59 #56 #61) are
+  compiled and tested by CI and on desktop machines only (section 5, first
+  row; DECISIONS.md R34). The twelve acceptance rows of the two Dot3D-parity
+  plans stay open.
+- Local checks on the release branch, measured by the release worker at
+  `9cfbef3` (the commit after it changes markdown only): analyzer 58 issues,
+  0 errors; 1,114 Flutter tests passed; 318 JVM tests, 0 failures.
+- What this changes below: the iPhone point cloud is no longer the last
+  camera frame ("Known limitations"). The ordered list of open items is
+  `ROADMAP.md`, section "Next"; the open items of this round are R34's list
+  "Open after this release".
+
+### State on 2026-12-12 (superseded by the 2026-12-18 block above; supersedes the 2026-12-11 block below, which stays for history)
 - Release: **v0.15.5** (version 0.15.5+37) on `main` (release commit `0f234a6`). The
   release page holds the Android APK, `Structura-ios-unsigned.ipa` and
   `app.json`; the iPhone file's SHA-256 (`4681e1f3…a2e2`, 8,217,497 bytes) was
@@ -472,9 +491,14 @@ on `v*` tags, and on pull requests that touch `ios/`, `lib/`,
 
 ### Known limitations
 
-- **iPhone — point cloud.** The point cloud of a finished scan comes from the
-  last camera frame only. On Android it comes from the whole fused scan, so
-  an iPhone point cloud covers only what the camera saw at the end.
+- **iPhone — point cloud (changed in v0.16.0; not run on a phone).** Up to
+  v0.15.13 the point cloud of a finished scan came from the last camera
+  frame only — on Android it comes from the whole fused scan — so an iPhone
+  point cloud covered only what the camera saw at the end. Since v0.16.0 iOS
+  fuses every valid depth sample of every frame into one cloud on the phone
+  (voxel-mean with sample count, mean confidence, mean colour and a class
+  per point) and saves that cloud with the scan. That is compiled and
+  tested by CI only; no phone has shown it (DECISIONS.md R34).
 - **iPhone — no loop-closure measurement.** The seam offset between the two
   ends of a 360° scan is measured on Android only; an iPhone scan carries no
   loop measurement.

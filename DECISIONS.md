@@ -1488,6 +1488,11 @@ JVM gate on this machine and on GitHub's runners, the Flutter suite and
 `flutter analyze` on one Linux machine, both CI workflows on GitHub.
 Nothing of this ran on a phone.
 
+Where this entry cites `CONTRACT.md`, a plan, `STATE.md` or a review report,
+it cites the working files of this round, which are not part of the
+repository; the sentence carries the fact itself. The version-6 recording as
+the iPhone writes it is described in `docs/IOS-CAPTURE-SPEC.md`.
+
 1. **Points are the scan.** A point cloud with its own origin stands
    beside the mesh (CONTRACT.md section 1): `pointCloudOrigin:
    "fused-voxels"` marks a cloud that IS the scan's geometry — iOS: the
@@ -1591,6 +1596,9 @@ Open after this release:
 - (f) One pre-field figure is still unlabelled in a comment,
   `StructuraCapturePlugin.kt:1294` ("at ≈118 B/voxel") — a comment-only
   follow-up.
+- (g) One more comment-only follow-up: the origin inference in
+  `lib/capture/capture_channel.dart:369-370` still explains itself with the
+  pre-v0.16.0 iPhone cloud ("iOS packs the LAST camera frame's sceneDepth").
 
 **Compiled by CI only, nothing run on a phone.**
 

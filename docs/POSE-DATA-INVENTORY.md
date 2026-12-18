@@ -4,6 +4,16 @@
 > to that version. Statements compiled by a worker and spot-checked, not every
 > line read twice. Start here before any change to poses, recordings or drift
 > correction (see `docs/HANDOVER.md`, section 6, item 4).
+>
+> **Superseded in part on 2026-12-18 (v0.16.0).** The iOS table below describes
+> v0.15.4 and is history where it differs from `docs/IOS-CAPTURE-SPEC.md` and
+> DECISIONS.md R34: since v0.16.0 the iPhone fuses its depth frames on the device
+> and saves the fused cloud with the scan (rows 2 and 3, column "with saved
+> scan"), records STR1 version 6 including each frame's floor-corrected pose
+> (row 1, column "in recording"), and writes a class per point. The Android
+> table was not re-read for v0.16.0; what the round changed there — the
+> version-6 writer and reader, the replay overrides, the per-voxel sample count
+> — is in R34.
 
 All paths relative to repo root. "(seen)" = line read directly; "(inferred)" = derived from read code. "n/a" = question does not apply.
 

@@ -68,7 +68,7 @@ STM1 at finish and emits the same `live*` keys from tracked feature points.
 | | iOS (ARKit) | Android (ARCore) |
 |---|---|---|
 | Mesh | ARKit mesh consolidation | Structura TSDF + Surface-Nets |
-| Native point cloud | last camera frame only | vertex set of the whole fused scan |
+| Native point cloud | since v0.16.0 the voxel-mean of every valid depth sample of every fused frame — sample count, mean confidence, mean colour and a class per point (before: last camera frame only) | Surface Nets vertices of the whole fused scan, since v0.16.0 with a sample count per vertex |
 | Vertex colour | keyframe ring (≤ 144, the least useful view evicted), landscape pinhole projection with a depth-consistency gate, best 4 views blended (v0.15.13, compiled by CI only), BT.601 | YUV sampled per point in fusion |
 | Live fitting | tracked feature points | decimated snapshot |
 | Loop seam | not measured | `LoopClosureTracker` |
@@ -190,11 +190,16 @@ vCount·3 f32 | [normals vCount·3 f32] | [colors vCount·4 u8] | indices iCount
 u32`. flags bit0 = normals, bit1 = colors.
 
 **STC1 (cloud):** `magic u32 | pCount u32 | flags u32 | positions pCount·3 f32 |
-[colors pCount·4 u8] | [confidence pCount f32]`. flags bit0 = colors, bit1 = conf.
+[colors pCount·4 u8] | [confidence pCount f32] | [sampleCount pCount u32] |
+[class pCount u8]`. flags bit0 = colors, bit1 = confidence, bit2 = sample
+count, bit3 = class (the last two since v0.16.0, DECISIONS.md R34).
 
 ## STR1 recordings and provenance
 
-Frame recordings are STR1 **version 5** on Android from the distance-weight
+Frame recordings are STR1 **version 6** on both platforms from v0.16.0 on
+(DECISIONS.md R34: a settings block, a header JSON, and three optional
+per-frame sections — light, pose correction, second depth — behind their
+flag bytes). Before that, **version 5** on Android from the distance-weight
 work onward (per-frame CRC32; v4 appended the seven fusion gate settings; v5
 appends the four distance-weight settings, +13 settings bytes; v2/v3/legacy
 layouts still read, with pre-v5 recordings replaying at the full weight they
@@ -204,12 +209,11 @@ the recording is linked after Done, and deleting the scan deletes a linked
 recording. iPhone recordings use the same format — version 6 from v0.16.0 on
 (version 4 before) — at up to 10 frames/s (`test/fixtures/ios_sample.str1` is
 the iOS pipeline's version-6 recording, read by an Android test); replay exists
-only in the Android engine. Geometry provenance is not yet recorded: exports
-do not state whether points come from native depth, fused surfaces or
-processed-mesh vertices. Planned (review 2026-12-13): source metadata
-(`last-frame-depth`, `fused-surface`, `processed-mesh`) carried through
-export; raw STC1 stays diagnostic-only; absent confidence is represented as
-absent, never as zero.
+only in the Android engine. Geometry provenance is recorded:
+`Scan.pointCloudOrigin` (`last-frame-depth`, `fused-depth`, `processed-mesh`,
+and since v0.16.0 `fused-voxels`, DECISIONS.md R34) is persisted in
+`scan.json` and carried through the report and the exports; raw STC1 stays
+diagnostic-only; absent confidence is represented as absent, never as zero.
 
 ## Storage + georeferencing (`lib/storage/scan_store.dart`)
 
@@ -221,8 +225,10 @@ scan.json        metadata v1: id, name, createdAt, quality, counts, bbox, geo?,
                  loop, calibration, diagnostics, and `recordingPath` once a
                  frame recording is linked to the scan (after Done)
 mesh.stm1        MeshCodec.encodeMesh — same codec as the capture channel
-cloud.stc1       MeshCodec.encodeCloud — the PROCESSED mesh's vertex set
-                 (+ RGBA); no confidence
+cloud.stc1       MeshCodec.encodeCloud of the scan's saved cloud — a
+                 fused-voxels scan keeps its fused cloud with the arrays
+                 (v0.16.0, DECISIONS.md R34); any other scan: the PROCESSED
+                 mesh's vertex set (+ RGBA); no confidence
 raw_mesh.stm1    native finish blobs archived as delivered, when the native
 raw_cloud.stc1   side returns them (Android); diagnostic only
 primitives.json  fitted plane objects (Vectorize Phase 1 sidecar, versioned)
@@ -311,22 +317,31 @@ confidence-weighted point cloud** from `sceneDepth` (unproject depth pixels →
 world). So STM1 now carries colors (flags bit1) and STC1 is populated — the
 confidence heatmap view and point-cloud export finally have real data.
 
-**Raw versus saved cloud (I06).** Native iOS depth cloud is last-frame; the
-saved processed cloud is whole-mesh-derived and confidence-free:
-`ScanProcessor.process` replaces the scan's saved cloud with the processed
-mesh's own vertex set (`cloudFromMesh`), without confidence — likewise the
-viewer's Optimize, merge, straighten and undo paths. On the iPhone the native
-point cloud of a finished scan is built from the **last camera frame only**
-(per-point confidence kept); on Android it is the vertex set of the whole
-fused scan (no confidence). An iPhone point cloud therefore covers only what
-the camera saw at the end of the scan. The native capture cloud is archived
-only as the `raw_cloud.stc1` diagnostic. Mesh vertices are not independent
-LiDAR returns, and an absent confidence value must not be read as a zero.
-Each scan records where its saved cloud comes from — `Scan.pointCloudOrigin`
-(`last-frame-depth` / `fused-depth` / `processed-mesh`), persisted in
-scan.json and stated in the report and the point-cloud exports; scans saved
-before this was recorded stay "unknown" and nothing is guessed. Shipped on
-the desktop (tests); not yet run on a phone.
+**Raw versus saved cloud (I06).** Since v0.16.0 a scan whose native cloud is
+`fused-voxels` keeps it as the saved cloud (DECISIONS.md R34):
+`ScanProcessor.process` returns the same cloud instance — positions, colours,
+confidence, sample count and class stay as the platform wrote them — the
+viewer's Optimize, merge and undo paths leave it alone (they would otherwise
+rebuild it from the mesh), and a straighten moves the points with the mesh.
+On the iPhone that cloud is the voxel-mean of every valid depth sample of
+every fused frame, each unprojected with the frame's floor-corrected pose —
+sample count, mean confidence, mean colour, and the class of ARKit's nearest
+mesh face per point; on Android it is the Surface Nets vertex set of the whole
+fused scan with a sample count per vertex (no confidence). Any other scan is
+processed as before: the saved cloud is whole-mesh-derived and
+confidence-free — `ScanProcessor.process` replaces it with the processed
+mesh's own vertex set (`cloudFromMesh`), likewise the viewer's Optimize,
+merge, straighten and undo paths — and on the iPhone such a cloud was the
+**last camera frame only** (per-point confidence kept), so it covered only
+what the camera saw at the end of the scan. The native capture cloud of such
+a scan is archived only as the `raw_cloud.stc1` diagnostic. Mesh vertices are
+not independent LiDAR returns, and an absent confidence value must not be
+read as a zero. Each scan records where its saved cloud comes from —
+`Scan.pointCloudOrigin` (`last-frame-depth` / `fused-depth` /
+`processed-mesh` / `fused-voxels`), persisted in scan.json and stated in the
+report and the point-cloud exports; scans saved before this was recorded
+stay "unknown" and nothing is guessed. The `fused-voxels` path is compiled
+and tested by CI and on desktop machines; it has not run on a phone.
 
 
 ## 3D viewport (`lib/ui/mesh_view.dart` + `camera_math.dart`)
