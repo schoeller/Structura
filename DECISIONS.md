@@ -1474,3 +1474,125 @@ the pull request; nothing of it ran on a phone.
 **Release note.** Merged as #54 with both checks green. Its iOS build was the
 first compile of the Swift and stopped at one error (`SIMD3<Float>.repeating`
 in `bestColor`, corrected to `.zero`). Released in v0.15.13.
+
+### R34 — Points are the scan: iOS on-device fusion, STR1 version 6, per-point sample counts and classes in the exports
+The code of this release is carried by six pull requests: #57 (Dart model,
+codec, origins, exports), #58 (Android STR1 v6 writer/reader, replay
+overrides, fixtures, phase-0 sweep), #60 (Android per-voxel sample count →
+STC1 flag `0x4` + `pointCloudOrigin`), #59 (Dart follow-up: scale once,
+points follow the straighten snap, export-time class claims, the store's
+write order), #56 (iOS STR1 v6, fusion on the device, floor-corrected
+pose, class per point) and #61 (the version-6 sample of the iOS pipeline
+on `main`, read and replayed by an Android JVM test). Measured where: the
+JVM gate on this machine and on GitHub's runners, the Flutter suite and
+`flutter analyze` on one Linux machine, both CI workflows on GitHub.
+Nothing of this ran on a phone.
+
+1. **Points are the scan.** A point cloud with its own origin stands
+   beside the mesh (CONTRACT.md section 1): `pointCloudOrigin:
+   "fused-voxels"` marks a cloud that IS the scan's geometry — iOS: the
+   mean of every valid depth sample of every fused frame per voxel;
+   Android: the Surface Nets vertices of the fused field — and an
+   absent key keeps today's inference. A cloud of zero points is never
+   `fused-voxels`.
+2. **One contract, two writers, two readers.** STR1 version 6 (binary
+   settings block, header JSON, per-frame light / pose-correction /
+   second-depth sections behind their flag bytes) and STC1 with the
+   sample-count section (`0x4`) follow CONTRACT.md. The proof is a JVM
+   test on a sample of the iOS workflow (MEASURED on runners and on one
+   machine, never on a phone). MEASURED by the orchestrator on
+   2026-12-18: the recording of the iOS workflow's harness is
+   byte-identical from Linux and from GitHub's macos-15 runner (the
+   workflow's runs 50233578941 and 50235159091 upload it as
+   `ios-recording-sample`: 96,489 bytes, sha256
+   `3ca0d328fde04eeceefee96885e8626308a63c89752d4cf4700873e12ee4f1b0`).
+   The committed `test/fixtures/ios_sample.str1` is those bytes (pull
+   request #61); a JVM test reads it with the Android reader and
+   replays it through the Android engine — through the production call
+   the iOS header contributes `voxelCap` 1000 and `poseCorrection`
+   true. Its frames are the harness's synthetic ones: never recorded on
+   an iPhone.
+3. **Fusion on the device (iOS) and the per-voxel sample count
+   (Android).** iOS fuses every valid depth sample of every fused frame
+   per voxel (voxel-mean) with a per-voxel sample count, mean
+   confidence and mean colour (#56). Android carries the count into the
+   cloud: a Surface Nets vertex's count is the rounded mean of its
+   cell's 8 corners' counts, at least 1 (#60). What the count is: one
+   observation = one depth sample's update of one voxel in the
+   truncation band — in the default mode a count of band updates, NOT a
+   count of distinct depth samples (one sample can update one voxel
+   more than once; the review of #60).
+4. **The floor correction, stored apart from the pose.** iOS estimates
+   the floor per frame (its own depth fit, else the platform's
+   horizontal plane anchor, else carry-over) and rotates the pose so
+   the floor's normal is world up; the corrected pose feeds the fusion
+   and is recorded in the contract 4a pose-correction section beside
+   the platform pose, which stays unchanged (#56). Android has no
+   per-frame floor estimate in this round: its live writer sets
+   `hasPoseFix = 0`; its reader reads the section and its replay uses
+   it where present (CONTRACT.md section 7, #58).
+5. **The exports from points and the class code per point.** Per-point
+   `sampleCount` and `pointClass` reach LAS, E57, PLY and PTS (#57,
+   #59): LAS folds the app-only codes ≥32 to 1 (its 5-bit class field
+   cannot hold them) and carries no sample count (no slot in point
+   format 10); E57 carries both in two non-standard prototype elements;
+   PLY appends two properties; PTS appends two columns. The codes
+   follow CONTRACT.md section 3 (LAS-aligned: 0 none, 2 ground/floor,
+   11 road, 32 wall, 33 ceiling, 34 door, 35 window, 38 furniture);
+   #59 adds the export-time claim — a saved fitted plane claims
+   unclassified points within its band and footprint.
+6. **The lenient header rule of the Android reader and the band 4 / 6 /
+   0.25 the iOS writer states.** A distance weight that is OFF may
+   carry any band; when OFF and the band is not valid, the Android
+   reader's defaults (4 / 6 / 0.25) apply; ON with a not-valid band is
+   still refused (#60, item B-0). The iOS writer states band 4 / 6 /
+   0.25 with the weight off (#56, fix J-3). Why: the interop defect
+   found on 2026-12-18 — the Android reader refused the iOS version-6
+   recording because of the 0 / 0 / 0 band it carried with the weight
+   off.
+7. **Scale once; the calibration; the straighten pass on the points and
+   its undo.** `Scan.scaledBy` scales mesh, points, planes and fitted
+   objects once (#59), and the viewer hands the scaled primitives to
+   the scan, so the export-time claims hold after a calibration. A
+   straighten of a `fused-voxels` scan snaps the points together with
+   the mesh; the straighten backup archives the cloud as
+   `cloud.raw.stc1` and Undo restores it exactly (positions, colours,
+   confidence, sampleCount, class; origin stays `fusedVoxels`) (#59).
+
+Open after this release:
+- (a) Nothing of this release ran on a phone; the twelve acceptance
+  rows of the two plans (`IOS_PIPELINE_DOT3D_PLAN.md` section 4,
+  `ANDROID_PORTABILITY_DOT3D_PLAN.md` section 5) stay open until a take
+  of a place Dot3D has scanned (STATE.md, section "Still open after
+  this round").
+- (b) The per-voxel sample count is a count of band UPDATES in the
+  default mode, not of distinct depth samples; whether it should count
+  one per voxel, pixel and frame is the OWNER'S decision — not changed
+  (STATE.md lines 48-51).
+- (c) The review of #59 left four findings for later
+  (`review/DART2_DELTA_REVIEW_REPORT.md`; line numbers as that review
+  read them at `290b80d`): MINOR 2 — a half-written straighten backup
+  is offered and applied (`scan_store.dart:336-356`, `:410-413`);
+  MINOR 3 — what the new tests miss (the restart path of Undo in the
+  viewer; the old-format case; the race test carries no primitives);
+  NIT 5 — no sidecar version bump (`formatVersion` 1,
+  `persistence.dart:72`, `:92`); NIT 7 — a calibration between
+  straighten and undo puts the unscaled backup back.
+- (d) A flaky test on CI, open: `test/vectorize_phase1_test.dart` — its
+  `tearDown` deletes the test's temporary directory and the delete
+  failed with `PathNotFoundException` in `main`'s Android run 50233867868
+  at `88ee160` (green on rerun; `:718-727` there). The cause — a save
+  still renaming its temporary file — is a HYPOTHESIS, NOT MEASURED
+  (STATE.md, entry of 14:05).
+- (e) NOT MEASURED: the memory of a `Voxel` on ART (an argument from
+  the declared layout); bytes per voxel after the sample-count field;
+  the raw ARKit class values and their byte layout (read from the SDK
+  header and Apple's documentation).
+- (f) One pre-field figure is still unlabelled in a comment,
+  `StructuraCapturePlugin.kt:1294` ("at ≈118 B/voxel") — a comment-only
+  follow-up.
+
+**Compiled by CI only, nothing run on a phone.**
+
+**Release note.** Merged through the release pull request with both
+checks green. Released in v0.16.0.
