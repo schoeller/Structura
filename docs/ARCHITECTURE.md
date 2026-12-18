@@ -201,9 +201,9 @@ layouts still read, with pre-v5 recordings replaying at the full weight they
 captured). The `.meta.json`
 sidecar carries health and linkage; `scan.json` stores `recordingPath` once
 the recording is linked after Done, and deleting the scan deletes a linked
-recording. iPhone recordings use the same format at version 4 and up to 10
-frames/s
-(`test/fixtures/ios_sample.str1` is read by an Android test); replay exists
+recording. iPhone recordings use the same format — version 6 from v0.16.0 on
+(version 4 before) — at up to 10 frames/s (`test/fixtures/ios_sample.str1` is
+the iOS pipeline's version-6 recording, read by an Android test); replay exists
 only in the Android engine. Geometry provenance is not yet recorded: exports
 do not state whether points come from native depth, fused surfaces or
 processed-mesh vertices. Planned (review 2026-12-13): source metadata
