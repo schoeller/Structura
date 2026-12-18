@@ -10,15 +10,17 @@ import java.io.File
 
 /**
  * An iPhone writes frame recordings with a Swift encoder
- * (`ios/Runner/FrameRecorder.swift`). The committed sample
- * (`test/fixtures/ios_sample.str1`) is the version-6 recording the iOS
- * pipeline's head `dd8f357` writes — three synthetic frames, 96,489 bytes —
- * written by the frame recorder harness's own two lines (the iOS workflow's
- * harness step) on Linux (Ubuntu 24.04, Swift 6.4.4), with the harness's
- * corrected assertion table; NOT on GitHub's macOS runner, and never on an
- * iPhone. This test reads it with the Android reader and replays it through
- * the Android scan engine: proof that a recording from the iOS pipeline stays
- * readable and analysable with the Android tooling.
+ * (`ios/Runner/FrameRecorder.swift`; version 6 from v0.16.0 on). The
+ * committed sample (`test/fixtures/ios_sample.str1`) is the version-6
+ * recording the iOS pipeline of `main` writes (pull request #56, head
+ * `c370076`) — three synthetic frames, 96,489 bytes, sha256
+ * `3ca0d328…4f1b0` — written by the frame recorder harness's own two lines
+ * (the iOS workflow's harness step), first on Linux (Ubuntu 24.04,
+ * Swift 6.4.4), then byte for byte the same on GitHub's macOS runner (the
+ * workflow's runs 50233578941 and 50235159091); never on an iPhone. This
+ * test reads it with the Android reader and replays it through the Android
+ * scan engine: proof that a recording from the iOS pipeline stays readable
+ * and analysable with the Android tooling.
  */
 class IosRecordingInteropTest {
     private fun fixture(): File {
@@ -182,6 +184,24 @@ class IosRecordingInteropTest {
             assertNull(r.failureCode)
             assertEquals(3, r.integrated + r.stalePairSkipped.toInt())
             assertNotNull(r.result)
+        }
+        // ── the production call: the iOS header's values are the defaults ──
+        // The app replays with `overrides.withHeaderDefaults(src.header)`
+        // (StructuraCapturePlugin.kt); the bare ReplayOverrides() above never
+        // reads the header. Through the production call the header JSON
+        // contributes voxelCap 1000 and poseCorrection true: both reported
+        // under headerDefaults, the cap applied to the settings, the flag
+        // taken as the override. The sample carries no pose-correction
+        // section, so the fused geometry cannot show the flag.
+        RecordingReader.open(fixture().absolutePath).use { src ->
+            val overrides = ReplayOverrides().withHeaderDefaults(src.header)
+            assertEquals(true, overrides.poseCorrection)
+            assertEquals(1000, overrides.voxelCap)
+            val p = FusionReplay.replaySequential(src, overrides)
+            assertNull(p.failureCode)
+            assertEquals(3, p.integrated + p.stalePairSkipped.toInt())
+            assertEquals("{\"voxelCap\":1000,\"poseCorrection\":true}", p.headerDefaultsJson)
+            assertEquals(1000, p.appliedSettings.hardVoxelCap)
         }
     }
 
