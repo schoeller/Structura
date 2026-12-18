@@ -310,13 +310,18 @@ Deferred by the review of 2026-12-13 until I01–I11 are done:
   and up) and the app is built by `.github/workflows/ios-build.yml`. It has
   run on the owner's iPhone 15 Pro since v0.15.3 (prompts, self-test, saving
   since v0.15.5, capture used for Room_1/Room_2); the v0.15.6–v0.15.9 fixes
-  are not phone-confirmed.
-- iPhone specifics: the point cloud of a finished scan comes from the last
-  camera frame only (Android: the whole fused scan); the loop-closure
-  measurement is not sent on iPhone; camera keyframes are kept within a
-  memory budget (24); the mesh is encoded off the main thread and its index
-  width follows ARKit's index size. Frame recording is ported (v0.15.4,
-  Android format); replay exists only in the Android engine.
+  are not phone-confirmed, and nothing of v0.16.0 ran on a phone
+  (DECISIONS.md R34).
+- iPhone specifics: since v0.16.0 the point cloud of a finished scan is
+  fused on the phone from every valid depth sample of every fused frame
+  (voxel-mean; sample count, mean confidence, class per point) instead of
+  the last camera frame — compiled by CI, not run on a phone (DECISIONS.md
+  R34); on Android it is the whole fused scan, since v0.16.0 with a sample
+  count per vertex; the loop-closure measurement is not sent on iPhone;
+  camera keyframes are kept within a memory budget (144 since v0.15.13);
+  the mesh is encoded off the main thread and its index width follows
+  ARKit's index size. Frame recording is ported (v0.15.4, Android format;
+  version 6 since v0.16.0); replay exists only in the Android engine.
 - Plane fitter: outlines are convex hulls, so an L-shaped wall exports with
   its inner corner cut off; the live verdict's "extent captured" is relative
   to the densest plane of the same pass, so the first small wall patch can
