@@ -64,8 +64,9 @@ Version history, chronological. The validation state is stated per release
   self-test. First confirmed run on an iPhone 15 Pro: signing, install and
   both prompts work
 - ✅ **v0.15.4** — iPhone frame recording in the Android STR1 format at up to
-  10 frames/s (`test/fixtures/ios_sample.str1`). Confirmed on the phone:
-  install and prompts. On the phone, saving a scan failed (invalid
+  10 frames/s (`test/fixtures/ios_sample.str1`; since v0.16.0 that file is the
+  version-6 recording of the iOS pipeline, pull request #61). Confirmed on the
+  phone: install and prompts. On the phone, saving a scan failed (invalid
   diagnostics JSON) — fixed in v0.15.5
 - ✅ **v0.15.5** — iPhone scan saving repaired (confirmed on the owner's
   iPhone 15 Pro; self-test OK, a scan saves); frame-recording linkage after
@@ -151,6 +152,46 @@ Version history, chronological. The validation state is stated per release
   vertices), no depth is fused on the phone, colours are not normalised
   for exposure. The Swift was compiled by the CI only; none of it ran on
   a phone.
+- ✅ **v0.16.0** — "Points are the scan": the saved point cloud becomes
+  the scan itself, on both platforms (six pull requests, #57 #58 #60 #59
+  #56 #61; R34 in `DECISIONS.md`). On the iPhone a scan now fuses every
+  recorded depth frame into one point cloud on the phone, instead of
+  keeping only the last frame's cloud: each fused point carries the mean
+  colour, the mean confidence and a per-point sample count, and the pose
+  is corrected to the estimated floor before the fusion (#56). Every
+  fused point also gets a semantic class from ARKit's per-face labels
+  (wall, floor, ceiling, door, window, table/seat; nearest face centroid
+  within 0.10 m, else none), and the classes reach the LAS, E57, PLY and
+  PTS exports together with the sample counts (#57, #59). Android gains
+  STR1 recording version 6 — per-frame light, pose-correction and
+  second-depth sections behind their own flag bytes plus a settings
+  header JSON — and reads it back, with the replay overrides `voxelCap`,
+  `poseCorrection` and `confidenceMode` and a phase-0 replay sweep over
+  three recorded takes (#58): in all twelve sweep cells the true voxel
+  counts (up to 11,222,481 voxels in one cell) exceed today's
+  1,500,000-voxel cap and none reaches the sweep cap of 12,000,000.
+  Android saves the per-voxel sample count into the STC1 cloud (section
+  flag `0x4`) and states the origin `pointCloudOrigin: "fused-voxels"`
+  (#60); the count is one observation = one depth sample's update of one
+  voxel in the truncation band — not a count of distinct depth samples.
+  One Details-panel switch records the second depth map on either
+  platform (iPhone `recordSmoothedDepth`, Android `recordFullDepth`,
+  default off), a scale calibration now scales points, planes and fitted
+  objects exactly once, a straighten snaps the fused points together
+  with the mesh and Undo gives them back (#57, #59). The committed
+  sample `test/fixtures/ios_sample.str1` is replaced by the version-6
+  recording the iOS pipeline on `main` writes — byte-identical from
+  Linux and GitHub's macos-15 runner, 96,489 bytes, sha256
+  `3ca0d328…4f1b0` — and an Android JVM test reads and replays it
+  (#61); never recorded on an iPhone.
+  Not in this release: R4 full-rate recording (60 Hz); the keyframe ring
+  measured as built; a mesh from points; the Android floor estimate per
+  frame (its writer sets `hasPoseFix = 0`); exposure normalisation;
+  grey-world normalisation; the Android room preset (phase 0 reports,
+  the owner decides).
+  Compiled and tested by CI and on one Linux machine; nothing of it ran
+  on a phone; the twelve acceptance rows of the two plans stay open
+  until a take of a place Dot3D has scanned.
 Feature highlights without a single version:
 
 - ✅ **Fusion self-test diagnostics** — `runSelfTest` channel method runs the
