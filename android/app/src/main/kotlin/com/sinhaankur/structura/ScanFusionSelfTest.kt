@@ -299,7 +299,9 @@ object ScanFusionSelfTest {
      * Grid bound for THIS test's scene (measured ≈93k voxels at the default
      * 5 mm settings — see the memory table at the top of this file). A runaway
      * integration now fails the fusion-integration stage at the cap instead
-     * of exhausting a 256 MB app heap with ≈122 B/voxel boxed-grid storage.
+     * of exhausting a 256 MB app heap with ≈122 B/voxel boxed-grid storage
+     * (the pre-field figure — measured before the sample-count field; see
+     * the memory table at the top of this file).
      */
     internal const val SELF_TEST_VOXEL_CAP = 200_000
 

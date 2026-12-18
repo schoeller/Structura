@@ -115,11 +115,11 @@ called done; only the Android column is device-validated.
 | Legacy `coverage` key | Fusion coverage value | Unchanged budget-style value (anchor-count/40), Dart still reads it | Compiled, not run on a device |
 | Review bundle `appInfo` | appName/appVersion/appBuild/manufacturer/model/androidRelease/androidSdk/arcoreVersion/supportedDepthApi | appName/appVersion/appBuild/deviceManufacturer="Apple"/deviceModel (uname machine)/`androidRelease`="iOS <ver>" (so the manifest never shows an empty row)/osVersion/iosVersion/arcoreVersion="ARKit <ver>"/supportedDepthApi ("lidar" via `supportsSceneReconstruction(.mesh)`, else "unknown") | Compiled, not run on a device |
 | Review bundle `exportReviewBundle` | SAF folder pick → write zip → {folderName, fileName} / null / `exportFailed` | Temp-stage zip under suggestedName → `UIDocumentPickerViewController(forExporting:asCopy:)` (iOS 14+) → delegate resolves {folderName, fileName} / nil on cancel / `exportFailed` | Compiled, not run on a device — verify picker UX + security-scoped URL naming on device |
-| Frame recording (STR1) + replay | Yes | NOT ported; `record` echoed as not applied, `recordingPath` never sent | Not built |
+| Frame recording (STR1) + replay | Yes | Frame recording since v0.15.4 (`FrameRecorder.swift`, a byte-exact mirror of the Android writer): `record` is honoured when the recording opens, and a finish that closes a healthy recording sends `recordingPath`. Version 6 — header JSON, light, second depth, pose correction — from v0.16.0 on. No replay on the phone | The version-6 writer never ran on an iPhone: the committed sample is the CI harness's synthetic recording (section 8) |
 | Live fitting (`live*` event keys) | Decimated voxel snapshot + ARCore planes every N integrated frames | Tracked feature points (`rawFeaturePoints`) + ARKit plane anchors, sent only while tracking is normal; same Dart fitter and verdict | Compiled, not run on a device — verify point density is enough for the fitter |
 | Live overlays + scanned-surface preview | GL renderer draws `setLiveOverlay` payloads; surface drawn across the camera view | AR views draw the same payloads; feature points drawn across the camera view | Compiled, not run on a device |
 | Loop-closure measurement | `LoopClosureTracker`: walked path + seam offset, sent with the scan | Not sent on iPhone | Not built |
-| Point cloud at finish | Vertex set of the whole fused scan; STC1 flags `0x1 \| 0x4` — after the colours one little-endian `u32` per point, the sample count: the rounded mean of that vertex's Surface Nets cell's eight corner voxels' observation counts (one observation = one depth sample's update of one voxel in the truncation band), at least 1 — a count of OBSERVATIONS, not of distinct depth samples: in the default `RAY_BAND` mode one depth sample can update the same voxel more than once (its ray marches in steps of half a voxel and integrates at every step); only `VOXEL_CENTER` counts one per voxel, pixel and frame. No factor between the two counts is stated: none is measured; the result map carries `pointCloudOrigin: 'fused-voxels'` (only for a non-empty cloud) and the finish diagnostics prepend `cloudPoints` | Last camera frame only (`sceneDepth` of `lastFrame`) | Known limitation, not a bug to fix by device testing; the Android sample count is compiled + JVM-tested only — never produced by a phone |
+| Point cloud at finish | Vertex set of the whole fused scan; STC1 flags `0x1 \| 0x4` — after the colours one little-endian `u32` per point, the sample count: the rounded mean of that vertex's Surface Nets cell's eight corner voxels' observation counts (one observation = one update of one voxel in the truncation band, by whichever depth sample), at least 1 — a count of OBSERVATIONS, not of distinct depth samples: in the default `RAY_BAND` mode one depth sample can update the same voxel more than once (its ray marches in steps of half a voxel and integrates at every step); only `VOXEL_CENTER` counts one per voxel, pixel and frame. No factor between the two counts is stated: none is measured; the result map carries `pointCloudOrigin: 'fused-voxels'` (only for a non-empty cloud) and the finish diagnostics prepend `cloudPoints` | Last camera frame only (`sceneDepth` of `lastFrame`) | Known limitation, not a bug to fix by device testing; the Android sample count is compiled + JVM-tested only — never produced by a phone |
 | `structura/export` USDZ channel | NOT implemented (no native handler on either platform — grep-verified) | NOT implemented | Report only: Dart `ExportService` degrades to a typed `ExportException` on `MissingPluginException`; Model I/O port is future work |
 
 Validation checklist for the first session on a LiDAR iPhone: checkpoint →
@@ -134,11 +134,13 @@ Status 2026-12-17: the version 6 layout below is implemented and covered by
 JVM unit tests (`RecordingV6Test`, `ReplayOverridesV6Test`, the fixture
 suite). **Nothing ran on a phone**. The light and second-depth sections are
 written with section data by the JVM tests and by the committed iOS sample:
-the sample is the version-6 recording the iOS pipeline's head `dd8f357`
-writes — three synthetic frames, 96,489 bytes — written by the frame
-recorder harness's own two lines (the iOS workflow's harness step) on Linux
-(Ubuntu 24.04, Swift 6.4.4), with the harness's corrected assertion table;
-NOT on GitHub's macOS runner, and never on an iPhone. The fixture exporter
+the sample is the version-6 recording the iOS pipeline of `main` writes
+(pull request #56, head `c370076`) — three synthetic frames, 96,489 bytes,
+sha256 `3ca0d328…4f1b0` — written by the frame recorder harness's own two
+lines (the iOS workflow's harness step): first on Linux (Ubuntu 24.04,
+Swift 6.4.4), then byte for byte the same on GitHub's macOS runner (the
+workflow's runs 50233578941 and 50235159091 upload it as
+`ios-recording-sample`); never on an iPhone. The fixture exporter
 still writes the three flag bytes as 0 (sections absent; the exported
 fixture's +640 bytes over v5 are exactly the 4-byte JSON length + 615 bytes
 of header JSON + 7 × 3 flag bytes).
@@ -152,7 +154,7 @@ byte length and that many bytes of UTF-8 **header JSON**, then frame blocks
 (`i32` block length, `i32` reserved 0, block bytes, 8-byte CRC64), then the
 `i32` footer magic. The reader accepts versions 1–6; older files read
 exactly as before. Android writes version 6 from this branch on; the iPhone
-writer stays at version 4.
+writer writes version 6 from v0.16.0 on (version 4 before).
 
 The header JSON is the capture's effective settings (the same keys as the
 diagnostics `settings` object). A replay reads `voxelCap` (int),
